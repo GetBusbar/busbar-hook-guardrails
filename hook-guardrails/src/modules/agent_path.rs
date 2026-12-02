@@ -10,7 +10,6 @@ use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
 /// The module name.
 pub const NAME: &str = "agent_path";
 
-const MAX_FINDINGS: usize = 256;
 const MAX_ROOTS: usize = 256;
 const MAX_ROOT_BYTES: usize = 4096;
 
@@ -418,16 +417,13 @@ impl AgentPath {
         let mut buf = Vec::new();
         let mut tmp = Vec::new();
         let mut jbuf = Vec::new();
-        let mut count = 0usize;
         // Tool-call arguments as JSON: their string values carry JSON escapes.
         let json = text
             .iter()
             .find(|b| !b.is_ascii_whitespace())
             .is_some_and(|&b| b == b'{' || b == b'[');
+        // Every token is checked (no finding cap, so a flood of cheap findings cannot hide a later path).
         for_each_token(text, json, |start, end| {
-            if count >= MAX_FINDINGS {
-                return;
-            }
             let tok = &text[start..end];
             if json && tok.contains(&b'\\') {
                 json_unescape(tok, &mut jbuf);
@@ -436,6 +432,10 @@ impl AgentPath {
                 decode(tok, &mut buf, &mut tmp);
             }
             let r = resolve(&buf);
+            // A C-level open() stops at a NUL byte, so `/etc/passwd%00.png` opens `/etc/passwd`: the part
+            // before the first NUL is checked too.
+            let cut = memchr::memchr(0, &buf).map(|p| resolve(&buf[..p]));
+            let both = |f: &dyn Fn(&Resolved) -> bool| f(&r) || cut.as_ref().is_some_and(f);
             let mut push = |variant: &str, confidence: f32| {
                 out.push(ModFinding {
                     variant: variant.to_owned(),
@@ -444,12 +444,11 @@ impl AgentPath {
                     confidence,
                     decoded: false,
                 });
-                count += 1;
             };
-            if r.escapes && r.had_sep {
+            if both(&|r: &Resolved| r.escapes && r.had_sep) {
                 push("traversal", 0.9);
             }
-            if is_sensitive(&r) {
+            if both(&is_sensitive) {
                 push("sensitive", 0.95);
             }
             if let Some(roots) = &self.roots {
@@ -459,16 +458,17 @@ impl AgentPath {
                     && text[start - 1] == b':'
                     && buf.starts_with(b"//")
                     && buf.get(2) != Some(&b'/');
-                if (r.absolute || r.home)
-                    && !r.segs.is_empty()
-                    && !url
-                    && !roots.iter().any(|root| {
-                        !r.escapes
-                            && root.drive == r.drive
-                            && root.home == r.home
-                            && r.segs.starts_with(&root.segs)
-                    })
-                {
+                let outside = |r: &Resolved| {
+                    (r.absolute || r.home)
+                        && !r.segs.is_empty()
+                        && !roots.iter().any(|root| {
+                            !r.escapes
+                                && root.drive == r.drive
+                                && root.home == r.home
+                                && r.segs.starts_with(&root.segs)
+                        })
+                };
+                if !url && both(&outside) {
                     push("outside-root", 0.9);
                 }
             }
@@ -589,5 +589,30 @@ mod tests {
         );
         let m = module(Some(&["/workspace"]));
         assert!(found(&m, r#"{"cmd":"a;\n/workspace/run.sh"}"#).is_empty());
+    }
+
+    #[test]
+    fn r2_nul_byte_truncation() {
+        let m = module(None);
+        assert_eq!(
+            found(&m, "cat /etc/passwd%00.png"),
+            vec![pair("sensitive", "/etc/passwd%00.png")]
+        );
+        assert_eq!(
+            found(&m, "cat /etc/shadow%2500"),
+            vec![pair("sensitive", "/etc/shadow%2500")]
+        );
+        assert!(found(&m, "cat /tmp/a%00.png").is_empty());
+        let m = module(Some(&["/workspace"]));
+        assert!(found(&m, "cat /workspace/a%00/b").is_empty());
+    }
+
+    #[test]
+    fn r2_no_finding_cap() {
+        let m = module(None);
+        let text = format!("{}/etc/shadow", "../a ".repeat(300));
+        let got = found(&m, &text);
+        assert!(got.contains(&pair("sensitive", "/etc/shadow")));
+        assert_eq!(got.len(), 301);
     }
 }

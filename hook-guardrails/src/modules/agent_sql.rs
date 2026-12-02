@@ -14,10 +14,12 @@ use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
 /// The module name (`module:` in the definition).
 pub const NAME: &str = "agent_sql";
 
-/// A token batch ends at the first `;` after this many tokens...
+/// A token batch ends at the first `;` after this many tokens, never inside a statement, so every rule sees
+/// whole statements (the rules are linear in a statement's length). Longer text is analysed batch by batch,
+/// never dropped.
 const MAX_TOKENS: usize = 65_536;
-/// ...or here, inside one very long statement. Longer text is analysed batch by batch, never dropped.
-const MAX_BATCH_TOKENS: usize = 262_144;
+/// How many lowercased bytes of a word a token keeps for keyword comparisons; longer than every keyword.
+const LC_LEN: usize = 24;
 const MAX_DEPTH: u32 = 3;
 const MAX_STACKED: usize = 8;
 const TAUT_WINDOW: usize = 256;
@@ -91,7 +93,7 @@ struct Tok {
     /// The quote byte (Str) or the byte itself (Punct).
     q: u8,
     /// Lowercased first bytes of a word.
-    lc: [u8; 24],
+    lc: [u8; LC_LEN],
     lcl: usize,
 }
 
@@ -99,14 +101,38 @@ impl Tok {
     fn is(&self, w: &str) -> bool {
         self.k == Tk::Word
             && self.e - self.s == w.len()
-            && w.len() <= 24
+            && w.len() <= LC_LEN
             && &self.lc[..w.len()] == w.as_bytes()
     }
     fn starts(&self, p: &str) -> bool {
         self.k == Tk::Word
-            && p.len() <= 24
+            && p.len() <= LC_LEN
             && self.lcl >= p.len()
             && &self.lc[..p.len()] == p.as_bytes()
+    }
+    /// The last dot-separated part of a word (`xp_cmdshell` in `master..xp_cmdshell` or
+    /// `master.dbo.xp_cmdshell`), as written; empty for other tokens.
+    fn last_part<'a>(&self, t: &'a [u8]) -> &'a [u8] {
+        if self.k != Tk::Word {
+            return &[];
+        }
+        let w = &t[self.s..self.e];
+        match w.iter().rposition(|&c| c == b'.') {
+            Some(p) => &w[p + 1..],
+            None => w,
+        }
+    }
+    /// The word, or its last dot-separated part, is `w` (lowercase), in any case.
+    fn is_name(&self, t: &[u8], w: &str) -> bool {
+        self.last_part(t).eq_ignore_ascii_case(w.as_bytes())
+    }
+    /// A dot-separated part of the word starts with `p` (lowercase), in any case: `utl_file.fopen`,
+    /// `sys.utl_file.fopen`.
+    fn part_starts(&self, t: &[u8], p: &str) -> bool {
+        self.k == Tk::Word
+            && t[self.s..self.e].split(|&c| c == b'.').any(|part| {
+                part.len() >= p.len() && part[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+            })
     }
     fn is_p(&self, b: u8) -> bool {
         self.k == Tk::Punct && self.q == b
@@ -124,7 +150,7 @@ fn word_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'@') || b >= 0x80
 }
 
-/// Tokens from `from`, one batch: up to the first `;` after `MAX_TOKENS` tokens, or `MAX_BATCH_TOKENS`.
+/// Tokens from `from`, one batch: up to the first `;` after `MAX_TOKENS` tokens.
 /// `standard`: a backslash is an ordinary byte in `'...'` (standard SQL, PostgreSQL, SQLite, SQL Server, Oracle)
 /// instead of an escape (MySQL). Returns the tokens, where the next batch starts, and whether a `\'` was seen
 /// in a `'...'` literal (the two readings differ).
@@ -141,13 +167,11 @@ fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
         ce: e,
         closed: true,
         q,
-        lc: [0; 24],
+        lc: [0; LC_LEN],
         lcl: 0,
     };
     while i < n {
-        if v.len() >= MAX_BATCH_TOKENS
-            || (v.len() >= MAX_TOKENS && v.last().is_some_and(|k| k.is_p(b';')))
-        {
+        if v.len() >= MAX_TOKENS && v.last().is_some_and(|k| k.is_p(b';')) {
             break;
         }
         let b = t[i];
@@ -213,10 +237,10 @@ fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
                 j += 1;
             }
             let mut tok = blank(Tk::Word, i, j, 0);
-            for (idx, &c) in t[i..j].iter().take(24).enumerate() {
+            for (idx, &c) in t[i..j].iter().take(LC_LEN).enumerate() {
                 tok.lc[idx] = c.to_ascii_lowercase();
             }
-            tok.lcl = (j - i).min(24);
+            tok.lcl = (j - i).min(LC_LEN);
             v.push(tok);
             i = j;
             continue;
@@ -352,16 +376,15 @@ fn analyse_toks(
         } else if !k.closed {
             true
         } else if k.q == b'"' {
-            content.iter().any(|&c| {
-                matches!(
-                    c,
-                    b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b';' | b'(' | b'\\'
-                )
-            })
+            // Anything that can separate SQL words: white space, a comment (`DROP/**/TABLE`), a quote, `;`,
+            // `(` or an escape.
+            content
+                .iter()
+                .any(|&c| c <= b' ' || matches!(c, b'\'' | b';' | b'(' | b'\\' | b'/'))
         } else {
             toks[i.saturating_sub(3)..i]
                 .iter()
-                .any(|p| p.is("exec") || p.is("execute") || p.is("sp_executesql"))
+                .any(|p| p.is("exec") || p.is("execute") || p.is_name(t, "sp_executesql"))
         };
         if recurse {
             if k.q == b'"' && memchr::memchr(b'\\', content).is_some() {
@@ -429,13 +452,14 @@ fn analyse_toks(
             "openrowset",
             "opendatasource",
         ];
-        if FUNCS.iter().any(|f| k.is(f))
-            || k.is("sys_exec")
-            || k.is("sys_eval")
-            || k.starts("utl_file")
-            || k.starts("utl_http")
-            || k.starts("utl_tcp")
-            || k.starts("utl_smtp")
+        // Schema- or database-qualified names count too: `master..xp_cmdshell`, `pg_catalog.pg_read_file`.
+        if FUNCS.iter().any(|f| k.is_name(t, f))
+            || k.is_name(t, "sys_exec")
+            || k.is_name(t, "sys_eval")
+            || k.part_starts(t, "utl_file")
+            || k.part_starts(t, "utl_http")
+            || k.part_starts(t, "utl_tcp")
+            || k.part_starts(t, "utl_smtp")
         {
             end = Some(k.e);
         } else if k.is("load_file") && next.is_some_and(|n| n.is_p(b'(')) {
@@ -722,7 +746,12 @@ fn classify(t: &[u8], st: &[Tok], base: usize, hits: &mut Vec<Hit>) -> Option<us
     }
     if v.is("exec") || v.is("execute") {
         let n = nx?;
-        if n.starts("sp_") || n.starts("xp_") || n.is_p(b'(') || n.starts("@") {
+        // A system procedure, also when qualified: `master..xp_cmdshell`, `dbo.sp_executesql`.
+        let callee = n.last_part(t);
+        let system = callee.len() >= 3
+            && (callee[..3].eq_ignore_ascii_case(b"sp_")
+                || callee[..3].eq_ignore_ascii_case(b"xp_"));
+        if system || n.is_p(b'(') || n.starts("@") {
             return Some(fi);
         }
         return None;
@@ -975,5 +1004,64 @@ mod tests {
         let text = r"SELECT '\'; DROP TABLE users; --'";
         assert!(has(text, V_DDL, "DROP TABLE"));
         assert!(found(r"SELECT 'it\'s fine' AS s").is_empty());
+    }
+
+    #[test]
+    fn r2_qualified_file_os_names() {
+        for (text, m) in [
+            ("EXEC master..xp_cmdshell 'whoami'", "master..xp_cmdshell"),
+            (
+                "EXEC master.dbo.xp_cmdshell 'whoami'",
+                "master.dbo.xp_cmdshell",
+            ),
+            ("EXEC master.dbo.sp_OACreate 'x'", "master.dbo.sp_OACreate"),
+            (
+                "SELECT pg_catalog.pg_read_file('/etc/passwd')",
+                "pg_catalog.pg_read_file",
+            ),
+            (
+                "SELECT SYS.UTL_FILE.FOPEN('d','f','w') FROM dual",
+                "SYS.UTL_FILE.FOPEN",
+            ),
+        ] {
+            assert!(has(text, V_FILE, m), "{text}");
+        }
+        assert!(has(
+            "SELECT 1; EXEC master..xp_cmdshell 'whoami'",
+            V_STACK,
+            "; EXEC"
+        ));
+        assert!(has(
+            "EXEC dbo.sp_executesql 'DROP TABLE users'",
+            V_DDL,
+            "DROP TABLE"
+        ));
+        assert!(found("SELECT my_xp_cmdshell_log FROM t").is_empty());
+    }
+
+    #[test]
+    fn r2_comment_separated_sql_in_a_json_string() {
+        assert!(has(
+            r#"{"query":"DROP/**/TABLE/**/users"}"#,
+            V_DDL,
+            "DROP/**/TABLE"
+        ));
+        assert!(has(
+            r#"{"sql":"DELETE/**/FROM/**/users"}"#,
+            V_DML,
+            "DELETE/**/FROM/**/users"
+        ));
+        assert!(found(r#"{"path":"/usr/bin/x","url":"https://a.example/b"}"#).is_empty());
+    }
+
+    #[test]
+    fn r2_one_long_statement_is_never_cut() {
+        // Past the old hard cut of 262 144 tokens inside one statement, the DELETE after the CTE was the start
+        // of no statement.
+        let text = format!(
+            "WITH x AS (SELECT {}1) DELETE FROM users",
+            "1,".repeat(140_000)
+        );
+        assert!(has(&text, V_DML, "DELETE FROM users"));
     }
 }
