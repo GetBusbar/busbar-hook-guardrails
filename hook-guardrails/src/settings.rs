@@ -136,17 +136,43 @@ const KEYS: [&str; 10] = [
     "refuse_logprobs",
 ];
 
+/// GUARDRAILS §6 keys accepted only with their one implemented value (`count: new` is what the engine does).
+const FIXED: [(&str, &str); 1] = [("count", "new")];
+
+/// GUARDRAILS §6 keys that are documented but not implemented: refused with a clear message. (`mask_style` is
+/// per definition today; an instance-wide style is not implemented.)
+const NOT_YET: [&str; 5] = [
+    "mask_style",
+    "allowlist_ref",
+    "lists_ref",
+    "schemas_ref",
+    "custom",
+];
+
 impl Settings {
     /// Parse the settings document, refusing unknown top-level keys (a misspelt key must fail at open, not
     /// silently leave a guardrail off).
     pub(crate) fn parse(json: &[u8]) -> Result<Settings, String> {
-        let doc: serde_json::Value =
+        let mut doc: serde_json::Value =
             serde_json::from_slice(json).map_err(|e| format!("settings: {e}"))?;
-        if let Some(k) = doc
-            .as_object()
-            .and_then(|o| o.keys().find(|k| !KEYS.contains(&k.as_str())))
-        {
-            return Err(format!("settings: unknown key `{k}`"));
+        if let Some(o) = doc.as_object_mut() {
+            // GUARDRAILS §6 keys whose only implemented value is the default: that value is accepted (and is what
+            // the engine does), any other value fails at open rather than being silently ignored.
+            for (key, only) in FIXED {
+                if let Some(v) = o.remove(key) {
+                    if v.as_str() != Some(only) {
+                        return Err(format!(
+                            "settings: `{key}` supports only \"{only}\" (other values are not implemented)"
+                        ));
+                    }
+                }
+            }
+            if let Some(k) = o.keys().find(|k| NOT_YET.contains(&k.as_str())) {
+                return Err(format!("settings: `{k}` is not supported yet"));
+            }
+            if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+                return Err(format!("settings: unknown key `{k}`"));
+            }
         }
         serde_json::from_value(doc).map_err(|e| format!("settings: {e}"))
     }
@@ -370,6 +396,14 @@ pub fn resolve(
     let mut per_kind = [(mode, Action::Off); SpanKind::ALL.len()];
     for k in SpanKind::ALL {
         if kinds_allowed & k.bit() == 0 {
+            // A kind the definition does not list stays off unless the operator opts it in with an explicit
+            // `action_by_kind` entry (GUARDRAILS §4.1: tool calls and arguments are opt-in per guardrail).
+            if let Some(a) = op_keys
+                .iter()
+                .find_map(|(_, r)| r.action_by_kind.get(&k).copied())
+            {
+                per_kind[k.idx()] = (mode, a);
+            }
             continue;
         }
         let mut chosen: Option<(Specificity, Action)> = None;

@@ -300,6 +300,8 @@ mod tests {
         assert_eq!(p.as_slice(), &[(0, 10, 22, 2, 4)]);
     }
 
+    /// Equivalence guard for the binary-searched segment lookup (F284/F365): the output matches the linear scan.
+    /// It is not a red-before-green test; the change is a complexity fix with identical output.
     #[test]
     fn raw_pieces_skip_segments_outside_the_range() {
         let mut st = Stream::new(SpanKind::User, true, false);
