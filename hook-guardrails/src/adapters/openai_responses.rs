@@ -5,7 +5,12 @@
 //!
 //! Request: `instructions` is `system`; `input` is a string (`user`) or a list of items. Message items take
 //! their kind from `role`; `function_call` / `custom_tool_call` arguments are `tool_call`; `*_output` items
-//! are `tool_result`; reasoning items (`summary[].text`, `content[].text`) are `reasoning`. New spans are the
+//! are `tool_result`; reasoning items (`summary[].text`, `content[].text`) are `reasoning`. Built-in tool calls
+//! carry their payload elsewhere, also `tool_call`: `local_shell_call` `action.command[]`, `shell_call`
+//! `action.commands[]`, `apply_patch_call` `operation.diff`, `code_interpreter_call` `code` and `computer_call`
+//! `action.text`; `shell_call_output` `output[].stdout/stderr` and code interpreter `outputs[].logs` are
+//! `tool_result`; `mcp_list_tools` `tools[].description` (and descriptions in `input_schema`) are
+//! `tool_description`. New spans are the
 //! input items after the last model-output item (GUARDRAILS §2). `input_image` parts and non-text files are
 //! opaque; an `input_file` whose `file_data` is a `data:text/*;base64,` URL is decoded and screened.
 //!
@@ -18,7 +23,10 @@
 //! Streams: deltas are joined per `(output_index, content_index)` (per `summary_index` for reasoning
 //! summaries) and closed by their `.done` event or `response.output_item.done`. The full text repeated on
 //! `.done` events, `content_part` events, `output_item` events and the final `response.completed` is screened
-//! as its own span, so a masked value is masked in every copy.
+//! as its own span, so a masked value is masked in every copy. Code interpreter code, shell commands (per
+//! `command_index`), shell output (stdout and stderr per `command_index`) and the audio transcript are joined
+//! the same way. An event cut off at the end of the window is read as far as it goes; a malformed event can't
+//! be screened, so the body fails as malformed.
 
 use super::{
     key, push_base64, push_json, push_single, sse_events, Adapter, Cx, Joiner, ParseError, Parsed,
@@ -41,10 +49,7 @@ impl Adapter for OpenaiResponses {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_request(buf, out),
-            Direction::Output if cx.is_sse(buf) => {
-                parse_stream(buf, out);
-                Ok(())
-            }
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
             Direction::Output => parse_response(buf, out),
         }
     }
@@ -72,6 +77,10 @@ enum Field {
     Args,
     /// A `data:text/*;base64,` file body (the JStr covers the base64 only).
     FileData,
+    /// Tool output inside a call item (code interpreter `outputs[].logs`): `tool_result` whatever the item.
+    Result,
+    /// A tool description (`mcp_list_tools` `tools[]`): `tool_description` whatever the item.
+    Desc,
 }
 
 /// An input or output item.
@@ -104,6 +113,14 @@ enum Top {
     Input,
     PartText,
     Annotation,
+    /// `code` (`response.code_interpreter_call_code.done`).
+    Code,
+    /// `command` (`response.shell_call_command.added` / `.done`).
+    Command,
+    /// `delta.stdout` / `delta.stderr`: the joiner family.
+    OutDelta(u32),
+    /// `output[].stdout` / `output[].stderr` (`response.shell_call_output_content.done`).
+    Output,
 }
 
 struct Walker<'b> {
@@ -120,6 +137,7 @@ struct Walker<'b> {
     output_index: u32,
     content_index: u32,
     summary_index: u32,
+    command_index: u32,
 }
 
 impl<'b> Walker<'b> {
@@ -138,6 +156,7 @@ impl<'b> Walker<'b> {
             output_index: 0,
             content_index: 0,
             summary_index: 0,
+            command_index: 0,
         }
     }
 
@@ -269,6 +288,24 @@ impl<'a> Visitor<'a> for Walker<'_> {
                         part.file_text = text_data_url(buf, s);
                     }
                 }
+                // Built-in tool calls: the model-written code, patch, command or typed text.
+                [PathSeg::Key(b"code")]
+                | [PathSeg::Key(b"operation"), PathSeg::Key(b"diff")]
+                | [PathSeg::Key(b"action"), PathSeg::Key(b"text")]
+                | [PathSeg::Key(b"action"), PathSeg::Key(b"command") | PathSeg::Key(b"commands"), PathSeg::Index(_)] => {
+                    it.texts.push((Field::Args, s))
+                }
+                // `shell_call_output.output[]`: the item type makes it `tool_result`.
+                [PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"stdout") | PathSeg::Key(b"stderr")] => {
+                    it.texts.push((Field::Text, s))
+                }
+                [PathSeg::Key(b"outputs"), PathSeg::Index(_), PathSeg::Key(b"logs")] => {
+                    it.texts.push((Field::Result, s))
+                }
+                [PathSeg::Key(b"tools"), PathSeg::Index(_), PathSeg::Key(b"description")]
+                | [PathSeg::Key(b"tools"), PathSeg::Index(_), PathSeg::Key(b"input_schema"), .., PathSeg::Key(b"description")] => {
+                    it.texts.push((Field::Desc, s))
+                }
                 _ => {}
             }
             return;
@@ -307,6 +344,17 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 | PathSeg::Key(b"url")
                 | PathSeg::Key(b"filename")
                 | PathSeg::Key(b"text")] => self.top.push((Top::Annotation, s)),
+                [PathSeg::Key(b"code")] => self.top.push((Top::Code, s)),
+                [PathSeg::Key(b"command")] => self.top.push((Top::Command, s)),
+                [PathSeg::Key(b"delta"), PathSeg::Key(b"stdout")] => {
+                    self.top.push((Top::OutDelta(K_STDOUT), s))
+                }
+                [PathSeg::Key(b"delta"), PathSeg::Key(b"stderr")] => {
+                    self.top.push((Top::OutDelta(K_STDERR), s))
+                }
+                [PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"stdout") | PathSeg::Key(b"stderr")] => {
+                    self.top.push((Top::Output, s))
+                }
                 _ => {}
             },
         }
@@ -330,6 +378,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     [PathSeg::Key(b"output_index")] => &mut self.output_index,
                     [PathSeg::Key(b"content_index")] => &mut self.content_index,
                     [PathSeg::Key(b"summary_index")] => &mut self.summary_index,
+                    [PathSeg::Key(b"command_index")] => &mut self.command_index,
                     _ => return,
                 };
                 if let Some(v) = n() {
@@ -425,6 +474,8 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
                     out.opaque_parts += 1;
                 }
             }
+            Field::Result => push_single(out, buf, s, SpanKind::ToolResult, new, false),
+            Field::Desc => push_single(out, buf, s, SpanKind::ToolDescription, new, false),
         }
     }
 }
@@ -475,11 +526,15 @@ const K_REFUSAL: u32 = 1;
 const K_ARGS: u32 = 2;
 const K_SUMMARY: u32 = 3;
 const K_REASONING: u32 = 4;
+const K_COMMAND: u32 = 5;
+const K_STDOUT: u32 = 6;
+const K_STDERR: u32 = 7;
+const K_TRANSCRIPT: u32 = 8;
 
 /// The most content/summary indexes closed per item on `response.output_item.done`.
 const MAX_SUB: u32 = 64;
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) {
+fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
@@ -487,14 +542,21 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
             continue;
         }
         let mut w = Walker::new(buf, Mode::Event);
-        // Walk within the full buffer so offsets are absolute; a malformed event is skipped.
-        let _ = json::walk(&buf[..ev.data_end], ev.data_start, &mut w);
+        // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
+        // read as far as it goes; a malformed one can't be screened, so the body fails.
+        json::walk(&buf[..ev.data_end], ev.data_start, &mut w)
+            .map_err(|_| ParseError::Malformed("openai_responses stream event"))?;
         w.finish_item();
         let ty: &[u8] = match w.ty {
             Some(s) => json::str_value(buf, s),
             None => ev.event.unwrap_or(b"".as_slice()),
         };
-        let (oi, ci, si) = (w.output_index, w.content_index, w.summary_index);
+        let (oi, ci, si, cmd) = (
+            w.output_index,
+            w.content_index,
+            w.summary_index,
+            w.command_index,
+        );
         // A part is reasoning by its event (`reasoning_summary_part.*`) or its type (`reasoning_text`).
         let part_ty = w
             .part_ty
@@ -519,8 +581,18 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
                     Top::Delta,
                     b"response.function_call_arguments.delta"
                     | b"response.custom_tool_call_input.delta"
-                    | b"response.mcp_call_arguments.delta",
+                    | b"response.mcp_call_arguments.delta"
+                    | b"response.code_interpreter_call_code.delta",
                 ) => Some((key(K_ARGS, oi, 0), SpanKind::ToolCall, false)),
+                (Top::Delta, b"response.shell_call_command.delta") => {
+                    Some((key(K_COMMAND, oi, cmd), SpanKind::ToolCall, false))
+                }
+                (Top::OutDelta(fam), b"response.shell_call_output_content.delta") => {
+                    Some((key(fam, oi, cmd), SpanKind::ToolResult, false))
+                }
+                (Top::Delta, b"response.audio.transcript.delta") => {
+                    Some((key(K_TRANSCRIPT, 0, 0), SpanKind::Transcript, false))
+                }
                 (Top::Delta, b"response.reasoning_summary_text.delta") => {
                     Some((key(K_SUMMARY, oi, si), SpanKind::Reasoning, true))
                 }
@@ -544,8 +616,14 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
                     Top::Arguments,
                     b"response.function_call_arguments.done" | b"response.mcp_call_arguments.done",
                 )
-                | (Top::Input, b"response.custom_tool_call_input.done") => {
-                    Some((SpanKind::ToolCall, false))
+                | (Top::Input, b"response.custom_tool_call_input.done")
+                | (Top::Code, b"response.code_interpreter_call_code.done")
+                | (
+                    Top::Command,
+                    b"response.shell_call_command.added" | b"response.shell_call_command.done",
+                ) => Some((SpanKind::ToolCall, false)),
+                (Top::Output, b"response.shell_call_output_content.done") => {
+                    Some((SpanKind::ToolResult, false))
                 }
                 (
                     Top::Text,
@@ -572,7 +650,14 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
             }
             b"response.function_call_arguments.done"
             | b"response.custom_tool_call_input.done"
-            | b"response.mcp_call_arguments.done" => joiner.close(out, key(K_ARGS, oi, 0)),
+            | b"response.mcp_call_arguments.done"
+            | b"response.code_interpreter_call_code.done" => joiner.close(out, key(K_ARGS, oi, 0)),
+            b"response.shell_call_command.done" => joiner.close(out, key(K_COMMAND, oi, cmd)),
+            b"response.shell_call_output_content.done" => {
+                joiner.close(out, key(K_STDOUT, oi, cmd));
+                joiner.close(out, key(K_STDERR, oi, cmd));
+            }
+            b"response.audio.transcript.done" => joiner.close(out, key(K_TRANSCRIPT, 0, 0)),
             b"response.reasoning_summary_text.done" | b"response.reasoning_summary_part.done" => {
                 joiner.close(out, key(K_SUMMARY, oi, si))
             }
@@ -580,7 +665,15 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
             b"response.output_item.done" => {
                 joiner.close(out, key(K_ARGS, oi, 0));
                 for j in 0..MAX_SUB {
-                    for fam in [K_TEXT, K_REFUSAL, K_SUMMARY, K_REASONING] {
+                    for fam in [
+                        K_TEXT,
+                        K_REFUSAL,
+                        K_SUMMARY,
+                        K_REASONING,
+                        K_COMMAND,
+                        K_STDOUT,
+                        K_STDERR,
+                    ] {
                         joiner.close(out, key(fam, oi, j));
                     }
                 }
@@ -593,4 +686,5 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
             _ => {}
         }
     }
+    Ok(())
 }
