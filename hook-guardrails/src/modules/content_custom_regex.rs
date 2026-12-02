@@ -206,6 +206,7 @@ mod tests {
             path: "/",
             history: false,
             decoded: t,
+            continued: false,
         };
         let mut out = Vec::new();
         m.scan(t, &cx, &mut out);

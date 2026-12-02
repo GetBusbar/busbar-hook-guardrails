@@ -243,6 +243,8 @@ impl Guardrails {
             prefix_len,
             ..probe
         };
+        // The streams may start mid-response: the unit's start is not in the parse buffer.
+        let continued = !input.prior_tail.is_empty() && !input.tail_at_start;
         let mut parsed = Parsed::default();
         if continued_doc {
             // A document continued from the previous window is scanned as raw text, the tail as released
@@ -292,6 +294,7 @@ impl Guardrails {
                     dir,
                     input.path,
                     input.deadline,
+                    continued,
                     &mut scratch.scan,
                     &mut scratch.findings,
                     &mut scratch.errors,
@@ -308,8 +311,16 @@ impl Guardrails {
         // Whole-call module checks (size, parameter limits).
         let mut whole: Vec<(u32, Arc<str>)> = Vec::new();
         {
+            // A resyncing stream gives modules its resynced buffer, so an event or element straddling the window
+            // start is whole; a document gives the window alone (its tail can't be followed structurally).
+            let (call_bytes, call_prefix) = if framing.resyncs() {
+                (buf, prefix_len)
+            } else {
+                (input.bytes, 0)
+            };
             let ccx = CallCx {
-                bytes: input.bytes,
+                bytes: call_bytes,
+                prefix_len: call_prefix,
                 direction: dir,
                 path: input.path,
                 content_type: input.content_type,
@@ -584,9 +595,7 @@ impl Guardrails {
         let list = rewrite::collect(prefix_len, edits, &parsed.streams);
         if framing == Framing::EventStream {
             // Edited frames carry new lengths and CRCs; an edit that can't be reframed fails closed.
-            let tuples: Vec<(usize, usize, Vec<u8>)> =
-                list.into_iter().map(|e| (e.start, e.end, e.with)).collect();
-            return match crate::framing::rebuild_event_stream(buf, prefix_len, &tuples) {
+            return match crate::framing::rebuild_event_stream(buf, prefix_len, &list) {
                 Ok(x) => Decision::Rewrite(x),
                 Err(_) => Decision::Fail(FailReason::Malformed),
             };

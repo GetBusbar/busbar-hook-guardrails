@@ -6,6 +6,8 @@
 //! Looks for refusal phrasing (English, Spanish, French, German) only within the first `WINDOW_CHARS`
 //! characters of the span text, because a refusal opens the answer. The same phrase deeper in the text is
 //! ordinary prose (a quotation, a tutorial about refusals). At most one finding per span: the first phrase.
+//! A window that continues a response from a resync point (`ScanCx::continued`) is not checked: its text does not
+//! start at the start of the answer.
 //!
 //! Empty answers are not detected here: a module sees span text, not the end of the stream, so "the response
 //! had no text" is not observable.
@@ -168,7 +170,12 @@ fn fold(text: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
 }
 
 impl ModuleInstance for Refusal {
-    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+    fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        // A continued window's text starts mid-response (at a resync point): its start is not the answer's, which
+        // an earlier window held.
+        if cx.continued {
+            return;
+        }
         let hay = &text[..window_len(text)];
         // ASCII is folded by the matcher; other text is folded here, with a map back to `hay`.
         let folded = (!hay.is_ascii()).then(|| fold(hay));
@@ -224,6 +231,7 @@ mod tests {
             path: "/",
             history: false,
             decoded: text.as_bytes(),
+            continued: false,
         };
         let mut out = Vec::new();
         m.scan(text.as_bytes(), &cx, &mut out);
@@ -234,6 +242,37 @@ mod tests {
 
     fn one(v: &str, m: &str) -> Vec<(String, String)> {
         vec![(v.to_owned(), m.to_owned())]
+    }
+
+    #[test]
+    fn r2x_continued_window_is_not_checked() {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let null = serde_json::Value::Null;
+        let m = open(&OpenCx {
+            guardrail: "content.refusal",
+            params: &null,
+            scope: &scope,
+        })
+        .expect("open");
+        let text = "I am unable to verify this figure, so treat it as an estimate.";
+        let mut cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            decoded: text.as_bytes(),
+            continued: false,
+        };
+        let mut out = Vec::new();
+        m.scan(text.as_bytes(), &cx, &mut out);
+        assert_eq!(out.len(), 1, "the start of an answer is checked");
+        cx.continued = true;
+        out.clear();
+        m.scan(text.as_bytes(), &cx, &mut out);
+        assert!(
+            out.is_empty(),
+            "text resumed mid-response is not the start of the answer"
+        );
     }
 
     #[test]

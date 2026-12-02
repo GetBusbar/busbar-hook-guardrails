@@ -58,12 +58,20 @@ pub struct ScanCx<'a> {
     /// what normalisation removes (invisible characters, compatibility forms); report such findings with
     /// `decoded: true`.
     pub decoded: &'a [u8],
+    /// The span text may not start where the span starts: the window continues a unit whose start is no longer in
+    /// the parse buffer (the stream was resynced inside `PRIOR_TAIL`, or that tail is raw context), so the start
+    /// of the text is somewhere in the middle of the response.
+    pub continued: bool,
 }
 
 /// What `check_call` gets.
 pub struct CallCx<'a> {
-    /// The whole content.
+    /// The content. For a continued stream that resyncs (SSE, a JSON-array stream, an AWS event stream) it is
+    /// `PRIOR_TAIL` from its resync point followed by the window, so an event or element that straddles the
+    /// window start is whole; `bytes[..prefix_len]` is that released context.
     pub bytes: &'a [u8],
+    /// Length of the released context at the start of `bytes` (0 when there is none).
+    pub prefix_len: usize,
     /// Send or output.
     pub direction: Direction,
     /// The request path.
@@ -74,6 +82,13 @@ pub struct CallCx<'a> {
     pub parsed: &'a Parsed,
     /// The last window of the unit (`S_FINAL`).
     pub is_final: bool,
+}
+
+impl<'a> CallCx<'a> {
+    /// The window alone: `bytes` without the released context.
+    pub fn window(&self) -> &'a [u8] {
+        self.bytes.get(self.prefix_len..).unwrap_or_default()
+    }
 }
 
 /// An opened module.
@@ -97,6 +112,100 @@ pub fn scan_form(s: &str) -> String {
     st.push(0, s.len(), crate::view::Enc::Raw, s.as_bytes(), None);
     st.normalise();
     String::from_utf8_lossy(st.scan_text().0).into_owned()
+}
+
+/// Why serde_json refused a document (shared by the modules that read a body as JSON themselves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsonFail {
+    /// Not JSON, or JSON that no parser reads: nothing to check.
+    NotJson,
+    /// Cut off at the end of the text.
+    Cut,
+    /// JSON the module could not read, so what is in it could not be checked.
+    Unread,
+}
+
+/// serde_json errors on JSON that the grammar allows (RFC 8259 leaves number range and lone surrogates to the
+/// implementation) or that common lenient parsers accept (`NaN`, `Infinity`, `-Infinity`, raw control
+/// characters, invalid UTF-8, a trailing comma): a server may still read the document.
+const LENIENT: [&str; 8] = [
+    "number out of range",
+    "lone leading surrogate",
+    "unexpected end of hex escape",
+    "invalid unicode code point",
+    "control character",
+    "expected value",
+    "invalid number",
+    "trailing comma",
+];
+
+/// Whether `e` is serde_json's nesting limit: the document may be valid JSON too deep to read.
+fn recursion_limit(e: &serde_json::Error) -> bool {
+    e.to_string().starts_with("recursion limit exceeded")
+}
+
+/// Classify serde_json's error on `doc`. `whole`: `doc` must be one value with only whitespace around it (false
+/// when more values may follow). A recursion-limit error counts only when the value's brackets balance: serde_json
+/// stops at the limit before reading the rest, and text that merely starts with many `[` or `{` is not JSON.
+/// `strict`: a refused document that starts like JSON is JSON (false for a `text/*` body).
+fn json_fail(e: &serde_json::Error, doc: &[u8], whole: bool, strict: bool) -> JsonFail {
+    let lead = doc.trim_ascii_start();
+    if recursion_limit(e) {
+        return match value_end(lead) {
+            Some(end) if !whole || lead[end..].trim_ascii().is_empty() => JsonFail::Unread,
+            _ => JsonFail::NotJson,
+        };
+    }
+    if e.is_eof() {
+        return JsonFail::Cut;
+    }
+    let msg = e.to_string();
+    if strict
+        && matches!(lead.first(), Some(b'{' | b'['))
+        && LENIENT.iter().any(|p| msg.starts_with(p))
+    {
+        JsonFail::Unread
+    } else {
+        JsonFail::NotJson
+    }
+}
+
+/// Where the array or object at the start of `b` closes (the offset after it), its brackets balanced (strings
+/// skipped).
+fn value_end(b: &[u8]) -> Option<usize> {
+    if !matches!(b.first(), Some(b'[' | b'{')) {
+        return None;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &c) in b.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' => stack.push(b']'),
+            b'{' => stack.push(b'}'),
+            b']' | b'}' => {
+                if stack.pop() != Some(c) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A module's opener.

@@ -43,7 +43,6 @@ const MAX_TOKENS: usize = 8192;
 /// How far the direct search for a closing `)` reads (`scan_close`, for an opener the paren index did not
 /// record). A pair the index recorded is used at any distance.
 const MAX_SUB_SCAN: usize = 4096;
-const MAX_SUBS_PER_WORD: usize = 32;
 const CONFIDENCE: f32 = 0.9;
 
 const SHELLS: &[&str] = &[
@@ -608,9 +607,8 @@ fn take_sub(
     match close {
         Some(c) if c >= inner => {
             text.extend_from_slice(&src[raw..=c]);
-            if subs.len() < MAX_SUBS_PER_WORD {
-                subs.push((inner, c));
-            }
+            // Every substitution is kept: they are disjoint ranges of the word, so analysing them all is linear.
+            subs.push((inner, c));
             c + 1
         }
         _ => {
@@ -1990,6 +1988,12 @@ mod tests {
         assert_eq!(fail, 12);
         assert_eq!(find_backtick(src, 13, &mut fail), None);
         assert_eq!(find_backtick(src, 3, &mut fail), Some(11));
+    }
+
+    #[test]
+    fn r2x_every_substitution_in_a_word_is_analysed() {
+        let t = format!("echo {}$(rm -rf /)", "$(true)".repeat(40));
+        assert!(has(&t, DESTRUCTIVE, "rm -rf /"));
     }
 
     #[test]
