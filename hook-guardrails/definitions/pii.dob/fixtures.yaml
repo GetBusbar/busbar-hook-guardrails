@@ -4,6 +4,16 @@ cases:
     text: "Patient DOB: 1985-07-23, admitted today"
     expect:
       - { variant: dob, match: "1985-07-23" }
+  - name: json key dob
+    kind: tool_result
+    text: "{\"dob\": \"1985-07-23\"}"
+    expect:
+      - { variant: dob, match: "1985-07-23" }
+  - name: single-quoted key dob
+    kind: tool_result
+    text: "{'dob': '1985-07-23'}"
+    expect:
+      - { variant: dob, match: "1985-07-23" }
   - name: us month first
     text: "Date of birth 07/23/1985"
     expect:

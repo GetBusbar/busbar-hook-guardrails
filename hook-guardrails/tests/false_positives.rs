@@ -205,7 +205,7 @@ fn external_corpus_stays_within_budget() {
         return; // Optional: CI sets it when a labelled corpus is available.
     };
     let mut text = String::new();
-    for e in std::fs::read_dir(&dir).expect("corpus dir").flatten() {
+    for e in std::fs::read_dir(dir).expect("corpus dir").flatten() {
         if let Ok(t) = std::fs::read_to_string(e.path()) {
             text.push_str(&t);
             text.push('\n');

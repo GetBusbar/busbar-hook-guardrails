@@ -55,7 +55,7 @@ fn every_definition_has_fixtures_and_they_pass() {
     let mut failures = Vec::new();
     for d in &cat.definitions {
         let f = defs_dir().join(&d.id).join("fixtures.yaml");
-        let yaml = match std::fs::read_to_string(&f) {
+        let yaml = match std::fs::read_to_string(f) {
             Ok(y) => y,
             Err(_) => {
                 failures.push(format!("{}: missing fixtures.yaml", d.id));

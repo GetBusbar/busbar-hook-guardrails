@@ -24,6 +24,8 @@ variants:
         - "dob)"
         - "dob-"
         - "dob="
+        - "dob\""
+        - "dob'"
         - "(dob"
         - "d.o.b"
         - "date of birth"

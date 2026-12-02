@@ -8,6 +8,15 @@ cases:
     text: "SIN: 130-692-544"
     expect:
       - { variant: sin, match: "130-692-544" }
+  - name: bare sin word before the number
+    text: "my SIN 130 692 544 please"
+    expect:
+      - { variant: sin, match: "130 692 544" }
+  - name: json key sin
+    kind: tool_result
+    text: "{\"sin\": \"130692544\"}"
+    expect:
+      - { variant: sin, match: "130692544" }
   - name: sin plain nine digits
     text: "Social Insurance Number 123456782 on file"
     expect:

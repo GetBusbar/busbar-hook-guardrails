@@ -32,7 +32,7 @@ variants:
     default_action: log
   - id: script-url
     class: format
-    pattern: '(?i)(?-u:\b)(?:java|vb)[\t\r\n]{0,8}script[\t\r\n]{0,8}:[A-Za-z0-9_$(\[!~/''"`+\-]'
+    pattern: '(?i)(?-u:\b)(?:java|vb)[\t\r\n]{0,8}script[\t\r\n]{0,8}:[A-Za-z0-9_$(\[!~/''"`+%\\\-]'
     keywords: ["script"]
     confidence: { base: 0.9, with_context: 0.9 }
     default_action: log

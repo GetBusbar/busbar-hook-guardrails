@@ -31,10 +31,10 @@ variants:
   - id: swift
     class: context
     pattern: '(?-u:\b)[A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?(?-u:\b)'
-    keywords: [swift, "bic ", "bic:", "bic=", "bic code", "bank identifier"]
+    keywords: [swift, "bic ", "bic:", "bic=", "bic code", "\"bic\"", "'bic'", "bank identifier"]
     validators: [bank_bic_country]
     context:
-      words: [swift, "bic ", "bic:", "bic=", "bic code", "bank identifier"]
+      words: [swift, "bic ", "bic:", "bic=", "bic code", "\"bic\"", "'bic'", "bank identifier"]
       window: 40
     confidence: { base: 0.5, with_context: 0.9 }
     default_action: log

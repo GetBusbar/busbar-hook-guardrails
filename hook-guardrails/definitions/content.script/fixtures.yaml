@@ -35,6 +35,18 @@ cases:
     direction: output
     expect:
       - { variant: script-url, match: "JaVaScRiPt:v" }
+  - name: javascript url with a percent-encoded first character
+    text: '<a href="javascript:%61lert(document.cookie)">x</a>'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: script-url, match: "javascript:%" }
+  - name: javascript url with a backslash escape first
+    text: '[x](javascript:alert(1))'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: script-url, match: 'javascript:\' }
   - name: javascript url with a tab inside the scheme
     text: "href=java\tscript:alert(1)"
     kind: tool_result
