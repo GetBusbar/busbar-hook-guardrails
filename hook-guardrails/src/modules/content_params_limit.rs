@@ -7,7 +7,8 @@
 //!
 //! A parameter name is looked up under that name at the top level of the body. Inside the known nested
 //! containers `generationConfig` / `generation_config` (Gemini) and `inferenceConfig` / `inference_config`
-//! (Bedrock) it is looked up under its own name and its camelCase form, plus these aliases (in either case):
+//! (Bedrock) it is looked up under its own name, its camelCase form and its snake_case form (so a configured
+//! `maxOutputTokens` matches `max_output_tokens` and the reverse), plus these aliases (in either case):
 //! `max_tokens`, `max_completion_tokens` and `max_output_tokens` also match `maxOutputTokens` and `maxTokens`;
 //! `n` also matches `candidateCount`. A `max` value may be a number or a string holding one (protobuf JSON, as
 //! Gemini reads it, accepts both).
