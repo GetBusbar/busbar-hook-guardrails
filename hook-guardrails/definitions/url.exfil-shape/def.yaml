@@ -6,7 +6,7 @@ description: >
   Any http or https URL in model output whose host, path, query or fragment looks built to smuggle data to an
   attacker: long high-entropy parameter values, base64 or hex segments, many parameters, data-like keys
   (data, q, payload, d, c) with long values, and DNS-exfiltration hosts with long random subdomain labels.
-  Markdown images are covered by exfil.markdown. Configure trusted hosts in `params.url.exfil-shape.allow_hosts`
+  Markdown images are covered by exfil.markdown. Configure trusted hosts in `params."url.exfil-shape".allow_hosts`
   (a host and all its subdomains are skipped).
 applies_to:
   directions: [output]

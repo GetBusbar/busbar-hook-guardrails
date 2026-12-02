@@ -3,7 +3,7 @@ id: content.size
 version: 1
 title: Request size limits
 description: >
-  Rejects oversized requests. Operator limits in `params.content.size`: `max_body_bytes` (the whole request
+  Rejects oversized requests. Operator limits in `params."content.size"`: `max_body_bytes` (the whole request
   body), `max_messages` (system, user, assistant and tool-result messages), `max_message_chars` (the longest
   single message) and `max_total_chars` (all message text together). At least one limit must be set.
 applies_to:

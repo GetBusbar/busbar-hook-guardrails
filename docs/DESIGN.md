@@ -247,7 +247,7 @@ Send/output gates never raise `ServeError::Invocation` or `HookPrerequisite`. Th
 - `output_holdback_bytes` (engine default 0) keeps the last N bytes **of x′, after the whole chain**, unreleased in each non-final window. They lead the next window's content, so they count once: they enter `PRIOR_TAIL` only when they are released.
 - **Several gates:** the unit's holdback is the maximum across its gates.
 - **New fact `S_RELEASE_LEN`.** This is the byte offset in the current content where the **held-back tail begins**. Content before it is released after this chain; content from it onward is held for the next window. It is **informational**: block, mask and strip act on all the content, holdback included. For every gate except the last, it is **provisional**, because a later gate's rewrite in the tail moves the final boundary.
-  - **Plugins act on every complete finding in the content, the holdback included.** The only deferral is a match that reaches the end of the content in a non-final window, which may be truncated; the holdback carries it whole into the next window. A finding is counted when it is acted on. `S_RELEASE_LEN` lets plugins see where the release boundary is, for diagnostics.
+  - **Plugins act on every complete finding in the content, the holdback included.** The only deferral is a match that reaches the end of the content in a non-final window and starts in the held-back tail (at or after `S_RELEASE_LEN`), where it may be truncated; one starting earlier is acted on now; the holdback carries it whole into the next window. A finding is counted when it is acted on. `S_RELEASE_LEN` lets plugins see where the release boundary is, for diagnostics.
   - A rewrite that changes length moves the boundary. Core computes the holdback from the final x′.
 - **Flushes:** at the unit's `End`, at forced cuts (follow exchange, upgrade commit, `port_upstream.rs:829-835`) and at a ceiling cut, the holdback is screened as part of the window and released.
 - **Sizing.** Holdback is measured in wire bytes. Guardrails set **8 KiB** holdback with **16 KiB** windows, so a split value of up to about 8 KiB of wire bytes is masked whole. That covers about 40–120 characters of streamed SSE text (GUARDRAILS §5).
@@ -507,7 +507,7 @@ GUARDRAILS.md specifies the catalogue. Any send or output plugin must:
    - Network I/O goes through host FETCH on `on_io`.
 4. **Windows.**
    - Use `PRIOR_TAIL` and the holdback.
-   - Act on every complete finding; defer only a match that reaches the end of a non-final window's content; count findings when they are acted on.
+   - Act on every complete finding; defer only a match that reaches the end of a non-final window's content and starts in the held-back tail (at or after `S_RELEASE_LEN`); count findings when they are acted on.
 5. **Metrics.**
    - The plugin's own `guardrail_unscreened_total`, separate from core's.
    - 8 keys and 256 label sets per metric per instance; label values are at most 64 bytes (`busbar-ports/src/metric.rs:34-38`).

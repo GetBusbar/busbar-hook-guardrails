@@ -57,3 +57,7 @@ codegen-units = 1
 [profile.bench]
 lto = "fat"
 codegen-units = 1
+
+# Dependencies (regex-automata, aho-corasick, unicode-normalization) run optimised under `cargo test`.
+[profile.test.package."*"]
+opt-level = 2

@@ -7,7 +7,7 @@ description: >
   `temperature`) or that carry a parameter the operator has denied (for example `logit_bias` or `tools`).
   Checks the top-level request keys and the known nested locations (Gemini `generationConfig`, Bedrock
   `inferenceConfig`). It can only reject a request; it never rewrites one. Configure the limits in
-  `params.content.params-limit` as `{"max": {"max_tokens": 4096}, "deny": ["logit_bias"]}`.
+  `params."content.params-limit"` as `{"max": {"max_tokens": 4096}, "deny": ["logit_bias"]}`.
 applies_to:
   directions: [send]
   kinds: [system, user, tool_result]

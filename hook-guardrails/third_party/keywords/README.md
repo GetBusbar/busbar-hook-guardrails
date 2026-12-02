@@ -8,7 +8,7 @@
 - Licence: Creative Commons Attribution 4.0 International (CC-BY-4.0),
   https://creativecommons.org/licenses/by/4.0/. Attribution: Shutterstock, Inc. and the LDNOOBW contributors.
   Add this attribution to NOTICE (GUARDRAILS §9 W0h).
-- Use: bundled into `content.keywords` and enabled only when `params.content.keywords.starter` is `true`.
+- Use: bundled into `content.keywords` and enabled only when `params."content.keywords".starter` is `true`.
   The list is subjective and coarse (it was built to keep suggestions clean, not to judge intent), so the
   guardrail's default action for it is `log`.
 - The list contains material many will find offensive.
