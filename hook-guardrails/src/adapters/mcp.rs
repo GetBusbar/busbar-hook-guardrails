@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use super::{
     is_text_media, push_base64, push_single, sse_events, value, Adapter, Cx, ParseError, Parsed,
 };
-use crate::json::{self, path_is, path_starts, JStr, PathSeg, Visitor};
+use crate::json::{path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -105,13 +105,12 @@ fn parse_body(
         blobs: Vec::new(),
         text_owners: HashSet::new(),
     };
-    let r = json::walk(b, i, &mut v);
+    let r = super::walk_one(b, i, &mut v);
     // A message cut off at the end of the window still yields what was read.
     if v.in_msg {
         v.flush();
     }
-    r.map(|_| ())
-        .map_err(|_| ParseError::Malformed("mcp: malformed JSON"))
+    r.map_err(|_| ParseError::Malformed("mcp: malformed JSON"))
 }
 
 /// A string inside a content block, by its path below the block.

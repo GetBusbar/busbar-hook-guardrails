@@ -284,7 +284,7 @@ impl<'b> Visitor<'b> for Doc<'b> {
             | [PathSeg::Key(b"artifact"), PathSeg::Key(b"lastChunk")] => self.last_chunk |= on,
             [PathSeg::Key(b"final")] => self.final_ |= on,
             [PathSeg::Key(b"artifact"), PathSeg::Key(b"index")] => {
-                self.artifact_index = std::str::from_utf8(raw).ok().and_then(|x| x.parse().ok());
+                self.artifact_index = super::index_num(raw);
             }
             _ => {}
         }
@@ -413,7 +413,7 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
 
 fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
     let mut d = Doc::new(buf, request);
-    json::walk(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))?;
+    super::walk_one(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))?;
     emit(&d, buf, out, None);
     Ok(())
 }
@@ -424,7 +424,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut d = Doc::new(buf, false);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        json::walk(&buf[..ev.data_end], ev.data_start, &mut d)
+        super::walk_one(&buf[..ev.data_end], ev.data_start, &mut d)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, buf, out, Some(&mut arts));
         if d.final_ {

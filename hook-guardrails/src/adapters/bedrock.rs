@@ -10,9 +10,9 @@
 //!   `html`, `csv`; also `markdown`, `text`) and base64 `source.bytes` is decoded and screened, `source.text` /
 //!   `source.content[].text` read as text, and a document's `context` follows the document; other documents,
 //!   `image`, `video` and `audio` are opaque. `reasoningContent.reasoningText.text` is `reasoning` and signed;
-//!   `redactedContent` is opaque. `toolConfig.tools[].toolSpec.description` is `tool_description`. New spans
-//!   are those after the last assistant message. `promptVariables.*.text` (values filled into a Prompt
-//!   management prompt) are new `user` spans.
+//!   `redactedContent` is opaque. `toolConfig.tools[].toolSpec.description` and every `description` inside its
+//!   `inputSchema.json` are `tool_description`. New spans are those after the last assistant message.
+//!   `promptVariables.*.text` (values filled into a Prompt management prompt) are new `user` spans.
 //! - **Converse response:** `output.message.content[]`, the same blocks, all new.
 //! - **ConverseStream:** AWS event-stream binary framing (`application/vnd.amazon.eventstream`): prelude (total
 //!   length u32 BE, headers length u32 BE, prelude CRC), headers, a JSON payload, message CRC. CRCs are not
@@ -37,8 +37,8 @@ use std::borrow::Cow;
 use base64::Engine;
 
 use super::{
-    anthropic, key, push_base64, push_json, push_single, tag_msg, value, Adapter, Cx, Joiner,
-    ParseError, Parsed,
+    anthropic, index_num, key, push_base64, push_json, push_single, tag_msg, value, walk_one,
+    Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -177,7 +177,7 @@ impl<'a> Visitor<'a> for Top {
 
 fn sniff(buf: &[u8]) -> Result<Top, ParseError> {
     let mut t = Top::default();
-    json::walk(buf, 0, &mut t).map_err(|_| ParseError::Malformed("bedrock body"))?;
+    walk_one(buf, 0, &mut t).map_err(|_| ParseError::Malformed("bedrock body"))?;
     if t.block == Some(false) {
         // Truncated inside a block that had no `type` yet.
         t.untyped_block = true;
@@ -373,7 +373,13 @@ impl<'a> Visitor<'a> for Body<'a> {
             || path_is(p, &["system", "*", "guardContent", "text", "text"])
         {
             self.items.push((None, Cat::System, s));
-        } else if path_is(p, &["toolConfig", "tools", "*", "toolSpec", "description"]) {
+        } else if path_is(p, &["toolConfig", "tools", "*", "toolSpec", "description"])
+            // Every `description` inside the tool's input schema: the model reads them as instructions.
+            || (path_starts(
+                p,
+                &["toolConfig", "tools", "*", "toolSpec", "inputSchema", "json"],
+            ) && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+        {
             self.items.push((None, Cat::ToolDesc, s));
         } else if path_is(p, &["promptVariables", "*", "text"]) {
             self.items.push((None, Cat::PromptVar, s));
@@ -396,7 +402,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         doc: None,
         opaque: 0,
     };
-    json::walk(buf, 0, &mut v).map_err(|_| ParseError::Malformed("bedrock converse body"))?;
+    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("bedrock converse body"))?;
     if let Some(d) = v.doc.take() {
         // Truncated inside a document.
         v.docs.push(d);
@@ -701,7 +707,7 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
             self.wrapper = w;
         }
         if path_is(p, &["contentBlockIndex"]) {
-            if let Some(n) = std::str::from_utf8(raw).ok().and_then(|s| s.parse().ok()) {
+            if let Some(n) = index_num(raw) {
                 self.index = n;
                 self.saw_index = true;
             }
@@ -750,7 +756,7 @@ fn parse_event_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut v = StreamEv::default();
         // A frame cut off at the end of the buffer walks as truncated; a payload that is not JSON can't be
         // screened, so the body fails.
-        json::walk(&buf[..pe], ps, &mut v)
+        walk_one(&buf[..pe], ps, &mut v)
             .map_err(|_| ParseError::Malformed("bedrock stream event"))?;
         out.opaque_parts += v.opaque;
         let idx = v.index;
@@ -793,7 +799,7 @@ struct AnthEv {
 impl<'a> Visitor<'a> for AnthEv {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
-            if let Some(n) = std::str::from_utf8(raw).ok().and_then(|s| s.parse().ok()) {
+            if let Some(n) = index_num(raw) {
                 self.index = n;
             }
         }
@@ -831,7 +837,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
         return;
     };
     let mut v = AnthEv::default();
-    if json::walk(&dec, 0, &mut v).is_err() {
+    if walk_one(&dec, 0, &mut v).is_err() {
         out.opaque_parts += 1;
         return;
     }
@@ -858,7 +864,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
 /// event (another model family's body) can't be screened and is counted opaque.
 fn converse_chunk(c: JStr, dec: &[u8], joiner: &mut Joiner, out: &mut Parsed) {
     let mut v = StreamEv::default();
-    let walked = json::walk(dec, 0, &mut v).is_ok();
+    let walked = walk_one(dec, 0, &mut v).is_ok();
     if !walked || v.chunk.is_some() || matches!(v.wrapper, None | Some(b"chunk")) {
         out.opaque_parts += 1;
         return;

@@ -10,11 +10,13 @@
 //! `action.commands[]`, `apply_patch_call` `operation.diff`, `code_interpreter_call` `code` and `computer_call`
 //! `action.text`; `shell_call_output` `output[].stdout/stderr` and code interpreter `outputs[].logs` are
 //! `tool_result`; `mcp_list_tools` `tools[].description` (and descriptions in `input_schema`) are
-//! `tool_description`. `web_search_call` `action.query`/`action.queries[]`/`action.pattern` and
-//! `file_search_call` `queries[]` are `tool_call`. A stored-prompt reference's `prompt.variables` values (a
-//! string, or `{type: input_text, text}`) are new `user` text; image and file variables are opaque. New spans
-//! are the input items after the last model-output item (GUARDRAILS §2). `input_image` parts and non-text
-//! files are opaque; an `input_file` whose `file_data` is a `data:text/*;base64,` URL is decoded and screened.
+//! `tool_description`, as are request `tools[].description` and every `description` in a tool's `parameters`.
+//! `web_search_call` `action.query`/`action.queries[]`/`action.pattern` and `file_search_call` `queries[]` are
+//! `tool_call`. A stored-prompt reference's `prompt.variables` values (a string, or `{type: input_text, text}`)
+//! are new `user` text; image and file variables are opaque. New spans are the input items after the last
+//! model-output item (GUARDRAILS §2), except `instructions` and system/developer messages, which are always
+//! history (§11a O12). `input_image` parts and non-text files are opaque; an `input_file` whose `file_data` is
+//! a `data:text/*;base64,` URL is decoded and screened.
 //!
 //! Signed scope: reasoning items carrying `encrypted_content`. In a stream the encrypted content arrives
 //! last (on `response.output_item.done`), so every streamed reasoning text is signed (the item type decides).
@@ -35,10 +37,10 @@
 use std::collections::HashMap;
 
 use super::{
-    key, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx, Joiner,
-    ParseError, Parsed,
+    index_num, key, push_base64, push_json, push_single, sse_events, tag_msg, value, walk_one,
+    Adapter, Cx, Joiner, ParseError, Parsed,
 };
-use crate::json::{self, index_at, path_is, JStr, PathSeg, Visitor};
+use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -331,7 +333,11 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     self.top.push((Top::Instructions, s));
                 } else if path_is(p, &["input"]) {
                     self.top.push((Top::InputString, s));
-                } else if path_is(p, &["tools", "*", "description"]) {
+                } else if path_is(p, &["tools", "*", "description"])
+                    // Every `description` inside a function tool's parameter schema is read as instructions.
+                    || (path_starts(p, &["tools", "*", "parameters"])
+                        && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+                {
                     self.top.push((Top::ToolDesc, s));
                 } else if let [PathSeg::Key(b"prompt"), PathSeg::Key(b"variables"), PathSeg::Key(_), rest @ ..] =
                     p
@@ -398,11 +404,6 @@ impl<'a> Visitor<'a> for Walker<'_> {
             }
             Mode::Response => {}
             Mode::Event => {
-                let n = || {
-                    std::str::from_utf8(raw)
-                        .ok()
-                        .and_then(|s| s.parse::<u32>().ok())
-                };
                 let slot = match p {
                     [PathSeg::Key(b"output_index")] => &mut self.output_index,
                     [PathSeg::Key(b"content_index")] => &mut self.content_index,
@@ -410,7 +411,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     [PathSeg::Key(b"command_index")] => &mut self.command_index,
                     _ => return,
                 };
-                if let Some(v) = n() {
+                if let Some(v) = index_num(raw) {
                     *slot = v;
                 }
             }
@@ -489,17 +490,19 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
         t if t.ends_with(b"_output") => Some((SpanKind::ToolResult, false)),
         _ => None,
     };
+    // A caller's system/developer message is history wherever it sits (GUARDRAILS §11a O12).
+    let text_new = new && !(side == Side::Request && matches!(text, Some((SpanKind::System, _))));
     for &(f, s) in &it.texts {
         match f {
             Field::Args => push_single(out, buf, s, SpanKind::ToolCall, new, false),
             Field::Text | Field::Annot => {
                 if let Some((kind, signed)) = text {
-                    push_single(out, buf, s, kind, new, signed);
+                    push_single(out, buf, s, kind, text_new, signed);
                 }
             }
             Field::FileData => {
                 let kind = text.map_or(SpanKind::User, |(k, _)| k);
-                let mut st = Stream::new(kind, new, false);
+                let mut st = Stream::new(kind, text_new, false);
                 if push_base64(&mut st, buf, s) {
                     if !st.text.is_empty() {
                         out.streams.push(st);
@@ -516,7 +519,7 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walker::new(buf, Mode::Request);
-    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))?;
+    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))?;
     w.finish_item();
     let last_out = w
         .items
@@ -526,9 +529,8 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         .max();
     for &(top, s) in &w.top {
         match top {
-            Top::Instructions => {
-                push_single(out, buf, s, SpanKind::System, last_out.is_none(), false)
-            }
+            // The caller's system prompt is history (GUARDRAILS §11a O12).
+            Top::Instructions => push_single(out, buf, s, SpanKind::System, false, false),
             Top::InputString => push_single(out, buf, s, SpanKind::User, true, false),
             Top::ToolDesc => push_single(out, buf, s, SpanKind::ToolDescription, true, false),
             Top::PromptVar => push_single(out, buf, s, SpanKind::User, true, false),
@@ -548,7 +550,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walker::new(buf, Mode::Response);
-    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))?;
+    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))?;
     w.finish_item();
     for it in &w.items {
         emit_item(out, buf, it, Side::Response, true);
@@ -637,7 +639,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut w = Walker::new(buf, Mode::Event);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        json::walk(&buf[..ev.data_end], ev.data_start, &mut w)
+        walk_one(&buf[..ev.data_end], ev.data_start, &mut w)
             .map_err(|_| ParseError::Malformed("openai_responses stream event"))?;
         w.finish_item();
         let ty_value = w.ty.map(|s| value(buf, s));
