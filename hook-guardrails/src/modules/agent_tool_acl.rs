@@ -133,9 +133,48 @@ impl Policy {
 }
 
 /// serde_json refused a document only because it nests deeper than its recursion limit: valid JSON this module
-/// could not read.
-fn too_deep(e: &serde_json::Error) -> bool {
-    e.to_string().starts_with("recursion limit exceeded")
+/// could not read. serde_json stops at the limit before reading the rest, so the document must also be one
+/// balanced array or object: text that merely starts with many `[` or `{` is not JSON.
+fn too_deep(e: &serde_json::Error, doc: &[u8]) -> bool {
+    e.to_string().starts_with("recursion limit exceeded") && balanced(doc)
+}
+
+/// Is `doc` one JSON array or object whose brackets balance (strings skipped), with only whitespace around it?
+fn balanced(doc: &[u8]) -> bool {
+    let b = doc.trim_ascii();
+    if !matches!(b.first(), Some(b'[' | b'{')) {
+        return false;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &c) in b.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' => stack.push(b']'),
+            b'{' => stack.push(b'}'),
+            b']' | b'}' => {
+                if stack.pop() != Some(c) {
+                    return false;
+                }
+                if stack.is_empty() {
+                    return i + 1 == b.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Parse a body into JSON values: the whole body, or (event stream / NDJSON) one value per line. The flag is
@@ -148,7 +187,7 @@ fn values(bytes: &[u8], content_type: &str) -> (Vec<Value>, bool) {
     if !sse {
         match serde_json::from_slice::<Value>(bytes) {
             Ok(v) => return (vec![v], false),
-            Err(e) => deep = too_deep(&e),
+            Err(e) => deep = too_deep(&e, bytes),
         }
     }
     let mut out = Vec::new();
@@ -162,7 +201,7 @@ fn values(bytes: &[u8], content_type: &str) -> (Vec<Value>, bool) {
         }
         match serde_json::from_slice::<Value>(l) {
             Ok(v) => out.push(v),
-            Err(e) => deep |= too_deep(&e),
+            Err(e) => deep |= too_deep(&e, l),
         }
     }
     (out, deep)
@@ -485,6 +524,14 @@ mod tests {
             JSON,
             r#"{"method":"tools/call","params":{"name":"ok_tool","arguments":{"a":[[[]]]}}}"#
         ));
+    }
+
+    #[test]
+    fn open_brackets_in_non_json_are_not_too_deep() {
+        let body = format!("some text\n{}\n", "[".repeat(130));
+        assert!(!blocked(deny(&["*"]), Direction::Send, JSON, &body));
+        let sse = format!("data: {}\n\n", "[".repeat(130));
+        assert!(!blocked(deny(&["*"]), Direction::Output, SSE, &sse));
     }
 
     #[test]

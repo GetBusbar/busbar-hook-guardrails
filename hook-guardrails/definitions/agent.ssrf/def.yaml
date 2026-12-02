@@ -42,6 +42,7 @@ guarantee: >
   alone. Names are never resolved: DNS rebinding, and any public hostname that resolves to an internal
   address, are not covered. Redirects, URLs assembled from several arguments, encoded (base64, double
   percent-encoded) URLs and addresses split by spaces are not detected. The file, gopher and dict schemes
-  are reported even when the host is in allow_hosts. Ranges not listed (for example 198.18.0.0/15) are not
+  are reported even when the host is in allow_hosts. A URL whose host is longer than 1,024 bytes (no real
+  host is) is reported unread. Ranges not listed (for example 198.18.0.0/15) are not
   reported. Default action is block.
 corpus: corpus/agent.ssrf/
