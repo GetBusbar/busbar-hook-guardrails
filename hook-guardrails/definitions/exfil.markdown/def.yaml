@@ -31,7 +31,7 @@ rank: 60
 mask:
   placeholder: '[LINK REMOVED]'
 guarantee: >
-  Absolute http(s) and protocol-relative URLs in inline and reference-style markdown images, HTML img src
+  Absolute http(s) and protocol-relative URLs in inline and reference-style markdown images, HTML img src and srcset
   attributes, inline links and autolinks are parsed and checked. The finding covers the whole image or link, so
   strip removes it. A reference-style image is found only when its definition is in the same text. Bare URLs,
   relative URLs and data URIs are not flagged. Data hidden in a short or low-entropy URL is not detected.

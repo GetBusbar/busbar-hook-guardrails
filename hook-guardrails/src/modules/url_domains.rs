@@ -29,7 +29,23 @@ pub const NAME: &str = "url_domains";
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_ENTRY_BYTES: usize = 253;
-const MAX_URL_BYTES: usize = 4096;
+/// Longest host or bare-domain token normalised, in bytes.
+const MAX_HOST_BYTES: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes walked or parsed by the scheme-URL pass, for the linear-work test.
+    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_work(n: usize) {
+    WORK.with(|w| w.set(w.get() + n));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn count_work(_n: usize) {}
 
 /// TLDs accepted for bare domains (lowercase). Country codes that collide with common file extensions
 /// (`cc`, `md`, `ml`, `mm`, `pl`, `pm`, `ps`, `py`, `rs`, `sh`, `so`) and `zip`, `mov`, `name` are left out on
@@ -390,7 +406,7 @@ struct UrlDomains {
 
 /// Normalise a host or domain: IDNA (lowercase, punycode), no trailing dot.
 fn norm_host(s: &str) -> Option<String> {
-    if s.is_empty() || s.len() > MAX_URL_BYTES {
+    if s.is_empty() || s.len() > MAX_HOST_BYTES {
         return None;
     }
     let u = Url::parse(&format!("http://{s}/")).ok()?;
@@ -631,6 +647,7 @@ impl UrlDomains {
                         }
                         end = rest + i + c.len_utf8();
                     }
+                    count_work(end - rest);
                     UrlRun {
                         end,
                         trimmed: [
@@ -659,6 +676,7 @@ impl UrlDomains {
             let auth_end =
                 memchr::memchr3(b'/', b'?', b'#', &b[auth..end]).map_or(end, |i| auth + i);
             // Content the parser refuses is not marked covered, so the bare-domain pass still sees its host.
+            count_work(auth_end - st);
             let Ok(u) = Url::parse(&s[st..auth_end]) else {
                 continue;
             };
@@ -839,17 +857,18 @@ mod tests {
     }
 
     #[test]
-    fn r1rev_many_urls_in_one_run_take_linear_time() {
-        // 200 000 `://` in one 1.4 MB run. Walking (and parsing) up to 4 KiB per `://`, or looking each bare
-        // token up in every covered range, takes minutes; one walk of the run takes about a second.
+    fn r1rev_many_urls_in_one_run_take_linear_work() {
+        // 20 000 `://` in one 140 KB run. Walking (and parsing) the rest of the run per `://` is quadratic;
+        // the run is walked once and each `://` parses only its scheme and authority. The work is counted,
+        // not timed.
         let i = inst(&["evil.com"], &[]);
-        let mut t = "http://".repeat(200_000);
+        let mut t = "http://".repeat(20_000);
         t.push_str("evil.com/x");
-        let started = std::time::Instant::now();
+        WORK.with(|w| w.set(0));
         let f = run(&i, t.as_bytes());
-        let took = started.elapsed();
+        let work = WORK.with(|w| w.get());
         assert_eq!(f, vec![denied("http://evil.com/x")]);
-        assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+        assert!(work <= 4 * t.len(), "work {work} for {} bytes", t.len());
     }
 
     #[test]
