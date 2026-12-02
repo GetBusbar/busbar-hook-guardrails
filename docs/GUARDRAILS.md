@@ -544,7 +544,7 @@ rules:
   pii.bank/iban: { action: block }
   secrets.gitleaks/generic-x: { action: off }
   injection.*: { mode: monitor }
-pack: pci-pan-starter              # pack layer (§3 precedence)
+pack: payment-cards                # pack layer (§3 precedence)
 default_mode: monitor
 count: new                         # only `new` is implemented; `all` is refused at open
 block_scope: new                   # new | all
