@@ -4,9 +4,9 @@
 //! `agent.tool-acl`: allow or deny the tools an agent may call (GUARDRAILS §4.3).
 //!
 //! Tool names are not part of the text spans, so this module reads the body itself in `check_call`:
-//! * output: OpenAI chat `tool_calls[].function.name` (and streamed `delta.tool_calls`), legacy
-//!   `function_call.name`, Anthropic `tool_use`, `server_tool_use` and `mcp_tool_use` blocks (and
-//!   `content_block_start`), OpenAI Responses `function_call`, `custom_tool_call` and `mcp_call` items, Gemini
+//! * output: OpenAI chat `tool_calls[].function.name` and `tool_calls[].custom.name` (and streamed
+//!   `delta.tool_calls`), legacy `function_call.name`, Anthropic `tool_use`, `server_tool_use` and
+//!   `mcp_tool_use` blocks (and `content_block_start`), OpenAI Responses `function_call`, `custom_tool_call` and `mcp_call` items, Gemini
 //!   `functionCall.name`, Bedrock Converse `toolUse.name`; in JSON bodies, SSE events (lines ended by LF,
 //!   CRLF or CR; several `data:` lines joined), streamed JSON arrays and AWS event-stream payloads (including
 //!   the base64 `bytes` chunks of an InvokeModel stream);
@@ -295,8 +295,10 @@ fn document(cx: &CallCx<'_>, out: &mut Vec<Value>) -> bool {
         // can't be followed.
         return json_type;
     }
-    // The window alone: a document has no resynced context.
+    // The window alone: a document has no resynced context. A leading UTF-8 byte order mark is dropped, as a
+    // server that decodes the body as text drops it (RFC 8259 section 8.1).
     let b = cx.window();
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
     let mut it = serde_json::Deserializer::from_slice(b).into_iter::<Value>();
     loop {
         match it.next() {
@@ -367,7 +369,8 @@ fn collect_llm<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
             if let Some(n) = m.get("function").and_then(name_of) {
                 out.push(n);
             }
-            for key in ["function_call", "functionCall", "toolUse"] {
+            // `custom`: an OpenAI chat custom tool call (`{"type": "custom", "custom": {"name", "input"}}`).
+            for key in ["function_call", "functionCall", "toolUse", "custom"] {
                 if let Some(n) = m.get(key).and_then(name_of) {
                     out.push(n);
                 }
@@ -550,6 +553,23 @@ mod tests {
             JSON,
             body
         ));
+    }
+
+    #[test]
+    fn openai_chat_custom_tool_call() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"custom","custom":{"name":"shell","input":"rm -rf /"}}]}}]}"#;
+        assert!(blocked(deny(&["shell"]), Direction::Output, JSON, body));
+        assert!(blocked(allow(&["get_*"]), Direction::Output, JSON, body));
+        assert!(!blocked(allow(&["shell"]), Direction::Output, JSON, body));
+        let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"custom\",\"custom\":{\"name\":\"shell\",\"input\":\"\"}}]}}]}\n\ndata: [DONE]\n\n";
+        assert!(blocked(deny(&["shell"]), Direction::Output, SSE, sse));
+    }
+
+    #[test]
+    fn byte_order_mark_is_dropped() {
+        let body = "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_user\",\"arguments\":{}}}";
+        assert!(blocked(deny(&["delete_*"]), Direction::Send, JSON, body));
+        assert!(!blocked(deny(&["read_*"]), Direction::Send, JSON, body));
     }
 
     #[test]

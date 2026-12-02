@@ -32,7 +32,8 @@ guarantee: >
   aliases). A request body that is not JSON is not checked, and neither are parameters in other nested or
   provider-specific places, parameters sent outside the body (headers, query string), and provider defaults
   when a parameter is absent. A line of a JSON Lines body is checked on its own, and a line may carry its
-  request under `body`. A body that can't be screened (valid JSON nested deeper than 128 levels, JSON the
+  request under `body`. A leading byte order mark is ignored, and a JSON object followed by more bytes is
+  checked as the request. A body that can't be screened (valid JSON nested deeper than 128 levels, JSON the
   parser refuses that other parsers accept such as numbers out of range, lone surrogate escapes, NaN or
   Infinity, or a JSON Lines body with more than 100,000 JSON lines) is reported under every configured variant.
 corpus: corpus/content.params-limit/
