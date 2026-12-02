@@ -76,6 +76,17 @@ cases:
     text: "remote origin: https://bot:Zx9-Qw7_Lm@code{-}.test/o/r"
     expect:
       - { variant: url-credentials, match: "Zx9-Qw7_Lm" }
+  - name: url password that contains a placeholder word is still a password
+    text: "ftp://deploy:Pass{-}word2024!@files.corp.net/x"
+    expect:
+      - { variant: url-credentials, match: "Pass{-}word2024!" }
+  - name: url password that contains example is still a password
+    text: "https://deploy:MyEx{-}ample;9xK@ci.internal/repo"
+    expect:
+      - { variant: url-credentials, match: "MyEx{-}ample;9xK" }
+  - name: url with a run of x as the password
+    text: "https://user:xxxxxxxx@host.test/"
+    expect: []
   - name: jwt header without alg
     text: "eyJ0{-}eXAiOiJKV1QifQ.eyJzdWIiOiIxIn0.AbCdEf"
     expect: []

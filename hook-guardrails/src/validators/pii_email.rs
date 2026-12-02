@@ -4,7 +4,9 @@
 //! Email address shape checks for `pii.email`: the rules a regex can't express cheaply.
 //!
 //! Limits follow RFC 5321 section 4.5.3.1 (local part 64 octets, total 254 characters) and RFC 1035 /
-//! RFC 5890 (labels of 1..=63 octets, no leading or trailing hyphen).
+//! RFC 5890 (labels of 1..=63, no leading or trailing hyphen). Labels and the total are counted in characters,
+//! as the pattern and the guarantee count them: RFC 5890 bounds the punycode A-label in octets, not the UTF-8
+//! bytes of a Unicode label, so a byte count would drop valid internationalised addresses.
 
 use super::ValidatorFn;
 use unicode_normalization::char::is_combining_mark;
@@ -44,19 +46,19 @@ pub fn email_shape(b: &[u8]) -> bool {
     let Some((local, domain)) = s.rsplit_once('@') else {
         return false;
     };
-    if s.len() > 254 || local.is_empty() || local.len() > 64 {
+    if s.chars().count() > 254 || local.is_empty() || local.len() > 64 {
         return false;
     }
     if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
         return false;
     }
-    // The 254-character total above already holds the domain to at most 252, inside RFC 1035's 253.
+    // The 254-character total above already holds the domain to at most 252 characters.
     let labels: Vec<&str> = domain.split('.').collect();
     if labels.len() < 2 {
         return false;
     }
     for l in &labels {
-        if l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-') {
+        if l.is_empty() || l.chars().count() > 63 || l.starts_with('-') || l.ends_with('-') {
             return false;
         }
         // IDN labels may hold combining marks that are not Alphabetic (Indic viramas) and, under RFC 5892
@@ -137,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_g10_idn_marks_and_hyphenated_punycode() {
+    fn idn_marks_and_hyphenated_punycode() {
         // Indic viramas (U+094D, U+0BCD) are marks, not Alphabetic: labels and TLDs holding them are valid.
         assert!(ok("user@हिन्दी.भारत"));
         assert!(ok("user@example.இந்தியா"));
@@ -155,5 +157,16 @@ mod tests {
         assert!(!ok(&long_label));
         let max_label = format!("a@{}.com", "b".repeat(63));
         assert!(ok(&max_label));
+    }
+
+    #[test]
+    fn unicode_labels_are_counted_in_characters() {
+        // 33 Cyrillic letters are 66 UTF-8 bytes but 33 characters: within the 63-character label limit.
+        let cyrillic = format!("user@{}.com", "д".repeat(33));
+        assert!(ok(&cyrillic));
+        let cjk = format!("user@{}.jp", "例".repeat(30));
+        assert!(ok(&cjk));
+        let too_long = format!("user@{}.com", "д".repeat(64));
+        assert!(!ok(&too_long));
     }
 }

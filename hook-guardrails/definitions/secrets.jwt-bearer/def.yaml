@@ -36,7 +36,14 @@ variants:
     pattern: '(?-u:\b)[A-Za-z][A-Za-z0-9+.-]{1,15}://[A-Za-z0-9_.~%!$&*+,;=-]{1,128}:([A-Za-z0-9_.~%!$&*+,;=:()-]{3,128})@[A-Za-z0-9.-]{1,253}'
     keywords: ["://"]
     secret_group: 1
-    stopwords: [password, passwd, changeme, example, xxxx, "****"]
+    # Placeholders are matched as the whole password (as secrets.db-uri does), so a real password that merely
+    # contains a word such as "password" or "example" is still reported.
+    allowlist:
+      - regexes:
+          - '(?i)^(?:password|passwd|pass|pwd|secret|changeme|change-me|change_me|changethis|example|redacted|null|none|todo|test|your[-_]?password|my[-_]?password)$'
+          - '(?i)^\$[a-z_][a-z0-9_]{0,64}$'
+          - '^%[A-Za-z0-9_]{1,64}%$'
+          - '^[*xX._#-]{3,128}$'
     confidence: { base: 0.9, with_context: 0.9 }
     default_action: mask
 threshold: 0.8

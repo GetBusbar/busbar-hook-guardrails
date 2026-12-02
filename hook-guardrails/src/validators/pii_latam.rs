@@ -264,8 +264,8 @@ mod tests {
     }
 
     // RFC vectors: GODE561231GR8 is the SAT documentation example for persona fisica; SAT970701NN3 is the
-    // SAT's own RFC (persona moral); ABC010101AB1 is computed with the SAT algorithm. The generic RFCs
-    // XAXX010101000 / XEXX010101000 do not satisfy the check digit.
+    // SAT's own RFC (persona moral); ABC010101AB1 is computed with the SAT algorithm. The generic RFC
+    // XAXX010101000 does not satisfy the check digit; XEXX010101000 does (weighted sum 1342 = 11 * 122, check `0`).
     #[test]
     fn rfc_vectors() {
         assert!(latam_rfc(b"GODE561231GR8"));
@@ -275,7 +275,7 @@ mod tests {
         assert!(!latam_rfc(b"GODE561231GR9"));
         assert!(!latam_rfc(b"GODE561331GR8"));
         assert!(!latam_rfc(b"XAXX010101000"));
-        assert!(!latam_rfc(b"XEXX010101000"));
+        assert!(latam_rfc(b"XEXX010101000"));
         assert!(!latam_rfc(b"GODE561231G"));
     }
 }
