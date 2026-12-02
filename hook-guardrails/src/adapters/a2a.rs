@@ -36,7 +36,7 @@ use super::{
     is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx,
     ParseError, Parsed,
 };
-use crate::json::{self, JStr, PathSeg, Visitor};
+use crate::json::{JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -126,7 +126,8 @@ struct Doc<'b> {
     append: bool,
     last_chunk: bool,
     final_: bool,
-    artifact_id: Option<&'b [u8]>,
+    /// The `artifactId`, escapes decoded: a receiver joins `ab` and `a\u0062` as one artifact.
+    artifact_id: Option<Cow<'b, [u8]>>,
     artifact_index: Option<u32>,
 }
 
@@ -179,7 +180,7 @@ impl<'b> Doc<'b> {
 
     /// The identity artifact chunks are joined by.
     fn artifact_ident(&self) -> Vec<u8> {
-        match (self.artifact_id, self.artifact_index) {
+        match (&self.artifact_id, self.artifact_index) {
             (Some(id), _) => id.to_vec(),
             (None, Some(n)) => format!("#{n}").into_bytes(),
             (None, None) => Vec::new(),
@@ -243,7 +244,7 @@ impl<'b> Visitor<'b> for Doc<'b> {
         match r {
             [PathSeg::Key(b"role")] => self.set_role(key, value(buf, s)),
             [PathSeg::Key(b"artifactId")] if slot == Slot::ArtifactUpdate => {
-                self.artifact_id = Some(json::str_value(buf, s));
+                self.artifact_id = Some(value(buf, s));
             }
             // `content[]`: a v0.3 protobuf-JSON message's parts.
             [PathSeg::Key(b"parts" | b"content"), PathSeg::Index(j), tail @ ..] => {
@@ -366,8 +367,8 @@ fn work(_: u64) {}
 fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin>) {
     let ident = d.artifact_ident();
     // The first text part of an artifact update starts or continues the artifact; later ones in the same event
-    // continue it.
-    let mut append = d.append;
+    // continue it. Its stream is looked up once per event, not once per text (each lookup hashes the id).
+    let mut art: Option<usize> = None;
     for part in &d.parts {
         let kind = d.kind_of(part.holder);
         let new = d.is_new(part.holder);
@@ -376,8 +377,14 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
             for &s in &part.text {
                 match (part.holder.2, arts.as_deref_mut()) {
                     (Slot::ArtifactUpdate, Some(j)) => {
-                        let i = j.stream(out, &ident, append);
-                        append = true;
+                        let i = match art {
+                            Some(i) => i,
+                            None => {
+                                let i = j.stream(out, &ident, d.append);
+                                art = Some(i);
+                                i
+                            }
+                        };
                         j.set_open(out, i, !d.last_chunk);
                         push_json(&mut out.streams[i], buf, s);
                     }
@@ -513,6 +520,46 @@ mod tests {
         assert_eq!(out.streams[7].text, b"tail");
         assert!(out.streams.iter().all(|s| s.open));
         assert_eq!(w, N as u64 + 1, "work {w}");
+    }
+
+    #[test]
+    fn escaped_artifact_id_joins_its_artifact() {
+        // R7: the join key was the raw, still-escaped id, so `a\u0062` (which every receiver reads as `ab`)
+        // opened a second stream and the two halves were screened apart.
+        let body = concat!(
+            "data: {\"result\":{\"artifact\":{\"artifactId\":\"ab\",\"parts\":[{\"text\":\"left\"}]},\"append\":false}}\n\n",
+            "data: {\"result\":{\"artifact\":{\"artifactId\":\"a\\u0062\",\"parts\":[{\"text\":\"right\"}]},\"append\":true}}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"leftright");
+    }
+
+    #[test]
+    fn artifact_event_one_lookup_for_all_its_texts() {
+        // R33: every text part of one artifact-update event looked the (long) artifact id up again. Now the
+        // event's stream is resolved once.
+        const T: usize = 500;
+        let id = "i".repeat(1024);
+        let mut parts = String::new();
+        for i in 0..T {
+            if i > 0 {
+                parts.push(',');
+            }
+            let text = match i {
+                0 => "ab",
+                1 => "cd",
+                _ => "",
+            };
+            parts.push_str(&format!("{{\"text\":\"{text}\"}}"));
+        }
+        let body = format!(
+            "data: {{\"result\":{{\"artifact\":{{\"artifactId\":\"{id}\",\"parts\":[{parts}]}}}}}}\n\n"
+        );
+        let (out, w) = measured(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"abcd");
+        assert_eq!(w, 1, "work {w}");
     }
 
     #[test]
