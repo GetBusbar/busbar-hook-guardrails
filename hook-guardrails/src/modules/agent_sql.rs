@@ -453,9 +453,12 @@ fn analyse_toks(
             "opendatasource",
         ];
         // Schema- or database-qualified names count too: `master..xp_cmdshell`, `pg_catalog.pg_read_file`.
-        if FUNCS.iter().any(|f| k.is_name(t, f))
-            || k.is_name(t, "sys_exec")
-            || k.is_name(t, "sys_eval")
+        // The last part is found once per word, not once per name.
+        let last = k.last_part(t);
+        let named = |f: &str| last.eq_ignore_ascii_case(f.as_bytes());
+        if FUNCS.iter().any(|&f| named(f))
+            || named("sys_exec")
+            || named("sys_eval")
             || k.part_starts(t, "utl_file")
             || k.part_starts(t, "utl_http")
             || k.part_starts(t, "utl_tcp")
@@ -720,10 +723,37 @@ fn classify(t: &[u8], st: &[Tok], base: usize, hits: &mut Vec<Hit>) -> Option<us
         return None;
     }
     if v.is("with") {
-        let cte = st[fi + 1..]
-            .windows(2)
-            .take(8)
-            .any(|w| w[0].is("as") && w[1].is_p(b'('));
+        // `AS (` among the first eight tokens after WITH outside parentheses, so a column list
+        // (`WITH t(a, b, c) AS (`) does not count, and with PostgreSQL's `AS [NOT] MATERIALIZED (`.
+        let mut cte = false;
+        let mut paren = 0usize;
+        let mut outer = 0usize;
+        for (j, k) in st.iter().enumerate().skip(fi + 1) {
+            if paren == 0 {
+                if outer == 8 {
+                    break;
+                }
+                outer += 1;
+                if k.is("as") {
+                    let mut m = j + 1;
+                    if st.get(m).is_some_and(|x| x.is("not")) {
+                        m += 1;
+                    }
+                    if st.get(m).is_some_and(|x| x.is("materialized")) {
+                        m += 1;
+                    }
+                    if st.get(m).is_some_and(|x| x.is_p(b'(')) {
+                        cte = true;
+                        break;
+                    }
+                }
+            }
+            if k.is_p(b'(') {
+                paren += 1;
+            } else if k.is_p(b')') {
+                paren = paren.saturating_sub(1);
+            }
+        }
         if !cte {
             return None;
         }
@@ -1063,5 +1093,17 @@ mod tests {
             "1,".repeat(140_000)
         );
         assert!(has(&text, V_DML, "DELETE FROM users"));
+    }
+
+    #[test]
+    fn r3_cte_with_a_column_list_or_materialized() {
+        for text in [
+            "WITH t(a,b,c) AS (SELECT 1,2,3) DELETE FROM users",
+            "WITH RECURSIVE tree(id, parent, name) AS (SELECT 1, 2, 3) DELETE FROM users",
+            "WITH x AS MATERIALIZED (SELECT 1) DELETE FROM users",
+            "WITH x AS NOT MATERIALIZED (SELECT 1) DELETE FROM users",
+        ] {
+            assert!(has(text, V_DML, "DELETE FROM users"), "{text}");
+        }
     }
 }
