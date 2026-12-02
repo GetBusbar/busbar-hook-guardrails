@@ -257,7 +257,15 @@ impl Phone {
         if p == b'(' {
             return i < 2 || !(t[i - 2].is_ascii_alphanumeric() || t[i - 2] == b'_');
         }
-        if is_sep(p) && i >= 2 && t[i - 2].is_ascii_digit() && i - 1 != last_end {
+        // A digit after a digit group and a separator continues that group (`1234 5678`). A `+` or `(` opens a
+        // new number: `try_at` never reads a `+` into a number, and one that read a `(` from the group before has
+        // already failed there.
+        if t[i].is_ascii_digit()
+            && is_sep(p)
+            && i >= 2
+            && t[i - 2].is_ascii_digit()
+            && i - 1 != last_end
+        {
             return false;
         }
         true
@@ -553,6 +561,24 @@ mod tests {
         );
         // A bracket attached to a word is a call or an index, not a bracket around a number.
         assert!(run(&[], "f(+442079460958)").is_empty());
+    }
+
+    #[test]
+    fn r3_number_after_a_short_digit_group() {
+        assert_eq!(
+            run(&[], "Order 12 +14155552671"),
+            one("e164", "+14155552671")
+        );
+        assert_eq!(
+            run(&[], "Tel 07 +44 20 7946 0958"),
+            one("e164", "+44 20 7946 0958")
+        );
+        assert_eq!(
+            run(&["US"], "Apt 4 (415) 555-2671"),
+            one("national", "(415) 555-2671")
+        );
+        // A digit group after another is still not a number of its own.
+        assert!(run(&["US"], "id 1234 4155552671").is_empty());
     }
 
     #[test]

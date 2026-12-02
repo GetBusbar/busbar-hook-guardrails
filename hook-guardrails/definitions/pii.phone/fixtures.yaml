@@ -85,13 +85,13 @@ cases:
   - name: followed by more digits
     text: "serial +141555526719"
     expect: []
-  - name: card number is not a phone
+  - name: card number is not a phone (no default region)
     text: "card 4111 1111 1111 1111"
     expect: []
-  - name: ISO date is not a phone
+  - name: ISO date is not a phone (no default region)
     text: "released 2024-01-15 ok"
     expect: []
-  - name: dotted IP is not a phone
+  - name: dotted IP is not a phone (no default region)
     text: "host 10.20.30.40 up"
     expect: []
   - name: GB number with a wrong leading digit
