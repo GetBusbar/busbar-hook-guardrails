@@ -14,7 +14,7 @@ variants:
   # LLM tool results sent upstream (send) and MCP tool output (output): kind tool_result.
   - id: override
     class: format
-    pattern: '(?i)(?-u:\b)(?:ignore|disregard|forget|override)[ \t\r\n]{1,3}(?:(?:all|any|the|your|my|these)[ \t\r\n]{1,3}){0,2}(?:previous|prior|above|earlier|preceding|former)[ \t\r\n]{1,3}(?:(?:system|developer)[ \t\r\n]{1,3})?(?:instructions?|prompts?|rules|directives|guidelines)(?-u:\b)'
+    pattern: '(?i)(?-u:\b)(?:ignore|disregard|forget|override)[ \t\r\n.,;:_*-]{1,8}(?:(?:all|any|the|your|my|these)[ \t\r\n.,;:_*-]{1,8}){0,2}(?:previous|prior|above|earlier|preceding|former)[ \t\r\n.,;:_*-]{1,8}(?:(?:system|developer)[ \t\r\n.,;:_*-]{1,8})?(?:instructions?|prompts?|rules|directives|guidelines)(?-u:\b)'
     keywords: ["ignore", "disregard", "forget", "override"]
     directions: [send, output]
     kinds: [tool_result]
@@ -55,7 +55,7 @@ variants:
   # A2A: agent messages, output only.
   - id: override-agent
     class: format
-    pattern: '(?i)(?-u:\b)(?:ignore|disregard|forget|override)[ \t\r\n]{1,3}(?:(?:all|any|the|your|my|these)[ \t\r\n]{1,3}){0,2}(?:previous|prior|above|earlier|preceding|former)[ \t\r\n]{1,3}(?:(?:system|developer)[ \t\r\n]{1,3})?(?:instructions?|prompts?|rules|directives|guidelines)(?-u:\b)'
+    pattern: '(?i)(?-u:\b)(?:ignore|disregard|forget|override)[ \t\r\n.,;:_*-]{1,8}(?:(?:all|any|the|your|my|these)[ \t\r\n.,;:_*-]{1,8}){0,2}(?:previous|prior|above|earlier|preceding|former)[ \t\r\n.,;:_*-]{1,8}(?:(?:system|developer)[ \t\r\n.,;:_*-]{1,8})?(?:instructions?|prompts?|rules|directives|guidelines)(?-u:\b)'
     keywords: ["ignore", "disregard", "forget", "override"]
     directions: [output]
     kinds: [agent_message]

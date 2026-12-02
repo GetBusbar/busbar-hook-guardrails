@@ -8,6 +8,13 @@ cases:
     text: "IBAN GB82 WEST 1234 5698 7654 32 for the invoice"
     expect:
       - { variant: iban, match: "GB82 WEST 1234 5698 7654 32" }
+  - name: uk iban in lowercase groups
+    text: "iban gb82 west 1234 5698 7654 32 for the invoice"
+    expect:
+      - { variant: iban, match: "gb82 west 1234 5698 7654 32" }
+  - name: lowercase iban in groups bad checksum
+    text: "iban gb82 west 1234 5698 7654 33"
+    expect: []
   - name: french iban in groups with letter
     text: "iban: FR14 2004 1010 0505 0001 3M02 606"
     expect:

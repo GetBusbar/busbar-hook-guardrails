@@ -7,6 +7,7 @@
 //! RFC 5890 (labels of 1..=63 octets, no leading or trailing hyphen).
 
 use super::ValidatorFn;
+use unicode_normalization::char::is_combining_mark;
 
 /// This family's validators.
 pub const VALIDATORS: &[(&str, ValidatorFn)] = &[("email_shape", email_shape)];
@@ -14,6 +15,7 @@ pub const VALIDATORS: &[(&str, ValidatorFn)] = &[("email_shape", email_shape)];
 /// TLDs that never belong to a deliverable public address (RFC 2606, RFC 6761, RFC 6762, common LAN names).
 const RESERVED_TLDS: &[&str] = &[
     "localhost",
+    "example",
     "localdomain",
     "local",
     "internal",
@@ -57,17 +59,29 @@ pub fn email_shape(b: &[u8]) -> bool {
         if l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-') {
             return false;
         }
-        if !l.chars().all(|c| c == '-' || c.is_alphanumeric()) {
+        // IDN labels may hold combining marks that are not Alphabetic (Indic viramas) and, under RFC 5892
+        // CONTEXTJ, ZERO WIDTH NON-JOINER and JOINER.
+        if !l.chars().all(|c| {
+            c == '-'
+                || c.is_alphanumeric()
+                || is_combining_mark(c)
+                || c == '\u{200C}'
+                || c == '\u{200D}'
+        }) {
             return false;
         }
     }
     let tld = labels[labels.len() - 1];
     let tld_lower = tld.to_lowercase();
     if let Some(rest) = tld_lower.strip_prefix("xn--") {
-        if rest.len() < 2 || !rest.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        if rest.len() < 2 || !rest.bytes().all(|c| c == b'-' || c.is_ascii_alphanumeric()) {
             return false;
         }
-    } else if tld.chars().count() < 2 || !tld.chars().all(char::is_alphabetic) {
+    } else if tld.chars().count() < 2
+        || !tld
+            .chars()
+            .all(|c| c.is_alphabetic() || is_combining_mark(c))
+    {
         return false;
     }
     if RESERVED_TLDS.contains(&tld_lower.as_str()) || FILE_EXTENSIONS.contains(&tld_lower.as_str())
@@ -120,6 +134,17 @@ mod tests {
         assert!(!ok("a..b@example.com"));
         assert!(!ok("user@-example.com"));
         assert!(!ok("user@example-.com"));
+    }
+
+    #[test]
+    fn r2_g10_idn_marks_and_hyphenated_punycode() {
+        // Indic viramas (U+094D, U+0BCD) are marks, not Alphabetic: labels and TLDs holding them are valid.
+        assert!(ok("user@हिन्दी.भारत"));
+        assert!(ok("user@example.இந்தியா"));
+        // Delegated punycode TLDs may contain a hyphen.
+        assert!(ok("anna@bank.xn--vermgensberatung-pwb"));
+        // RFC 2606 reserves .example as a TLD.
+        assert!(!ok("user@mail.example"));
     }
 
     #[test]

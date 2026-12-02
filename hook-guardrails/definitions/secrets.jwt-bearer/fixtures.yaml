@@ -95,7 +95,7 @@ cases:
     text: "Bearer auth{-}entication is required for this endpoint"
     expect: []
   - name: bearer word-like long token has one character class
-    text: "Bearer toke{-}nauthenticationscheme"
+    text: "Bearer qzmx{-}kvjwprtbhnfdlcsg"
     expect: []
   - name: bearer low entropy filler
     text: "Auth{-}orization: Bearer aaaa{-}aaaaaaaaaaaaaaaaaaaaA1"

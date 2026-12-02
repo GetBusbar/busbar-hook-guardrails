@@ -24,6 +24,21 @@ cases:
     text: "user@example.xn--p1ai"
     expect:
       - { variant: email, match: "user@example.xn--p1ai" }
+  - name: punycode TLD with a hyphen
+    text: "mail anna@bank.xn--vermgensberatung-pwb now"
+    expect:
+      - { variant: email, match: "anna@bank.xn--vermgensberatung-pwb" }
+  - name: unicode TLD with a virama
+    text: "write to user@example.இந்தியா today"
+    expect:
+      - { variant: email, match: "user@example.இந்தியா" }
+  - name: unicode label with a virama
+    text: "write to user@हिन्दी.भारत today"
+    expect:
+      - { variant: email, match: "user@हिन्दी.भारत" }
+  - name: rfc 2606 example TLD
+    text: "write to user@mail.example today"
+    expect: []
   - name: numeric first domain label
     text: "x1@163.com"
     expect:
