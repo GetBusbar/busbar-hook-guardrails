@@ -114,14 +114,16 @@ fn strip_fence(s: &str) -> &str {
 }
 
 impl ModuleInstance for Instance {
-    fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+    fn scan(&self, _text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         if cx.kind != SpanKind::Assistant || cx.history {
             return;
         }
         let Some(validator) = self.schemas.get(cx.path).or(self.default.as_ref()) else {
             return;
         };
-        check(validator, text, out);
+        // The reply as the client parses it: normalisation (NFKC, invisible characters dropped) can turn
+        // invalid JSON into valid JSON (fullwidth quotes become ASCII quotes), so it is not what is validated.
+        check(validator, cx.decoded, out);
     }
 }
 
@@ -140,7 +142,7 @@ fn check(validator: &Validator, text: &[u8], out: &mut Vec<ModFinding>) {
             start: 0,
             end: text.len(),
             confidence: 0.95,
-            decoded: false,
+            decoded: true,
         });
     }
 }

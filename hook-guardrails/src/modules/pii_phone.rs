@@ -70,7 +70,7 @@ const TWO_DIGIT_CC: &str = "20 27 30 31 32 33 34 36 39 40 41 43 44 45 46 47 48 4
 
 fn three_digit_cc(n: u32) -> bool {
     matches!(n,
-        212 | 213 | 216 | 218 | 220..=258 | 260..=269 | 290 | 291 | 297..=299
+        211..=213 | 216 | 218 | 220..=258 | 260..=269 | 290 | 291 | 297..=299
         | 350..=359 | 370..=383 | 385..=387 | 389 | 420 | 421 | 423
         | 500..=509 | 590..=599 | 670..=683 | 685..=692
         | 850 | 852 | 853 | 855 | 856 | 880 | 886
@@ -160,9 +160,13 @@ fn has_context(t: &[u8], start: usize, end: usize) -> bool {
     let a = start.saturating_sub(40);
     let b = (end + 12).min(t.len());
     let w: Vec<u8> = t[a..b].iter().map(u8::to_ascii_lowercase).collect();
-    CONTEXT_WORDS
-        .iter()
-        .any(|c| w.windows(c.len()).any(|x| x == c.as_bytes()))
+    // A word starts the match: `tel` in `hotel` or `cell` in `excellent` is not a context word.
+    CONTEXT_WORDS.iter().any(|c| {
+        w.windows(c.len()).enumerate().any(|(k, x)| {
+            let p = a + k;
+            x == c.as_bytes() && (p == 0 || !t[p - 1].is_ascii_alphanumeric())
+        })
+    })
 }
 
 /// Dates (2024-01-15, 15.01.2024) and dotted quads (10.1.2.3) are not phone numbers.
@@ -217,7 +221,8 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
             None => {
                 let known: Vec<&str> = RULES.iter().map(|r| r.region).collect();
                 return Err(format!(
-                    "pii.phone: unsupported default_region {s:?}; supported: {}",
+                    "{}: unsupported default_region {s:?}; supported: {}",
+                    cx.guardrail,
                     known.join(", ")
                 ));
             }
@@ -469,6 +474,40 @@ mod tests {
         );
         assert!(run(&[], "+999 123 456 789").is_empty());
         assert!(run(&[], "+1 415 055 2671").is_empty());
+    }
+
+    #[test]
+    fn context_word_must_start_a_word() {
+        let r = ["US"];
+        for text in [
+            "hotel 4155552671",
+            "string 4155552671",
+            "during 4155552671",
+            "excellent 4155552671",
+            "recall 4155552671",
+        ] {
+            assert!(run(&r, text).is_empty(), "{text}");
+        }
+        assert_eq!(run(&r, "Tel: 4155552671"), one("national", "4155552671"));
+        assert_eq!(
+            run(&r, "telephone 4155552671"),
+            one("national", "4155552671")
+        );
+    }
+
+    #[test]
+    fn south_sudan_calling_code() {
+        assert_eq!(
+            run(&[], "call +211 912 345 678 now"),
+            one("e164", "+211 912 345 678")
+        );
+    }
+
+    #[test]
+    fn dates_and_dotted_quads_rejected_with_a_region() {
+        // These fit the region rule, so only the shape check keeps them out.
+        assert!(run(&["US"], "host 255.255.255.1 up").is_empty());
+        assert!(run(&["DE"], "am 01.02.2024 um").is_empty());
     }
 
     #[test]

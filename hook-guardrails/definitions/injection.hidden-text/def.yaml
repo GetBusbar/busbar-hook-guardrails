@@ -43,7 +43,8 @@ guarantee: >
   Deterministic scan of the pre-normalisation text. Tag characters (U+E0000 to U+E007F) and bidi overrides
   (U+202A to U+202E) are stripped, except a valid emoji tag sequence (a black flag, up to eight lowercase
   letters or digits as tags, then the cancel tag). Isolates (U+2066 to U+2069), runs of two or more
-  directional marks, runs of three or more zero-width characters and runs of two or more variation selectors
-  are logged. A single zero-width joiner or variation selector (emoji, Indic and Persian text) is never
-  reported. Homoglyphs (look-alike letters from other scripts) are not detected.
+  directional marks, runs of three or more zero-width characters (or of zero-width characters, variation
+  selectors and directional marks interleaved) and runs of two or more variation selectors are logged.
+  A single zero-width joiner or variation selector (emoji, Indic and Persian text) is never reported.
+  Homoglyphs (look-alike letters from other scripts) are not detected.
 corpus: corpus/injection.hidden-text/

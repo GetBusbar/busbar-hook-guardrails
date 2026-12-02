@@ -19,12 +19,18 @@ cases:
       - { variant: operator, match: "Acme Corp" }
       - { variant: operator, match: "project falcon" }
   - name: punctuation is a boundary
-    text: "(globex), globex-corp, \"globex\"."
+    text: "(Globex), GLOBEX-corp, \"globex\"."
     params: { lists: { competitors: ["globex"] } }
     expect:
+      - { variant: operator, match: "Globex" }
+      - { variant: operator, match: "GLOBEX" }
       - { variant: operator, match: "globex" }
-      - { variant: operator, match: "globex" }
-      - { variant: operator, match: "globex" }
+  - name: Greek final sigma in any case
+    text: "ΟΔΟΣ and οδος"
+    params: { lists: { roads: ["οδος"] } }
+    expect:
+      - { variant: operator, match: "ΟΔΟΣ" }
+      - { variant: operator, match: "οδος" }
   - name: fullwidth letters are normalised
     text: "ask ＧＬＯＢＥＸ now"
     params: { lists: { competitors: ["Globex"] } }

@@ -139,31 +139,87 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     Ok(Box::new(Custom { pats }))
 }
 
+fn finding(start: usize, end: usize) -> ModFinding {
+    ModFinding {
+        variant: "pattern".to_owned(),
+        start,
+        end,
+        confidence: 1.0,
+        decoded: false,
+    }
+}
+
 impl ModuleInstance for Custom {
     fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
-        let mut n = 0usize;
         for p in &self.pats {
             if let Some(ks) = &p.kinds {
                 if !ks.contains(&cx.kind) {
                     continue;
                 }
             }
+            let mut n = 0usize;
             for m in p.re.find_iter(text) {
                 if m.start() >= m.end() {
                     continue;
                 }
-                out.push(ModFinding {
-                    variant: "pattern".to_owned(),
-                    start: m.start(),
-                    end: m.end(),
-                    confidence: 1.0,
-                    decoded: false,
-                });
+                // Too many matches to list one by one: the rest of the text from this match is one finding, so
+                // a mask or block still covers every later match. Each pattern has its own cap.
+                let end = if n == MAX_FINDINGS {
+                    text.len()
+                } else {
+                    m.end()
+                };
+                out.push(finding(m.start(), end));
                 n += 1;
-                if n >= MAX_FINDINGS {
-                    return;
+                if n > MAX_FINDINGS {
+                    break;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Scope, ScopeSettings};
+    use crate::types::Direction;
+
+    #[test]
+    fn findings_cap_keeps_covering_later_matches_and_patterns() {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let params = serde_json::json!({"patterns": [
+            {"id": "a", "regex": "a"},
+            {"id": "s", "regex": "SECRET"}
+        ]});
+        let m = open(&OpenCx {
+            guardrail: "content.custom-regex",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let text = format!("{}SECRET a", "a ".repeat(MAX_FINDINGS + 100));
+        let t = text.as_bytes();
+        let cx = ScanCx {
+            kind: SpanKind::User,
+            direction: Direction::Send,
+            path: "/",
+            history: false,
+            decoded: t,
+        };
+        let mut out = Vec::new();
+        m.scan(t, &cx, &mut out);
+        let secret = text.find("SECRET").unwrap();
+        assert!(
+            out.iter()
+                .any(|f| f.start == secret && f.end == secret + "SECRET".len()),
+            "a later pattern still runs after the first hits the cap"
+        );
+        let last_a = text.len() - 1;
+        assert!(
+            out.iter().any(|f| f.start <= last_a && f.end > last_a),
+            "matches beyond the cap are still covered"
+        );
+        assert!(out.len() <= MAX_FINDINGS + 2);
     }
 }
