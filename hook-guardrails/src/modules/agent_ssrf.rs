@@ -27,10 +27,6 @@ pub const NAME: &str = "agent_ssrf";
 
 /// Findings reported per text.
 const MAX_FINDINGS: usize = 256;
-/// Longest authority (userinfo, host and port) that is parsed.
-const MAX_AUTHORITY: usize = 512;
-/// Longest bare token that is looked at.
-const MAX_TOKEN: usize = 4096;
 
 /// Hostnames of cloud metadata services (exact match, lowercase).
 const METADATA_HOSTS: &[&str] = &[
@@ -46,6 +42,10 @@ const METADATA_HOSTS: &[&str] = &[
 
 /// Schemes that are reported whatever the host.
 const BAD_SCHEMES: &[&str] = &["file", "gopher", "dict"];
+
+/// WHATWG special schemes (besides `file`): a client parses their authority whatever the number of `/` or `\`
+/// after the colon (`http:\\host`, `http:/host`, `http:host`).
+const SPECIAL_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp"];
 
 struct Ssrf {
     allow_exact: Vec<String>,
@@ -191,6 +191,84 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
+/// Ends a URL authority's host part.
+fn ends_auth(b: u8) -> bool {
+    is_delim(b) || matches!(b, b'/' | b'?' | b'#' | b'\\')
+}
+
+/// Ends a whole URL authority. Userinfo may hold sub-delimiters (`,` `(` `)` `'`) and characters a client
+/// percent-encodes (`{` `}` `|` `^`), so only these end it.
+fn ends_wide_auth(b: u8) -> bool {
+    b <= b' ' || b == 0x7f || matches!(b, b'"' | b'`' | b'<' | b'>' | b'/' | b'?' | b'#' | b'\\')
+}
+
+/// ASCII case-insensitive substring test.
+fn contains_ci(h: &[u8], needle: &[u8]) -> bool {
+    h.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Can this `host[:port]` parse to an internal target at all? Plain ASCII words without a digit, `%`, `:` or
+/// `[` can only be a domain, and the only domains reported contain one of these names; such words skip the
+/// host parser.
+fn may_be_internal(hp: &str) -> bool {
+    let b = hp.as_bytes();
+    !b.is_ascii()
+        || b.iter()
+            .any(|&c| c.is_ascii_digit() || matches!(c, b'%' | b':' | b'['))
+        || contains_ci(b, b"localhost")
+        || contains_ci(b, b"metadata")
+        || contains_ci(b, b"instance-data")
+}
+
+/// Move a scheme start past the letter(s) of a preceding JSON string escape (`\n`, `\t`, `\r`, `\b`, `\f`,
+/// `\uXXXX`), so `\nfile://` reads as `file://`. `at` is where the scheme ends.
+fn skip_escape(b: &[u8], st: usize, at: usize) -> usize {
+    let mut k = 0usize;
+    while st > k && b[st - 1 - k] == b'\\' {
+        k += 1;
+    }
+    if k.is_multiple_of(2) || st >= at {
+        return st;
+    }
+    if matches!(b[st], b'n' | b't' | b'r' | b'b' | b'f') {
+        return st + 1;
+    }
+    if b[st] == b'u' && at - st > 5 && b[st + 1..st + 5].iter().all(u8::is_ascii_hexdigit) {
+        return st + 5;
+    }
+    st
+}
+
+/// `scheme:` at the start of `c`: the scheme, the number of `/` and `\` after the colon, and the rest.
+fn split_scheme(c: &str) -> Option<(&str, usize, &str)> {
+    let p = c.find(':')?;
+    let sch = &c[..p];
+    let first = *sch.as_bytes().first()?;
+    if !first.is_ascii_alphabetic() || !sch.bytes().all(is_scheme_byte) {
+        return None;
+    }
+    let rest = &c[p + 1..];
+    let sep = rest
+        .bytes()
+        .take_while(|&x| x == b'/' || x == b'\\')
+        .count();
+    Some((sch, sep, &rest[sep..]))
+}
+
+/// Drop trailing sentence punctuation, and a `]` with no `[`.
+fn trim_tail(c: &str) -> &str {
+    let mut c = c.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+    if c.ends_with(']') && !c.contains('[') {
+        c = &c[..c.len() - 1];
+    }
+    c
+}
+
+fn scheme_in(list: &[&str], s: &str) -> bool {
+    list.iter().any(|x| x.eq_ignore_ascii_case(s))
+}
+
 impl Ssrf {
     fn allowed(&self, canon: &str) -> bool {
         self.allow_exact.iter().any(|a| a == canon)
@@ -207,7 +285,7 @@ impl Ssrf {
             Some(i) => &auth[i + 1..],
             None => auth,
         };
-        if hp.is_empty() {
+        if hp.is_empty() || !may_be_internal(hp) {
             return false;
         }
         let host_s: String;
@@ -281,8 +359,23 @@ fn push(out: &mut Vec<ModFinding>, variant: &str, start: usize, end: usize, conf
 
 impl ModuleInstance for Ssrf {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
-        let Ok(s) = std::str::from_utf8(text) else {
-            return;
+        // Invalid UTF-8 bytes (a stray byte, a character cut at the window edge) become spaces, so the rest of
+        // the text is still screened and every offset stays the same.
+        let owned: Vec<u8>;
+        let s: &str = match std::str::from_utf8(text) {
+            Ok(s) => s,
+            Err(_) => {
+                let mut v = Vec::with_capacity(text.len());
+                for chunk in text.utf8_chunks() {
+                    v.extend_from_slice(chunk.valid().as_bytes());
+                    v.extend(std::iter::repeat_n(b' ', chunk.invalid().len()));
+                }
+                owned = v;
+                match std::str::from_utf8(&owned) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                }
+            }
         };
         let b = s.as_bytes();
 
@@ -298,25 +391,30 @@ impl ModuleInstance for Ssrf {
             while st > 0 && is_scheme_byte(b[st - 1]) && at - st < 32 {
                 st -= 1;
             }
+            st = skip_escape(b, st, at);
             while st < at && !b[st].is_ascii_alphabetic() {
                 st += 1;
             }
             if st == at {
                 continue;
             }
-            let scheme = s[st..at].to_ascii_lowercase();
             let a_start = at + 3;
-            let mut a_end = a_start;
-            while a_end < b.len()
-                && a_end - a_start <= MAX_AUTHORITY
-                && !is_delim(b[a_end])
-                && !matches!(b[a_end], b'/' | b'?' | b'#' | b'\\')
-            {
+            // The host follows the last `@` of the whole authority (userinfo may be long and may hold
+            // sub-delimiters); it ends at the first delimiter after that.
+            let mut w_end = a_start;
+            while w_end < b.len() && !ends_wide_auth(b[w_end]) {
+                w_end += 1;
+            }
+            let h_start = match memchr::memrchr(b'@', &b[a_start..w_end]) {
+                Some(p) => a_start + p + 1,
+                None => a_start,
+            };
+            let mut a_end = h_start;
+            while a_end < b.len() && !ends_auth(b[a_end]) {
                 a_end += 1;
             }
-            let too_long = a_end - a_start > MAX_AUTHORITY;
-            let bad_scheme = BAD_SCHEMES.contains(&scheme.as_str());
-            let hit = bad_scheme || (!too_long && self.flagged(&s[a_start..a_end], false));
+            let bad_scheme = scheme_in(BAD_SCHEMES, &s[st..at]);
+            let hit = bad_scheme || self.flagged(&s[h_start..a_end], false);
             if !hit {
                 continue;
             }
@@ -347,11 +445,12 @@ impl ModuleInstance for Ssrf {
             while i < b.len() && !is_delim(b[i]) {
                 i += 1;
             }
-            if i - ts > MAX_TOKEN {
-                continue;
-            }
             let tok = &s[ts..i];
             if memchr::memmem::find(tok.as_bytes(), b"://").is_some() {
+                continue;
+            }
+            // A URL without a literal `://` (`http:\/\/host` in JSON, `http:\\host`, `file:/etc/passwd`).
+            if self.scheme_form(trim_tail(tok), ts, out) {
                 continue;
             }
             // `key=value`: look at the value.
@@ -365,20 +464,190 @@ impl ModuleInstance for Ssrf {
                 cs += 2;
                 cand = rest;
             }
-            let mut c = cand.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
-            if c.ends_with(']') && !c.contains('[') {
-                c = &c[..c.len() - 1];
-            }
-            if c.is_empty() {
+            let c = trim_tail(cand);
+            if c.is_empty() || self.scheme_form(c, cs, out) {
                 continue;
             }
             let auth_len = c.find(['/', '?', '#', '\\']).unwrap_or(c.len());
-            if auth_len == 0 || auth_len > 300 {
+            if auth_len == 0 {
                 continue;
             }
             if self.flagged(&c[..auth_len], true) {
                 push(out, "host", cs, cs + c.len(), 0.9);
             }
         }
+    }
+}
+
+impl Ssrf {
+    /// A `scheme:` token without a literal `://`: a forbidden scheme followed by `/` or `\`, or a special scheme
+    /// whose authority is internal. Returns true when the token was such a URL (reported or not).
+    fn scheme_form(&self, c: &str, cs: usize, out: &mut Vec<ModFinding>) -> bool {
+        let Some((scheme, sep, rest)) = split_scheme(c) else {
+            return false;
+        };
+        if scheme_in(BAD_SCHEMES, scheme) && sep > 0 {
+            push(out, "scheme", cs, cs + c.len(), 0.95);
+            return true;
+        }
+        if !scheme_in(SPECIAL_SCHEMES, scheme) {
+            return false;
+        }
+        let a = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        if a > 0 && self.flagged(&rest[..a], false) {
+            push(out, "url", cs, cs + c.len(), 0.95);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Scope, ScopeSettings};
+    use crate::types::{Direction, SpanKind};
+
+    fn scan(text: &[u8]) -> Vec<(String, String)> {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let params = serde_json::Value::Null;
+        let m = open(&OpenCx {
+            guardrail: "agent.ssrf",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let cx = ScanCx {
+            kind: SpanKind::ToolArgs,
+            direction: Direction::Send,
+            path: "/",
+            history: false,
+            decoded: text,
+        };
+        let mut out = Vec::new();
+        m.scan(text, &cx, &mut out);
+        out.into_iter()
+            .map(|f| {
+                (
+                    f.variant,
+                    String::from_utf8_lossy(&text[f.start..f.end]).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn has(got: &[(String, String)], variant: &str, m: &str) -> bool {
+        got.iter().any(|(v, t)| v == variant && t == m)
+    }
+
+    #[test]
+    fn invalid_utf8_does_not_disable_the_scan() {
+        let mut t = b"x \xff y ".to_vec();
+        t.extend_from_slice(b"http://169.254.169.254/latest/meta-data/");
+        let got = scan(&t);
+        assert!(
+            has(&got, "url", "http://169.254.169.254/latest/meta-data/"),
+            "{got:?}"
+        );
+        // A character cut at the end of the window.
+        let mut t = b"curl http://127.0.0.1/admin ".to_vec();
+        t.extend_from_slice(&"é".as_bytes()[..1]);
+        assert!(has(&scan(&t), "url", "http://127.0.0.1/admin"));
+    }
+
+    #[test]
+    fn long_userinfo_does_not_hide_the_host() {
+        let pad = "A".repeat(600);
+        let t = format!("http://{pad}@169.254.169.254/latest/meta-data/");
+        let got = scan(t.as_bytes());
+        assert!(has(&got, "url", &t), "{got:?}");
+        let t = format!("http://{pad}@127.0.0.1/admin");
+        assert!(has(&scan(t.as_bytes()), "url", &t));
+    }
+
+    #[test]
+    fn userinfo_sub_delimiters_do_not_cut_the_authority() {
+        for t in [
+            "http://a,b@169.254.169.254/",
+            "http://x(y@127.0.0.1/",
+            "http://a)b{c}|^@10.0.0.1/",
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(has(&got, "url", t), "{t}: {got:?}");
+        }
+        // Still clean: a public host, and an internal-looking word in a later argument.
+        assert!(scan(b"http://example.com, then localhost-like text").is_empty());
+    }
+
+    #[test]
+    fn urls_without_a_literal_double_slash() {
+        let t = br#"{"url":"http:\/\/169.254.169.254\/latest\/meta-data"}"#;
+        let got = scan(t);
+        assert!(
+            has(&got, "url", r"http:\/\/169.254.169.254\/latest\/meta-data"),
+            "{got:?}"
+        );
+        let got = scan(br"fetch http:\\169.254.169.254\latest");
+        assert!(
+            has(&got, "url", r"http:\\169.254.169.254\latest"),
+            "{got:?}"
+        );
+        assert!(has(
+            &scan(b"get http:/127.0.0.1/x"),
+            "url",
+            "http:/127.0.0.1/x"
+        ));
+        assert!(has(&scan(b"get https:10.0.0.1"), "url", "https:10.0.0.1"));
+        let got = scan(br#"{"path":"file:/etc/passwd"}"#);
+        assert!(has(&got, "scheme", "file:/etc/passwd"), "{got:?}");
+        let got = scan(br#"{"u":"gopher:\/\/example.com:70\/_x"}"#);
+        assert!(
+            has(&got, "scheme", r"gopher:\/\/example.com:70\/_x"),
+            "{got:?}"
+        );
+        let got = scan(br#"{"u":"x=http:\/\/127.0.0.1\/"}"#);
+        assert!(has(&got, "url", r"http:\/\/127.0.0.1\/"), "{got:?}");
+        // Public targets and plain words stay clean.
+        assert!(scan(br#"{"url":"https:\/\/example.com\/a"}"#).is_empty());
+        assert!(scan(b"note: file: see http: and ftp: here").is_empty());
+    }
+
+    #[test]
+    fn json_escape_before_a_scheme_is_not_part_of_it() {
+        let got = scan(br#"{"content":"see\nfile:///etc/passwd"}"#);
+        assert!(has(&got, "scheme", "file:///etc/passwd"), "{got:?}");
+        let got = scan(br#"{"c":"a\tgopher://example.com/_x"}"#);
+        assert!(has(&got, "scheme", "gopher://example.com/_x"), "{got:?}");
+        let got = scan(br#"{"c":"\u0020dict://example.com:11211/stat"}"#);
+        assert!(
+            has(&got, "scheme", "dict://example.com:11211/stat"),
+            "{got:?}"
+        );
+        // An escaped backslash is not an escape of the letter after it.
+        assert!(scan(br#"{"c":"\\nfile://x"}"#)
+            .iter()
+            .all(|(v, _)| v != "scheme"));
+    }
+
+    #[test]
+    fn long_bare_tokens_are_still_checked() {
+        let t = format!("{}=169.254.169.254", "k".repeat(5000));
+        let got = scan(t.as_bytes());
+        assert!(has(&got, "host", "169.254.169.254"), "{got:?}");
+    }
+
+    #[test]
+    fn prefilter_keeps_every_reported_form() {
+        assert!(may_be_internal("LOCALHOST"));
+        assert!(may_be_internal("Metadata.Google.Internal"));
+        assert!(may_be_internal("instance-data"));
+        assert!(may_be_internal("0x7f000001"));
+        assert!(may_be_internal("[::1]"));
+        assert!(may_be_internal("%6cocalhost"));
+        assert!(may_be_internal("ｌocalhost"));
+        assert!(!may_be_internal("hello"));
+        assert!(!may_be_internal("example.com"));
+        let got = scan(b"curl LOCALHOST:80 and http://Metadata.Goog/x");
+        assert!(has(&got, "host", "LOCALHOST:80"), "{got:?}");
+        assert!(has(&got, "url", "http://Metadata.Goog/x"), "{got:?}");
     }
 }

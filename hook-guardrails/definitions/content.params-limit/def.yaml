@@ -30,5 +30,7 @@ guarantee: >
   locations (`generationConfig`, `inferenceConfig`, in snake_case or camelCase). A request body that is not
   JSON is not checked, and neither are parameters in other nested or provider-specific places, parameters
   sent outside the body (headers, query string), and provider defaults when a parameter is absent. A line of a
-  JSON Lines body is checked on its own, and a line may carry its request under `body`.
+  JSON Lines body is checked on its own, and a line may carry its request under `body`. A body that can't be
+  screened (valid JSON nested deeper than 128 levels, or a JSON Lines body over 100,000 non-blank lines) is
+  reported under every configured variant.
 corpus: corpus/content.params-limit/

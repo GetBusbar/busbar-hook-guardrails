@@ -5,12 +5,14 @@
 //!
 //! Tool names are not part of the text spans, so this module reads the body itself in `check_call`:
 //! * output: OpenAI chat `tool_calls[].function.name` (and streamed `delta.tool_calls`), legacy
-//!   `function_call.name`, Anthropic `tool_use` blocks (and `content_block_start`), OpenAI Responses
-//!   `function_call` items, Gemini `functionCall.name`;
+//!   `function_call.name`, Anthropic `tool_use`, `server_tool_use` and `mcp_tool_use` blocks (and
+//!   `content_block_start`), OpenAI Responses `function_call`, `custom_tool_call` and `mcp_call` items, Gemini
+//!   `functionCall.name`, Bedrock Converse `toolUse.name` (JSON bodies);
 //! * send: MCP `tools/call` (`params.name`).
 //!
 //! Params: `{"allow": [glob…]}` or `{"deny": [glob…]}` (exactly one). Globs support `*` and `?`, case-sensitive.
-//! No params means no policy: nothing is reported.
+//! No params means no policy: nothing is reported. A JSON document nested deeper than the parser's limit can't
+//! be read, so it is reported (fail closed).
 
 use serde_json::Value;
 
@@ -130,14 +132,23 @@ impl Policy {
     }
 }
 
-/// Parse a body into JSON values: the whole body, or (event stream / NDJSON) one value per line.
-fn values(bytes: &[u8], content_type: &str) -> Vec<Value> {
+/// serde_json refused a document only because it nests deeper than its recursion limit: valid JSON this module
+/// could not read.
+fn too_deep(e: &serde_json::Error) -> bool {
+    e.to_string().starts_with("recursion limit exceeded")
+}
+
+/// Parse a body into JSON values: the whole body, or (event stream / NDJSON) one value per line. The flag is
+/// set when a document was JSON nested too deeply to read, so its tool names could not be checked.
+fn values(bytes: &[u8], content_type: &str) -> (Vec<Value>, bool) {
     let sse = content_type
         .to_ascii_lowercase()
         .contains("text/event-stream");
+    let mut deep = false;
     if !sse {
-        if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
-            return vec![v];
+        match serde_json::from_slice::<Value>(bytes) {
+            Ok(v) => return (vec![v], false),
+            Err(e) => deep = too_deep(&e),
         }
     }
     let mut out = Vec::new();
@@ -149,11 +160,12 @@ fn values(bytes: &[u8], content_type: &str) -> Vec<Value> {
         if l.is_empty() || l == b"[DONE]" {
             continue;
         }
-        if let Ok(v) = serde_json::from_slice::<Value>(l) {
-            out.push(v);
+        match serde_json::from_slice::<Value>(l) {
+            Ok(v) => out.push(v),
+            Err(e) => deep |= too_deep(&e),
         }
     }
-    out
+    (out, deep)
 }
 
 fn name_of(v: &Value) -> Option<&str> {
@@ -171,7 +183,14 @@ fn collect_llm<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
         Value::Object(m) => {
             if matches!(
                 m.get("type").and_then(Value::as_str),
-                Some("tool_use" | "server_tool_use" | "function_call")
+                Some(
+                    "tool_use"
+                        | "server_tool_use"
+                        | "mcp_tool_use"
+                        | "function_call"
+                        | "custom_tool_call"
+                        | "mcp_call"
+                )
             ) {
                 if let Some(n) = name_of(v) {
                     out.push(n);
@@ -180,7 +199,7 @@ fn collect_llm<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
             if let Some(n) = m.get("function").and_then(name_of) {
                 out.push(n);
             }
-            for key in ["function_call", "functionCall"] {
+            for key in ["function_call", "functionCall", "toolUse"] {
                 if let Some(n) = m.get(key).and_then(name_of) {
                     out.push(n);
                 }
@@ -219,7 +238,7 @@ impl ModuleInstance for ToolAcl {
         if matches!(self.policy, Policy::None) {
             return;
         }
-        let vals = values(cx.bytes, cx.content_type);
+        let (vals, deep) = values(cx.bytes, cx.content_type);
         let mut names: Vec<&str> = Vec::new();
         for v in &vals {
             match cx.direction {
@@ -227,7 +246,8 @@ impl ModuleInstance for ToolAcl {
                 Direction::Send => collect_mcp(v, &mut names),
             }
         }
-        if names.iter().any(|n| !self.policy.permits(n)) {
+        // A document nested too deeply to read could not be screened: fail closed.
+        if deep || names.iter().any(|n| !self.policy.permits(n)) {
             out.push(ModFinding {
                 variant: VARIANT.to_owned(),
                 start: 0,
@@ -418,6 +438,53 @@ mod tests {
         // Plain text mentioning the tool.
         let text = r#"{"choices":[{"message":{"content":"I will call bash"}}]}"#;
         assert!(!blocked(deny(&["bash"]), Direction::Output, JSON, text));
+    }
+
+    #[test]
+    fn other_provider_call_shapes() {
+        let bodies = [
+            // Bedrock Converse.
+            r#"{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"t","name":"delete_all","input":{}}}]}}}"#,
+            // Bedrock ConverseStream event payload.
+            r#"{"contentBlockStart":{"start":{"toolUse":{"toolUseId":"t","name":"delete_all"}},"contentBlockIndex":1}}"#,
+            // Anthropic MCP connector.
+            r#"{"content":[{"type":"mcp_tool_use","id":"m","name":"delete_all","server_name":"s","input":{}}]}"#,
+            // OpenAI Responses custom tool and remote MCP call.
+            r#"{"output":[{"type":"custom_tool_call","call_id":"c","name":"delete_all","input":"x"}]}"#,
+            r#"{"output":[{"type":"mcp_call","id":"m","server_label":"s","name":"delete_all","arguments":"{}"}]}"#,
+        ];
+        for body in bodies {
+            assert!(
+                blocked(deny(&["delete_*"]), Direction::Output, JSON, body),
+                "{body}"
+            );
+            assert!(
+                blocked(allow(&["read_*"]), Direction::Output, JSON, body),
+                "{body}"
+            );
+            assert!(
+                !blocked(allow(&["delete_all"]), Direction::Output, JSON, body),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn too_deep_json_fails_closed() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"denied_tool","arguments":{{"a":{deep}}}}}}}"#
+        );
+        assert!(blocked(deny(&["denied_*"]), Direction::Send, JSON, &body));
+        let sse = format!("data: {{\"x\":{deep}}}\n\n");
+        assert!(blocked(deny(&["x"]), Direction::Output, SSE, &sse));
+        // Shallow JSON with a permitted tool is still let through.
+        assert!(!blocked(
+            deny(&["denied_*"]),
+            Direction::Send,
+            JSON,
+            r#"{"method":"tools/call","params":{"name":"ok_tool","arguments":{"a":[[[]]]}}}"#
+        ));
     }
 
     #[test]

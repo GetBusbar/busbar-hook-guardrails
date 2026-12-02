@@ -35,5 +35,6 @@ guarantee: >
   character limits are counted on the decoded text of the system, user, assistant and tool-result messages
   the adapter found (characters are UTF-8 characters, JSON escapes resolved); other content (images, tool
   definitions, parameters) is not counted. A request the adapter cannot parse is only held to the body limit.
-  Without any configured limit the guardrail refuses to open.
+  Params that set no limit are refused at open; with no params at all the guardrail opens inactive and reports
+  nothing until the operator sets them.
 corpus: corpus/content.size/

@@ -26,6 +26,7 @@ const MAX_WEAK_RUN: usize = 2;
 /// Fence languages that are not code.
 const PLAIN_LANGS: &[&str] = &["text", "txt", "plaintext", "plain"];
 
+/// Python block openers that end in `:`. Each must also be in `KEYWORDS` (checked by a test).
 const PY_BLOCK: &[&[u8]] = &[
     b"def", b"class", b"elif", b"else", b"try", b"except", b"finally",
 ];
@@ -91,7 +92,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
                     let n = v
                         .as_u64()
                         .ok_or_else(|| format!("{g}: params.min_code_lines must be an integer"))?;
-                    if n < DEFAULT_MIN_STRONG as u64 || n > MAX_MIN_STRONG {
+                    if !(DEFAULT_MIN_STRONG as u64..=MAX_MIN_STRONG).contains(&n) {
                         return Err(format!(
                             "{g}: params.min_code_lines must be between {DEFAULT_MIN_STRONG} and {MAX_MIN_STRONG}"
                         ));
@@ -428,5 +429,21 @@ impl ModuleInstance for Code {
             }
         }
         run.flush(self.min_strong, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn py_block_words_are_keywords() {
+        for w in PY_BLOCK {
+            assert!(
+                KEYWORDS.contains(w),
+                "{} is in PY_BLOCK but not KEYWORDS",
+                String::from_utf8_lossy(w)
+            );
+        }
     }
 }
