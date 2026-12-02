@@ -500,6 +500,14 @@ impl Guardrails {
             match action {
                 Action::Block => {
                     count(counts, Metric::Detected, Some(&gid));
+                    if straddles {
+                        // Part of the value was already released before the block.
+                        count(
+                            counts,
+                            Metric::Unscreened(Unscreened::SplitUnmasked),
+                            Some(&agid),
+                        );
+                    }
                     count(counts, Metric::Blocked, Some(&agid));
                     return Decision::Reject(RejectReason::Blocked(agid));
                 }
@@ -606,12 +614,39 @@ fn is_textual(ct: &str) -> bool {
         || ct.starts_with("application/x-www-form-urlencoded")
 }
 
-/// Whether editing these raw pieces of a raw-scanned JSON window keeps it valid JSON: no piece may contain a
-/// quote or a backslash (it could cover structure or cut an escape), or start right after a backslash.
+/// Whether editing these raw pieces of a raw-scanned JSON window keeps it valid JSON: no piece may start or end
+/// inside an escape, or contain an unescaped quote (it could cover structure). Whole escapes inside a piece are
+/// replaced with it and are safe.
 fn raw_edit_safe(buf: &[u8], pieces: &[(usize, u32, u32, u32, u32)]) -> bool {
     pieces.iter().all(|&(_, rs, re, _, _)| {
         let (rs, re) = (rs as usize, re as usize);
-        !buf[rs..re].iter().any(|&b| b == b'"' || b == b'\\') && (rs == 0 || buf[rs - 1] != b'\\')
+        !inside_escape(buf, rs)
+            && !inside_escape(buf, re)
+            && !(rs..re).any(|i| buf[i] == b'"' && backslashes_before(buf, i).is_multiple_of(2))
+    })
+}
+
+/// The number of consecutive backslashes right before `at`.
+fn backslashes_before(buf: &[u8], at: usize) -> usize {
+    buf[..at].iter().rev().take_while(|&&b| b == b'\\').count()
+}
+
+/// Whether offset `at` falls strictly inside a JSON escape: right after an escaping backslash, or inside the
+/// `u` and four hex digits of a `\uXXXX` escape.
+fn inside_escape(buf: &[u8], at: usize) -> bool {
+    if at == 0 {
+        return false;
+    }
+    if !backslashes_before(buf, at).is_multiple_of(2) {
+        return true;
+    }
+    // `at` is k (0..=3) hex digits after the `u` of an escape `\u`.
+    (0..4usize).any(|k| {
+        at >= k + 2
+            && buf[at - k - 1] == b'u'
+            && buf[at - k - 2] == b'\\'
+            && !backslashes_before(buf, at - k - 1).is_multiple_of(2)
+            && buf[at - k..at].iter().all(u8::is_ascii_hexdigit)
     })
 }
 
@@ -632,5 +667,23 @@ mod tests {
         assert!(!raw_edit_safe(buf, &[(0, 9, 13, 0, 4)]));
         assert!(!raw_edit_safe(buf, &[(0, 13, 15, 0, 2)]));
         assert!(raw_edit_safe(buf, &[(0, 20, 23, 0, 3)]));
+    }
+
+    #[test]
+    fn raw_edits_may_cover_whole_escapes() {
+        // `hunter2\nuser=app\\x`: the piece covers two complete escapes and is safe to replace.
+        let buf = br#"password=hunter2\nuser=app\\x end"#;
+        assert!(raw_edit_safe(buf, &[(0, 9, 30, 0, 21)]));
+        // Starting right after an escaped backslash pair is a boundary, not inside an escape.
+        assert!(raw_edit_safe(buf, &[(0, 28, 29, 0, 1)]));
+        // Ending between the two backslashes of `\\` cuts the escape.
+        assert!(!raw_edit_safe(buf, &[(0, 9, 27, 0, 18)]));
+        // An escaped quote inside the piece is whole; an unescaped one is structure.
+        assert!(raw_edit_safe(br#"a\"b c"#, &[(0, 0, 4, 0, 4)]));
+        assert!(!raw_edit_safe(br#"ab" c"#, &[(0, 0, 4, 0, 4)]));
+        // Inside the hex digits of `\u0041`, and a piece ending on a dangling backslash at the window end.
+        assert!(!raw_edit_safe(br#"a\u0041b"#, &[(0, 0, 4, 0, 4)]));
+        assert!(raw_edit_safe(br#"a\u0041b"#, &[(0, 0, 7, 0, 7)]));
+        assert!(!raw_edit_safe(br#"abc\"#, &[(0, 0, 4, 0, 4)]));
     }
 }

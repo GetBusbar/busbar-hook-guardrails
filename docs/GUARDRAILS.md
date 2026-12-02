@@ -539,20 +539,20 @@ Columns:
 ## 6. Settings and metrics
 
 ```yaml
-guardrails:
+rules:
   pii.payment-card: { mode: enforce }
   pii.bank/iban: { action: block }
   secrets.gitleaks/generic-x: { action: off }
   injection.*: { mode: monitor }
 pack: pci-pan-starter              # pack layer (§3 precedence)
 default_mode: monitor
-count: new                         # new | all
+count: new                         # only `new` is implemented; `all` is refused at open
 block_scope: new                   # new | all
-mask_style: placeholder            # placeholder | partial
-allowlist_ref: <D_REF_PATH secret reference>
-lists_ref: { url.domains: <ref>, content.keywords: <ref>, leak.canary: <ref> }
-schemas_ref: { content.json-schema: <ref>, content.tool-args-schema: <ref>, injection.tool-description: <ref> }
-custom: [ ...at most 20... ]
+mask_style: placeholder            # not implemented yet (refused at open); masking style is per definition
+allowlist_ref: <D_REF_PATH secret reference>   # not implemented yet (refused at open)
+lists_ref: { url.domains: <ref>, content.keywords: <ref>, leak.canary: <ref> }   # not implemented yet
+schemas_ref: { content.json-schema: <ref>, content.tool-args-schema: <ref>, injection.tool-description: <ref> }   # not implemented yet
+custom: [ ...at most 20... ]   # not implemented yet
 ```
 
 **Settings budget.**
