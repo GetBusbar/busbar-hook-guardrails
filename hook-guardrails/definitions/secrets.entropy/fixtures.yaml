@@ -88,7 +88,7 @@ cases:
     text: "value = Xk9m{-}P2vLq8Zt4RwY7nB3"
     expect: []
   - name: letters only value is allowlisted
-    text: "secret = this{-}IsJustAWordyValue"
+    text: "secret = XkMp{-}QzLvRtWyNbHs"
     expect: []
   - name: api_id is allowlisted
     text: "api_id = Xk9m{-}P2vLq8Zt4RwY7nB3cD5e"

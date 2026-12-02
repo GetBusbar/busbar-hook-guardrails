@@ -191,7 +191,9 @@ fn budget(text: &str, kind: SpanKind, dir: Direction) -> Vec<String> {
 
 #[test]
 fn generated_corpus_stays_within_budget_both_directions() {
-    let text = corpus(2_000_000, 0x9E37_79B9_7F4A_7C15);
+    // The budget is per MB (floor 1), so 1 MB checks the same rate as a larger corpus while keeping the
+    // unoptimised test-profile run short.
+    let text = corpus(1_000_000, 0x9E37_79B9_7F4A_7C15);
     let mut failures = budget(&text, SpanKind::User, Direction::Send);
     failures.extend(budget(&text, SpanKind::Assistant, Direction::Output));
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

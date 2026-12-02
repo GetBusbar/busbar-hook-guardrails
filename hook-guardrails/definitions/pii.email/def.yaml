@@ -13,7 +13,7 @@ applies_to:
 variants:
   - id: email
     class: format
-    pattern: '(?-u:\b)[A-Za-z0-9_][A-Za-z0-9._%+\-]{0,63}@(?:[A-Za-z0-9\x{80}-\x{10FFFF}\-]{1,63}\.){1,8}(?:[A-Za-z]{0,62}[\p{L}\p{M}--\x00-\x7F][\p{L}\p{M}]{0,62}|xn--[A-Za-z0-9]{2,59}(?-u:\b)|[A-Za-z]{2,63}(?-u:\b))'
+    pattern: '(?-u:\b)[A-Za-z0-9_][A-Za-z0-9._%+\-]{0,63}@(?:[A-Za-z0-9\x{80}-\x{10FFFF}\-]{1,63}\.){1,8}(?:[A-Za-z]{0,62}[\p{L}\p{M}--\x00-\x7F][\p{L}\p{M}]{0,62}|xn--[A-Za-z0-9\-]{2,59}(?-u:\b)|[A-Za-z]{2,63}(?-u:\b))'
     keywords: ["@"]
     validators: [email_shape]
     confidence: { base: 0.9, with_context: 0.95 }

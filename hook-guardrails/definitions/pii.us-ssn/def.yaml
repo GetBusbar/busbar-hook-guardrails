@@ -5,7 +5,7 @@ title: US Social Security numbers and ITINs
 description: >
   US Social Security numbers (SSN) and Individual Taxpayer Identification Numbers (ITIN) written in the
   grouped form NNN-NN-NNNN (dashes or spaces). Format-only: SSA structural exclusions for SSNs and the
-  published group ranges for ITINs. There is no checksum, so both variants default to log.
+  published group ranges for ITINs. There is no checksum, so all variants default to log.
 applies_to:
   directions: [send, output]
   kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]

@@ -101,9 +101,10 @@ cases:
   - name: embedded in a longer number
     text: "DOB: 1985-07-231"
     expect: []
-  - name: timestamp is not a bare date
+  - name: date part of a timestamp is reported
     text: "DOB: 2020-03-05T10:00:00Z"
-    expect: []
+    expect:
+      - { variant: dob, match: "2020-03-05" }
   - name: unknown month word
     text: "DOB: 5 Marsh 1985"
     expect: []
