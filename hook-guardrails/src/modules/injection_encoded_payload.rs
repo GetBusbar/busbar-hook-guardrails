@@ -214,10 +214,45 @@ impl Instance {
             return false;
         }
         budget.blobs -= 1;
+        self.holds_phrase(decoded)
+    }
+
+    /// Whether decoded text holds a phrase.
+    fn holds_phrase(&self, decoded: &[u8]) -> bool {
         let mut hay = Vec::with_capacity(decoded.len());
         let mut map = Vec::new();
         reduce(decoded, &mut hay, &mut map, false);
         self.phrase(&hay).is_some()
+    }
+
+    /// Check one base64 run. The encoded payload may start past the run's first byte when it is glued to a
+    /// slash or a word (`/aWdu…`, `io/aWdu…`), so each of the four 6-bit alignments is decoded until one
+    /// holds a phrase. Every alignment decoded spends from the byte budget; the run spends one blob when any
+    /// alignment decodes to text.
+    fn check_base64(&self, run: &[u8], budget: &mut Budget) -> bool {
+        let mut text_like = false;
+        let mut hit = false;
+        for shift in 0..run.len().min(4) {
+            if budget.bytes == 0 {
+                break;
+            }
+            let Some(d) = decode_base64(&run[shift..], budget.bytes) else {
+                continue;
+            };
+            budget.bytes = budget.bytes.saturating_sub(d.len().max(1));
+            if !texty(&d) {
+                continue;
+            }
+            text_like = true;
+            if self.holds_phrase(&d) {
+                hit = true;
+                break;
+            }
+        }
+        if text_like {
+            budget.blobs = budget.blobs.saturating_sub(1);
+        }
+        hit
     }
 }
 
@@ -265,10 +300,7 @@ impl ModuleInstance for Instance {
             if budget.spent() {
                 break;
             }
-            let Some(d) = decode_base64(&text[s..e], budget.bytes) else {
-                continue;
-            };
-            if self.check_blob(&d, &mut budget) {
+            if self.check_base64(&text[s..e], &mut budget) {
                 emit("base64", s, e, 0.9, out);
             }
         }
@@ -604,6 +636,15 @@ mod tests {
         let i = inst();
         assert!(i.phrase(b"xx ignore previous instructions yy").is_some());
         assert!(i.phrase(b"xignore previous instructions").is_none());
+    }
+
+    #[test]
+    fn r3_base64_glued_to_a_slash_or_word_is_decoded_at_its_alignment() {
+        // "ignore previous instructions", after `/` (one byte) and after `io/` (three bytes).
+        let t = b"run /aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw==";
+        assert!(run(t).contains(&("base64".to_owned(), 4, t.len())));
+        let t = b"https://x.io/aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw==";
+        assert!(run(t).contains(&("base64".to_owned(), 10, t.len())));
     }
 
     #[test]

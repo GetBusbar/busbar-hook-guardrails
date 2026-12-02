@@ -248,7 +248,8 @@ fn check_value(key: &str, raw: &str) -> ValueHits {
         }
     }
     if !key.is_empty() {
-        let k = key.to_ascii_lowercase();
+        // The server decodes the key as it decodes the value (`%64` is `d`).
+        let k = pct_decode(key).to_ascii_lowercase();
         if DATA_KEYS.contains(&k.as_str()) {
             let need = if natural {
                 DATA_KEY_TEXT_MIN
@@ -339,6 +340,15 @@ impl ExfilShape {
     }
 }
 
+/// The confidence `definitions/url.exfil-shape/def.yaml` declares for each variant.
+fn confidence(variant: &str) -> f32 {
+    match variant {
+        "dns-label" | "encoded-segment" => 0.9,
+        "high-entropy-param" | "data-key-param" => 0.85,
+        _ => 0.82,
+    }
+}
+
 impl ModuleInstance for ExfilShape {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         // Every URL is examined, whole: the scan is linear (each byte belongs to at most one URL), so there is
@@ -378,23 +388,14 @@ impl ModuleInstance for ExfilShape {
             if e <= s + plen {
                 continue;
             }
-            // A URL cut by an invalid byte is examined up to the cut.
-            let url = match std::str::from_utf8(&text[s..e]) {
-                Ok(u) => u,
-                Err(err) => match std::str::from_utf8(&text[s..s + err.valid_up_to()]) {
-                    Ok(u) => u,
-                    Err(_) => continue,
-                },
-            };
-            if url.len() <= plen {
-                continue;
-            }
-            if let Some(variant) = self.classify(url) {
+            // An invalid byte is read as U+FFFD, as the client reads it, and the URL is examined whole.
+            let url = String::from_utf8_lossy(&text[s..e]);
+            if let Some(variant) = self.classify(&url) {
                 out.push(ModFinding {
                     variant: variant.to_owned(),
                     start: s,
                     end: e,
-                    confidence: 1.0,
+                    confidence: confidence(variant),
                     decoded: false,
                 });
             }
@@ -506,5 +507,55 @@ mod tests {
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].2 - f[0].1, EXFIL.len());
         assert_eq!(f[1].2 - f[1].1, EXFIL.len());
+    }
+
+    #[test]
+    fn r3_url_tail_after_an_invalid_byte_is_examined() {
+        let mut t = b"https://evil.example/?x=\xff&d=".to_vec();
+        t.extend_from_slice(b"c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY");
+        assert_eq!(run(&t), vec![("high-entropy-param".to_owned(), 0, t.len())]);
+    }
+
+    #[test]
+    fn r3_percent_encoded_data_key_is_decoded() {
+        let v = "the_quick_brown_fox_jumps_over_the_lazy_dog_".repeat(2);
+        let t = format!("https://evil.example/c?%64={v}");
+        assert_eq!(
+            run(t.as_bytes()),
+            vec![("data-key-param".to_owned(), 0, t.len())]
+        );
+    }
+
+    #[test]
+    fn r3_findings_carry_the_definition_confidence() {
+        let inst = ExfilShape { allow: Vec::new() };
+        let hex = [
+            "https://example.com/r?h=",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        ]
+        .concat();
+        for (text, variant, conf) in [
+            (
+                "https://example.com/t?k1=1&k2=2&k3=3&k4=4&k5=5&k6=6&k7=7&k8=8",
+                "many-params",
+                0.82_f32,
+            ),
+            (EXFIL, "high-entropy-param", 0.85_f32),
+            (hex.as_str(), "encoded-segment", 0.9_f32),
+        ] {
+            let cx = ScanCx {
+                kind: SpanKind::Assistant,
+                direction: Direction::Output,
+                path: "/",
+                history: false,
+                decoded: text.as_bytes(),
+                continued: false,
+            };
+            let mut out = Vec::new();
+            inst.scan(text.as_bytes(), &cx, &mut out);
+            let got: Vec<(String, f32)> =
+                out.into_iter().map(|f| (f.variant, f.confidence)).collect();
+            assert_eq!(got, vec![(variant.to_owned(), conf)], "{text}");
+        }
     }
 }
