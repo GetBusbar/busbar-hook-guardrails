@@ -8,7 +8,7 @@ description: >
   published group ranges for ITINs. There is no checksum, so both variants default to log.
 applies_to:
   directions: [send, output]
-  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+  kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
 variants:
   - id: ssn
     class: format
@@ -39,6 +39,7 @@ mask:
 guarantee: >
   Format and structure only: the grouped form NNN-NN-NNNN is matched and SSA exclusions (area 000, 666, 900-999;
   group 00; serial 0000; the published advertising numbers 078-05-1120, 219-09-9999, 457-55-5462) or the ITIN
-  group ranges are applied. Numbers written without separators, as words, or with other separators are not
-  detected, and any valid-looking nine-digit group may be a non-SSN identifier. Both variants default to log.
+  group ranges are applied. Nine digits without separators are reported only next to an SSN context word
+  (ssn-bare); numbers written as words or with other separators are not detected, and any valid-looking
+  nine-digit group may be a non-SSN identifier. All variants default to log.
 corpus: corpus/pii.us-ssn/

@@ -52,10 +52,8 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
+/// Strict RFC 8259 JSON (serde_json), so the oracle is independent of the crate's own lenient walker: it also
+/// rejects invalid UTF-8, raw control characters in strings and malformed escapes.
 fn serde_json_valid(b: &[u8]) -> bool {
-    let mut v = Valid;
-    matches!(busbar_hook_guardrails::json::walk(b, 0, &mut v), Ok(busbar_hook_guardrails::json::End::Complete(n)) if b[n..].iter().all(|c| c.is_ascii_whitespace()))
+    serde_json::from_slice::<serde_json::Value>(b).is_ok()
 }
-
-struct Valid;
-impl<'a> busbar_hook_guardrails::json::Visitor<'a> for Valid {}

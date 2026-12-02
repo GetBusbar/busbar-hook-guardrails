@@ -51,7 +51,7 @@ fn gitleaks_binary_agrees_with_fixtures() {
                 "--report-path",
             ])
             .arg(&report)
-            .arg(&dir.join("input.txt"))
+            .arg(dir.join("input.txt"))
             .status()
             .expect("run gitleaks");
         assert!(status.success(), "gitleaks failed on case {}", case.name);

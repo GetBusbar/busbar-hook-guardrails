@@ -17,12 +17,11 @@ cases:
     text: "my ip is 198.51.100.23."
     expect:
       - { variant: ipv4, match: "198.51.100.23" }
-  - name: ipv4 in tool args
+  - name: ipv4 in tool args is not scanned by default
     text: "ssh admin@192.0.2.10"
     kind: tool_args
     direction: send
-    expect:
-      - { variant: ipv4, match: "192.0.2.10" }
+    expect: []
   - name: ipv4 in output
     text: "client 172.16.4.9 connected"
     kind: assistant
@@ -80,4 +79,17 @@ cases:
     expect: []
   - name: rust path
     text: "use std::vec::Vec and a::b"
+    expect: []
+  - name: two ipv6 addresses separated by one space
+    text: "peers 2001:db8::1 2001:db8::2"
+    expect:
+      - { variant: ipv6, match: "2001:db8::1" }
+      - { variant: ipv6, match: "2001:db8::2" }
+  - name: two ipv6 addresses separated by a comma
+    text: "fe80::1,fe80::2"
+    expect:
+      - { variant: ipv6, match: "fe80::1" }
+      - { variant: ipv6, match: "fe80::2" }
+  - name: ipv6 prefix glued to a word is not cut short
+    text: "token 2001:db8::1g"
     expect: []

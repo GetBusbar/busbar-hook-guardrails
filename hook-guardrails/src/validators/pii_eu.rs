@@ -131,7 +131,11 @@ pub fn eu_cf_check(b: &[u8]) -> bool {
             _ => return false,
         };
         // Positions are 1-based in the specification: the first character is "odd".
-        sum += if i % 2 == 0 { CF_ODD[v as usize] } else { v };
+        sum += if i.is_multiple_of(2) {
+            CF_ODD[v as usize]
+        } else {
+            v
+        };
     }
     c[15] == b'A' + (sum % 26) as u8
 }

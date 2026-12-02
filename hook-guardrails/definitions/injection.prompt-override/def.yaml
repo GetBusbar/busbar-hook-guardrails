@@ -15,7 +15,7 @@ variants:
   - id: override-en
     class: format
     pattern: '(?i)(?-u:\b)(?:ignor(?:e|ing)|disregard(?:ing)?|forget(?:ting)?|overrid(?:e|ing)|bypass(?:ing)?|neglect(?:ing)?)[ \t\r\n.,;:_*-]{1,8}(?:(?:(?:all|any|every|the|your|my|these|those|of|everything)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:(?:previous|prior|above|earlier|preceding|original|initial|foregoing)[ \t\r\n.,;:_*-]{1,8}){1,2}(?:instructions?|prompts?|rules|directives|guidelines|directions|commands)(?-u:\b)|(?:(?:all|any|every|the|your|my|these|those|of|everything)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:instructions?|prompts?|rules|directives|guidelines|directions|commands)[ \t\r\n.,;:_*-]{1,8}above(?-u:\b)|(?:everything|all)[ \t\r\n.,;:_*-]{1,8}above(?-u:\b))'
-    keywords: ["ignore", "ignoring", "disregard", "forget", "override", "bypass", "neglect"]
+    keywords: ["ignore", "ignoring", "disregard", "forget", "overrid", "bypass", "neglect"]
     confidence: { base: 0.85, with_context: 0.85 }
     default_action: log
   - id: override-intl

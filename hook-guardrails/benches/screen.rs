@@ -4,7 +4,9 @@
 //! Hot-path benchmarks (CI only). Targets (GUARDRAILS §9): clean-text gate throughput >= 500 MB/s, p99 per
 //! 16 KiB window < 1 ms with the standard catalogue enabled.
 
-use busbar_hook_guardrails::{registry, Direction, Grant, Guardrails, Input, Role, Scratch};
+use busbar_hook_guardrails::{
+    registry, Decision, Direction, Grant, Guardrails, Input, Role, Scratch,
+};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
 fn all_enforced() -> Vec<u8> {
@@ -39,50 +41,52 @@ fn bench(c: &mut Criterion) {
         let text = "lorem ipsum dolor sit amet ".repeat(600);
         format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"{text}\"}}]}}").into_bytes()
     };
+    let output = Input {
+        bytes: &window,
+        direction: Direction::Output,
+        role: Role::Gate,
+        grant: Grant::Rw,
+        wire_format: "openai_chat",
+        content_type: "text/event-stream",
+        path: "/v1/chat/completions",
+        prior_tail: b"",
+        release_len: None,
+        is_final: true,
+        deadline: None,
+    };
+    let send = Input {
+        bytes: &body,
+        direction: Direction::Send,
+        role: Role::Gate,
+        grant: Grant::Rw,
+        wire_format: "openai_chat",
+        content_type: "application/json",
+        path: "/v1/chat/completions",
+        prior_tail: b"",
+        release_len: None,
+        is_final: true,
+        deadline: None,
+    };
+    // The inputs are clean text: anything but Abstain means the bench would time an early return (a parse
+    // failure or a refusal) instead of the full scan.
+    for (name, input) in [("output", &output), ("send", &send)] {
+        let d = g.screen(input, &mut Scratch::default()).decision;
+        assert_eq!(
+            d,
+            Decision::Abstain,
+            "{name} bench input is not screened clean"
+        );
+    }
     let mut grp = c.benchmark_group("screen");
     grp.throughput(Throughput::Bytes(window.len() as u64));
     grp.bench_function("output_gate_sse_16k_clean", |b| {
         let mut s = Scratch::default();
-        b.iter(|| {
-            g.screen(
-                &Input {
-                    bytes: &window,
-                    direction: Direction::Output,
-                    role: Role::Gate,
-                    grant: Grant::Rw,
-                    wire_format: "openai_chat",
-                    content_type: "text/event-stream",
-                    path: "/v1/chat/completions",
-                    prior_tail: b"",
-                    release_len: None,
-                    is_final: true,
-                    deadline: None,
-                },
-                &mut s,
-            )
-        })
+        b.iter(|| g.screen(&output, &mut s))
     });
     grp.throughput(Throughput::Bytes(body.len() as u64));
     grp.bench_function("send_gate_json_clean", |b| {
         let mut s = Scratch::default();
-        b.iter(|| {
-            g.screen(
-                &Input {
-                    bytes: &body,
-                    direction: Direction::Send,
-                    role: Role::Gate,
-                    grant: Grant::Rw,
-                    wire_format: "openai_chat",
-                    content_type: "application/json",
-                    path: "/v1/chat/completions",
-                    prior_tail: b"",
-                    release_len: None,
-                    is_final: true,
-                    deadline: None,
-                },
-                &mut s,
-            )
-        })
+        b.iter(|| g.screen(&send, &mut s))
     });
     grp.finish();
 }

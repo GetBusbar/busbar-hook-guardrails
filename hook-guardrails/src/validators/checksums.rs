@@ -25,7 +25,7 @@ pub fn luhn(b: &[u8]) -> bool {
         }
         sum += v;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// ISO 7064 mod 97-10 as IBAN uses it: move the first four characters to the end, letters to numbers

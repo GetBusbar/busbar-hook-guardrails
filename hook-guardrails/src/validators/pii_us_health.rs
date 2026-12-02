@@ -29,7 +29,7 @@ pub fn npi_luhn(b: &[u8]) -> bool {
         }
         sum += v;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// DEA registration number: a registrant-type letter, a second letter (or 9), and seven digits where the last
