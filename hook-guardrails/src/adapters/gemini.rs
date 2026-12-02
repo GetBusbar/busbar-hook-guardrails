@@ -5,7 +5,8 @@
 //! same bodies.
 //!
 //! Request: `contents[].parts[]` (role `user` / `model`; "new" is after the last `model` content),
-//! `systemInstruction` (history, GUARDRAILS §11a O12), `tools[].functionDeclarations[].description`, and
+//! `systemInstruction` (history, GUARDRAILS §11a O12), `tools[].functionDeclarations[].description` and every
+//! `description` inside its `parameters` / `parametersJsonSchema` (`tool_description`), and
 //! `generationConfig.responseLogprobs` / `logprobs` (wants logprobs). Response: `candidates[].content.parts[]`
 //! and grounding snippets. Streams: `alt=sse` events and the JSON-array stream (`[{...},{...}`), each element a
 //! `GenerateContentResponse`; text is joined per candidate index and stays open until `finishReason`.
@@ -29,8 +30,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx,
-    ParseError, Parsed,
+    index_num, is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value,
+    walk_one, Adapter, Cx, ParseError, Parsed,
 };
 use crate::json::{self, index_at, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -112,10 +113,6 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
-}
-
-fn parse_u64(raw: &[u8]) -> Option<u64> {
-    std::str::from_utf8(raw).ok().and_then(|s| s.parse().ok())
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -350,7 +347,21 @@ impl<'a> Visitor<'a> for Walk<'a> {
                 } else if at(
                     p,
                     &["tools", "*", "functionDeclarations", "*", "description"],
-                ) {
+                ) || ((starts(
+                    p,
+                    &["tools", "*", "functionDeclarations", "*", "parameters"],
+                ) || starts(
+                    p,
+                    &[
+                        "tools",
+                        "*",
+                        "functionDeclarations",
+                        "*",
+                        "parametersJsonSchema",
+                    ],
+                )) && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+                {
+                    // Every `description` inside the parameter schema is read by the model as instructions.
                     self.tool_desc.push(s);
                 }
             }
@@ -408,12 +419,12 @@ impl<'a> Visitor<'a> for Walk<'a> {
             Mode::Chunk => {
                 if at(p, &["candidates", "*", "index"]) {
                     // An index past u32 is no candidate index: the array position stands.
-                    let n = parse_u64(raw).and_then(|n| u32::try_from(n).ok());
+                    let n = index_num(raw);
                     if let (Some(pos), Some(n)) = (index_at(p, 1), n) {
                         self.cand_index.push((pos, n));
                     }
                 } else if at(p, &["usageMetadata", "thoughtsTokenCount"])
-                    && parse_u64(raw).is_some_and(|n| n > 0)
+                    && index_num(raw).is_some_and(|n| n > 0)
                 {
                     self.thoughts = true;
                 }
@@ -514,7 +525,7 @@ fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> &'r [u8] {
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Request);
-    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))?;
+    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))?;
     w.finish();
     let is_model = |m: u32| matches!(role_of(&w.roles, m), b"model" | b"assistant");
     let last_model = w
@@ -565,7 +576,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Chunk);
-    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))?;
+    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))?;
     w.finish();
     let mut signed_cands: Vec<u32> = w
         .parts
@@ -711,7 +722,7 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         let mut w = Walk::new(buf, Mode::Chunk);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is read
         // as far as it goes; a malformed one can't be screened, so the body fails.
-        json::walk(&buf[..ev.data_end], ev.data_start, &mut w)
+        walk_one(&buf[..ev.data_end], ev.data_start, &mut w)
             .map_err(|_| ParseError::Malformed("gemini stream event"))?;
         w.finish();
         j.chunk(out, buf, &w);

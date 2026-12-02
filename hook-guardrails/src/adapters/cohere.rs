@@ -5,10 +5,12 @@
 //!
 //! Request: `messages[]` with `role` `system`/`user`/`assistant`/`tool`; `content` is a string or an array of
 //! parts (`{type: text, text}`, `{type: thinking, thinking}`, `{type: document, document: {id?, data}}`,
-//! `{type: image_url}` which is opaque). Assistant turns carry `tool_plan`, `tool_calls[].function.arguments`
-//! and `citations[].text`. Top-level `documents[]` (a string, or `{id?, data}` whose `data` is a string or an
-//! object of strings) are `tool_result`. `tools[].function.description` is `tool_description`; `logprobs: true`
-//! asks for logprobs. "New" is every message after the last assistant message.
+//! and any other part type, such as `image_url`, which is opaque). Assistant turns carry `tool_plan`,
+//! `tool_calls[].function.arguments` and `citations[].text`. Top-level `documents[]` (a string, or
+//! `{id?, data}` whose `data` is a string or an object of strings) are `tool_result`.
+//! `tools[].function.description` and every `description` in its `parameters` schema are `tool_description`;
+//! `logprobs: true` asks for logprobs. "New" is every message after the last assistant message, except the
+//! system prompt, which is always history (GUARDRAILS §11a O12).
 //!
 //! Response: `message.content[].text` (and `message.citations[].text`) is `assistant`, `message.content[].thinking`
 //! is `reasoning`, `message.tool_plan` is `assistant`, `message.tool_calls[].function.arguments` is `tool_call`.
@@ -26,10 +28,10 @@
 use std::borrow::Cow;
 
 use super::{
-    key, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx, Joiner, ParseError,
-    Parsed,
+    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, Adapter, Cx,
+    Joiner, ParseError, Parsed,
 };
-use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
+use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -83,7 +85,12 @@ impl<'a> Visitor<'a> for Req<'a> {
                 return;
             }
             Some(PathSeg::Key(b"tools")) => {
-                if path_is(p, &["tools", "*", "function", "description"]) {
+                // The tool's description and every `description` inside its parameter schema: the model
+                // reads all of them as instructions.
+                if path_is(p, &["tools", "*", "function", "description"])
+                    || (path_starts(p, &["tools", "*", "function", "parameters"])
+                        && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+                {
                     self.tool_desc.push(s);
                 }
                 return;
@@ -108,8 +115,9 @@ impl<'a> Visitor<'a> for Req<'a> {
         ) {
             self.pending.push((i, Which::ToolArgs, s));
         } else if path_is(p, &["messages", "*", "content", "*", "type"])
-            && &value(self.buf, s)[..] == b"image_url"
+            && !matches!(&value(self.buf, s)[..], b"text" | b"thinking" | b"document")
         {
+            // Every part that is not read above (`image_url`, and any other type) is unscreened: count it.
             self.opaque += 1;
         }
     }
@@ -170,7 +178,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         logprobs: false,
         opaque: 0,
     };
-    json::walk(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere request"))?;
+    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere request"))?;
     let last_assistant = v
         .roles
         .iter()
@@ -181,12 +189,13 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     // The sort is stable, so the first role of a message still wins.
     v.roles.sort_by_key(|&(m, _)| m);
     for &(i, which, s) in &v.pending {
-        let new = last_assistant.is_none_or(|a| i > a);
         let kind = match which {
             Which::Content => role_kind(role_of(&v.roles, i)),
             Which::Reasoning => SpanKind::Reasoning,
             Which::ToolArgs => SpanKind::ToolCall,
         };
+        // The caller's system prompt is history wherever it sits (GUARDRAILS §11a O12).
+        let new = kind != SpanKind::System && last_assistant.is_none_or(|a| i > a);
         let from = out.streams.len();
         push_single(out, buf, s, kind, new, false);
         tag_msg(out, from, Some(i));
@@ -228,7 +237,7 @@ impl<'a> Visitor<'a> for Resp {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp { found: Vec::new() };
-    json::walk(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere response"))?;
+    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere response"))?;
     for &(kind, s) in &v.found {
         push_single(out, buf, s, kind, true, false);
     }
@@ -255,7 +264,7 @@ struct Ev<'b> {
 impl<'a> Visitor<'a> for Ev<'a> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
-            if let Some(n) = std::str::from_utf8(raw).ok().and_then(|s| s.parse().ok()) {
+            if let Some(n) = index_num(raw) {
                 self.index = n;
             }
         }
@@ -325,7 +334,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         };
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        json::walk(&buf[..ev.data_end], ev.data_start, &mut v)
+        walk_one(&buf[..ev.data_end], ev.data_start, &mut v)
             .map_err(|_| ParseError::Malformed("cohere stream event"))?;
         let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
         let idx = v.index;
@@ -535,9 +544,9 @@ mod tests {
         let out = parse(body.as_bytes(), Direction::Send, "application/json");
         let t = texts(&out);
         assert_eq!(t.len(), 2000);
-        assert!(t.contains(&(SpanKind::System, true, "m0".to_string())));
+        assert!(t.contains(&(SpanKind::System, false, "m0".to_string())));
         assert!(t.contains(&(SpanKind::ToolResult, true, "m1".to_string())));
-        assert!(t.contains(&(SpanKind::System, true, "m1998".to_string())));
+        assert!(t.contains(&(SpanKind::System, false, "m1998".to_string())));
         assert!(t.contains(&(SpanKind::ToolResult, true, "m1999".to_string())));
     }
 
@@ -571,9 +580,9 @@ mod tests {
         let per = u64::from((2 * N as u32 + 1).next_power_of_two().trailing_zeros()) + 2;
         assert!(w <= N as u64 * per, "work {w}, bound {}", N as u64 * per);
         assert_eq!(t.len(), 2 * N / 500);
-        assert!(t.contains(&(SpanKind::System, true, "m0".to_string())));
+        assert!(t.contains(&(SpanKind::System, false, "m0".to_string())));
         assert!(t.contains(&(SpanKind::ToolResult, true, "m1".to_string())));
-        assert!(t.contains(&(SpanKind::System, true, "m1500".to_string())));
+        assert!(t.contains(&(SpanKind::System, false, "m1500".to_string())));
         assert!(t.contains(&(SpanKind::ToolResult, true, "m1501".to_string())));
     }
 
