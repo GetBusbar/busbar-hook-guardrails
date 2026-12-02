@@ -197,7 +197,7 @@ impl Guardrails {
         // The streams may start mid-response: the unit's start is not in the parse buffer. When core states the
         // tail starts at the unit's first byte, the whole unit is reparsed and nothing before it is unseen.
         let continued = !input.prior_tail.is_empty() && !input.tail_at_start;
-        // Parse buffer: for SSE, the released start of the current event is prepended as read-only context.
+        // The call context; `prefix_len` is set once the parse buffer is built below.
         let probe = Cx {
             direction: dir,
             path: input.path,
@@ -213,6 +213,8 @@ impl Guardrails {
             input.prior_tail,
         );
         let continued_doc = !framing.resyncs() && !input.prior_tail.is_empty();
+        // Parse buffer: PRIOR_TAIL is prepended as read-only context: for SSE and JSON-array streams from the start
+        // of the event (element) this window continues, for an AWS event stream and a document the whole tail.
         let (buf, prefix_len): (&[u8], usize) = if framing.resyncs() && !input.prior_tail.is_empty()
         {
             let r = match framing.resync_point(input.prior_tail, input.tail_at_start) {
@@ -427,6 +429,12 @@ impl Guardrails {
         } else {
             prefix_len
         };
+        // ... and nothing in a trailing frame cut off by the end of the window: it can't be rebuilt either.
+        let editable_to = if framing == Framing::EventStream && !groups.is_empty() {
+            crate::framing::whole_frames_end(buf, editable_from)
+        } else {
+            buf.len()
+        };
         let release_len = input.release_len.unwrap_or(input.bytes.len());
         let holdback_follows = release_len < input.bytes.len() && !input.is_final;
         let mut edits = Edits::default();
@@ -470,7 +478,6 @@ impl Guardrails {
                     continue;
                 }
             }
-            let straddles = first_raw < editable_from;
             // Counting (GUARDRAILS §2): new spans only (`count: new`). A finding left unedited in the holdback is
             // counted by the next window, where the holdback is content again (O25).
             let counted = st.new;
@@ -558,6 +565,36 @@ impl Guardrails {
                 // History: a block would refuse every later turn; mask instead (GUARDRAILS §2).
                 action = Action::Mask;
             }
+            // The action applies over the union of the enforcing members' spans (GUARDRAILS §3 rule 3), never over
+            // text only a logging or monitor-mode member widened the group to, so those spans alone decide whether
+            // the finding straddles released context.
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for m in &g.members {
+                let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
+                if mode != Mode::Enforce || !a.enforcing() {
+                    continue;
+                }
+                match ranges.last_mut() {
+                    Some(r) if m.start < r.1 => r.1 = r.1.max(m.end),
+                    _ => ranges.push((m.start, m.end)),
+                }
+            }
+            let (mut lo, mut hi) = (usize::MAX, 0usize);
+            for &(s, e) in &ranges {
+                for p in st.raw_pieces(s, e) {
+                    lo = lo.min(p.1 as usize);
+                    hi = hi.max(p.2 as usize);
+                }
+            }
+            // An AWS event-stream frame cut off by the end of the window can't be rebuilt, so no edit can reach
+            // into it. A finding in the held-back tail whose cut frame starts there too leads the next window, where
+            // that frame is whole, and is handled there; otherwise the part in it is handled as split (GUARDRAILS §2).
+            let cut = matches!(action, Action::Mask | Action::Strip) && hi > editable_to;
+            let release_end = prefix_len + release_len;
+            if cut && holdback_follows && lo >= release_end && editable_to >= release_end {
+                continue;
+            }
+            let straddles = lo < editable_from || cut;
             if straddles && self.scope.split_finding == SplitFinding::Block {
                 count(counts, Metric::Detected, Some(&gid));
                 count(
@@ -585,19 +622,6 @@ impl Guardrails {
                     if input.grant == Grant::Ro {
                         return Decision::Fail(FailReason::Grant);
                     }
-                    // The action applies over the union of the enforcing members' spans (GUARDRAILS §3 rule 3),
-                    // never over text only a logging or monitor-mode member widened the group to.
-                    let mut ranges: Vec<(usize, usize)> = Vec::new();
-                    for m in &g.members {
-                        let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
-                        if mode != Mode::Enforce || !a.enforcing() {
-                            continue;
-                        }
-                        match ranges.last_mut() {
-                            Some(r) if m.start < r.1 => r.1 = r.1.max(m.end),
-                            _ => ranges.push((m.start, m.end)),
-                        }
-                    }
                     // A raw-scanned (degraded) JSON window: an edit that cuts an escape, covers a quote or lies
                     // outside a string would leave invalid JSON, so the gate fails closed instead.
                     if parsed.degraded {
@@ -615,8 +639,17 @@ impl Guardrails {
                     };
                     let mut edited = false;
                     for &(s, e) in &ranges {
-                        edited |=
-                            rewrite::add(&mut edits, buf, st, g.stream, s, e, op, editable_from);
+                        edited |= rewrite::add(
+                            &mut edits,
+                            buf,
+                            st,
+                            g.stream,
+                            s,
+                            e,
+                            op,
+                            editable_from,
+                            editable_to,
+                        );
                     }
                     // Edited now, so never seen again: counted now, the holdback included. Masked (stripped) is
                     // counted only when a piece was actually edited.

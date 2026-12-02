@@ -66,7 +66,8 @@ pub enum Op<'a> {
 }
 
 /// Add the edits for decoded range `[ds, de)` of stream `si`. Pieces before `editable_from` (released context)
-/// are left alone. Returns whether any piece was edited (`false`: nothing in the range was editable).
+/// or ending after `editable_to` (an AWS event-stream frame cut off by the end of the window) are left alone.
+/// Returns whether any piece was edited (`false`: nothing in the range was editable).
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     edits: &mut Edits,
@@ -77,6 +78,7 @@ pub fn add(
     de: usize,
     op: Op<'_>,
     editable_from: usize,
+    editable_to: usize,
 ) -> bool {
     let pieces = st.raw_pieces(ds, de);
     // Partial masks: which decoded characters are kept.
@@ -114,7 +116,7 @@ pub fn add(
     let mut fbuf = [0u8; 4];
     for &(seg_i, rs, re, a, b) in &pieces {
         let seg = &st.segs[seg_i];
-        if (rs as usize) < editable_from {
+        if (rs as usize) < editable_from || (re as usize) > editable_to {
             continue;
         }
         let (ps, pe) = ((seg.dec_start + a) as usize, (seg.dec_start + b) as usize);
@@ -254,7 +256,17 @@ mod tests {
         st.push(3, 4, Enc::Json, &buf[3..7], None);
         let m = partial(3);
         let mut edits = Edits::default();
-        assert!(add(&mut edits, buf, &st, 0, 0, 7, Op::Mask(&m), 0));
+        assert!(add(
+            &mut edits,
+            buf,
+            &st,
+            0,
+            0,
+            7,
+            Op::Mask(&m),
+            0,
+            buf.len()
+        ));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"**\xEF\xBC\x9134".to_vec());
     }
@@ -266,7 +278,17 @@ mod tests {
         st.push(0, 5, Enc::Json, &buf[..], None);
         let m = partial(2);
         let mut edits = Edits::default();
-        assert!(add(&mut edits, buf, &st, 0, 0, 5, Op::Mask(&m), 0));
+        assert!(add(
+            &mut edits,
+            buf,
+            &st,
+            0,
+            0,
+            5,
+            Op::Mask(&m),
+            0,
+            buf.len()
+        ));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"***12".to_vec());
     }
@@ -282,9 +304,29 @@ mod tests {
             partial: None,
         };
         let mut edits = Edits::default();
-        assert!(add(&mut edits, buf, &st, 0, 6, 11, Op::Mask(&m), 0));
-        assert!(add(&mut edits, buf, &st, 0, 0, 1, Op::Strip, 0));
-        assert!(add(&mut edits, buf, &st, 0, 2, 4, Op::Mask(&m), 0));
+        assert!(add(
+            &mut edits,
+            buf,
+            &st,
+            0,
+            6,
+            11,
+            Op::Mask(&m),
+            0,
+            buf.len()
+        ));
+        assert!(add(&mut edits, buf, &st, 0, 0, 1, Op::Strip, 0, buf.len()));
+        assert!(add(
+            &mut edits,
+            buf,
+            &st,
+            0,
+            2,
+            4,
+            Op::Mask(&m),
+            0,
+            buf.len()
+        ));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         let want = base64::engine::general_purpose::STANDARD.encode(b"e[X]o [X]");
         assert_eq!(out, [b"0123456789".as_slice(), want.as_bytes()].concat());
@@ -298,7 +340,36 @@ mod tests {
         let m = MaskDef::default();
         let mut edits = Edits::default();
         // The finding is after the segment's first byte; the segment starts before `editable_from`.
-        assert!(!add(&mut edits, buf, &st, 0, 6, 11, Op::Mask(&m), 12));
+        assert!(!add(
+            &mut edits,
+            buf,
+            &st,
+            0,
+            6,
+            11,
+            Op::Mask(&m),
+            12,
+            buf.len()
+        ));
         assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn pieces_past_editable_to_are_not_edited() {
+        // Two strings; the second lies in an event-stream frame cut off by the end of the window (from byte 6).
+        let buf = b"abc123def456";
+        let mut st = Stream::new(SpanKind::Assistant, true, false);
+        st.push(0, 6, Enc::Json, &buf[0..6], None);
+        st.push(6, 6, Enc::Json, &buf[6..12], None);
+        let m = MaskDef {
+            placeholder: "[X]".to_owned(),
+            partial: None,
+        };
+        let mut edits = Edits::default();
+        assert!(!add(&mut edits, buf, &st, 0, 9, 12, Op::Mask(&m), 0, 6));
+        assert!(edits.is_empty());
+        assert!(add(&mut edits, buf, &st, 0, 3, 12, Op::Mask(&m), 0, 6));
+        let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
+        assert_eq!(out, b"abc[X]def456".to_vec());
     }
 }

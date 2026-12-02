@@ -179,7 +179,7 @@ impl Settings {
 
     /// Check the operator's keys against the catalogue: every rule key names at least one variant (directly,
     /// by glob, family, guardrail or prefix), every threshold is in `0..=1`, and every `params` key names a
-    /// guardrail.
+    /// guardrail that takes params (has a module).
     pub(crate) fn check(&self, defs: &[Definition]) -> Result<(), String> {
         for (k, r) in &self.rules {
             let names_one = defs
@@ -202,6 +202,14 @@ impl Settings {
             .find(|k| !defs.iter().any(|d| d.id == **k))
         {
             return Err(format!("settings: params key `{k}` names no guardrail"));
+        }
+        // Only a guardrail with a module reads params; on any other they would be silently ignored.
+        if let Some(k) = self.params.keys().find(|k| {
+            defs.iter()
+                .filter(|d| d.id == **k)
+                .all(|d| d.variants.iter().all(|v| v.module.is_none()))
+        }) {
+            return Err(format!("settings: guardrail `{k}` takes no params"));
         }
         Ok(())
     }
@@ -558,6 +566,7 @@ mod tests {
             r#"{"rules": {"@nope": {}}}"#,
             r#"{"rules": {"pii.payment-card": {"threshold": 1.5}}}"#,
             r#"{"params": {"no.such-guardrail": {}}}"#,
+            r#"{"params": {"pii.email": {"allow": ["example.com"]}}}"#,
         ] {
             let s = Settings::parse(bad.as_bytes()).expect("parse");
             assert!(s.check(&cat.definitions).is_err(), "{bad}");

@@ -237,6 +237,17 @@ pub fn first_frame(buf: &[u8], from: usize) -> Option<usize> {
     (from..buf.len().saturating_sub(15)).find(|&s| frame_at(buf, s).is_some())
 }
 
+/// The end of the run of whole frames starting at `from` (`from` when none starts there): where a trailing frame
+/// cut off by the end of the buffer, or bytes that aren't a frame, begin. [`rebuild_event_stream`] can't edit
+/// anything from there on.
+pub fn whole_frames_end(buf: &[u8], from: usize) -> usize {
+    let mut pos = from;
+    while let Some((_, e)) = frame_at(buf, pos) {
+        pos = e;
+    }
+    pos
+}
+
 /// Why a rebuilt event stream can't be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unframeable;
