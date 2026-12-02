@@ -166,10 +166,16 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 struct Resp {
     found: Vec<(SpanKind, JStr)>,
+    /// Audio output (`message.audio.data`): base64 audio that can't be screened.
+    opaque: u32,
 }
 
 impl<'a> Visitor<'a> for Resp {
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        if path_is(p, &["choices", "*", "message", "audio", "data"]) {
+            self.opaque += 1;
+            return;
+        }
         // OpenAI-compatible servers (Mistral) may send `content` as a list of parts, as requests do.
         let kind = if path_is(p, &["choices", "*", "message", "content"])
             || path_is(p, &["choices", "*", "message", "content", "*", "text"])
@@ -223,11 +229,15 @@ impl<'a> Visitor<'a> for Resp {
 }
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut v = Resp { found: Vec::new() };
+    let mut v = Resp {
+        found: Vec::new(),
+        opaque: 0,
+    };
     walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))?;
     for &(kind, s) in &v.found {
         push_single(out, buf, s, kind, true, false);
     }
+    out.opaque_parts += v.opaque;
     Ok(())
 }
 
@@ -354,6 +364,9 @@ impl<'a> Visitor<'a> for Ev<'_> {
             self.pending.push((K_REASONING, 0, s));
         } else if path_is(p, &["choices", "*", "delta", "audio", "transcript"]) {
             self.pending.push((K_AUDIO, 0, s));
+        } else if path_is(p, &["choices", "*", "delta", "audio", "data"]) {
+            // Streamed audio output: base64 audio that can't be screened.
+            self.out.opaque_parts += 1;
         } else if path_is(
             p,
             &[
