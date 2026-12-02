@@ -30,6 +30,8 @@
 //! Base64 blobs (`resource.blob`, `contents[].blob`) with a `text/*` `mimeType` are decoded and screened;
 //! other blobs, images and audio are opaque. MCP has no history: every span is new, none is signed.
 
+use std::collections::HashSet;
+
 use super::{push_base64, push_single, sse_events, Adapter, Cx, ParseError, Parsed};
 use crate::json::{self, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -50,8 +52,17 @@ impl Adapter for Mcp {
         let send = cx.direction == Direction::Send;
         if cx.is_sse(buf) {
             for ev in sse_events(buf, 0) {
-                // A malformed or non-JSON event is skipped; the rest of the stream is still read.
-                let _ = parse_body(buf, ev.data_start, ev.data_end, send, out);
+                // An event whose data is not JSON (the legacy SSE transport's `endpoint` URI) carries no message
+                // and is skipped. A JSON event that is malformed can't be screened, so the body fails; one cut
+                // off at the end of the window is read as far as it goes.
+                let first: Option<u8> = buf[ev.data_start..ev.data_end]
+                    .iter()
+                    .copied()
+                    .find(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
+                if !matches!(first, None | Some(b'{') | Some(b'[')) {
+                    continue;
+                }
+                parse_body(buf, ev.data_start, ev.data_end, send, out)?;
             }
             return Ok(());
         }
@@ -88,9 +99,9 @@ fn parse_body(
         next_id: 0,
         in_msg: false,
         answers: Vec::new(),
-        accepted: Vec::new(),
+        accepted: HashSet::new(),
         blobs: Vec::new(),
-        mimes: Vec::new(),
+        text_owners: HashSet::new(),
     };
     let r = json::walk(b, i, &mut v);
     // A message cut off at the end of the window still yields what was read.
@@ -184,10 +195,11 @@ struct Msg<'b, 'o> {
     in_msg: bool,
     answers: Vec<Answer<'b>>,
     /// Answers that carry `action` (elicitation results).
-    accepted: Vec<Option<&'b [u8]>>,
-    /// Base64 blobs and `mimeType`s, by the id of the object holding them.
+    accepted: HashSet<Option<&'b [u8]>>,
+    /// Base64 blobs, by the id of the object holding them.
     blobs: Vec<(u32, JStr)>,
-    mimes: Vec<(u32, &'b [u8])>,
+    /// Ids of the objects whose `mimeType` is `text/*`.
+    text_owners: HashSet<u32>,
 }
 
 impl<'b> Msg<'b, '_> {
@@ -201,7 +213,11 @@ impl<'b> Msg<'b, '_> {
             Piece::Url => self.push(s, SpanKind::Url),
             Piece::Opaque => self.out.opaque_parts += 1,
             Piece::Blob => self.blobs.push((owner, s)),
-            Piece::Mime => self.mimes.push((owner, json::str_value(self.buf, s))),
+            Piece::Mime => {
+                if json::str_value(self.buf, s).starts_with(b"text/") {
+                    self.text_owners.insert(owner);
+                }
+            }
             Piece::Skip => {}
         }
     }
@@ -229,9 +245,7 @@ impl<'b> Msg<'b, '_> {
     fn answer(&mut self, entry: Option<&'b [u8]>, rest: &[PathSeg<'b>], s: JStr) {
         match rest {
             [PathSeg::Key(b"action")] => {
-                if !self.accepted.contains(&entry) {
-                    self.accepted.push(entry);
-                }
+                self.accepted.insert(entry);
             }
             [PathSeg::Key(b"content"), tail @ ..] => self.answers.push(Answer {
                 entry,
@@ -305,11 +319,7 @@ impl<'b> Msg<'b, '_> {
         }
         let blobs = std::mem::take(&mut self.blobs);
         for &(owner, s) in &blobs {
-            let text = self
-                .mimes
-                .iter()
-                .any(|&(o, m)| o == owner && m.starts_with(b"text/"));
-            if !text {
+            if !self.text_owners.contains(&owner) {
                 self.out.opaque_parts += 1;
                 continue;
             }
@@ -323,7 +333,7 @@ impl<'b> Msg<'b, '_> {
             }
         }
         self.accepted.clear();
-        self.mimes.clear();
+        self.text_owners.clear();
         self.in_msg = false;
     }
 }

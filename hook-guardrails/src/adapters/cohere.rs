@@ -42,10 +42,7 @@ impl Adapter for Cohere {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_request(buf, out),
-            Direction::Output if cx.is_sse(buf) => {
-                parse_stream(buf, out);
-                Ok(())
-            }
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
             Direction::Output => parse_response(buf, out),
         }
     }
@@ -128,11 +125,13 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
+/// The first role recorded for message `i`; `roles` is sorted (stably) by message index.
 fn role_of<'b>(roles: &[(u32, &'b [u8])], i: u32) -> &'b [u8] {
-    roles
-        .iter()
-        .find(|(m, _)| *m == i)
-        .map_or(b"user".as_slice(), |(_, r)| *r)
+    let at = roles.partition_point(|(m, _)| *m < i);
+    match roles.get(at) {
+        Some(&(m, r)) if m == i => r,
+        _ => b"user".as_slice(),
+    }
 }
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
@@ -152,6 +151,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         .filter(|(_, r)| *r == b"assistant")
         .map(|(m, _)| *m)
         .max();
+    // A binary search per string, not a scan: the lookup stays O(log n) however many messages there are.
+    // The sort is stable, so the first role of a message still wins.
+    v.roles.sort_by_key(|&(m, _)| m);
     for &(i, which, s) in &v.pending {
         let new = last_assistant.is_none_or(|a| i > a);
         let kind = match which {
@@ -276,7 +278,7 @@ impl<'a> Visitor<'a> for Ev<'a> {
 /// The tool plan's joined stream (one per message, no index).
 const PLAN_KEY: u64 = 2 << 40;
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) {
+fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
@@ -289,10 +291,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
             index: 0,
             found: Vec::new(),
         };
-        // Walk within the full buffer so offsets are absolute; a malformed event is skipped.
-        if json::walk(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
-            continue;
-        }
+        // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
+        // read as far as it goes; a malformed one can't be screened, so the body fails.
+        json::walk(&buf[..ev.data_end], ev.data_start, &mut v)
+            .map_err(|_| ParseError::Malformed("cohere stream event"))?;
         let ty: &[u8] = v.ty.or(ev.event).unwrap_or(b"");
         let idx = v.index;
         if matches!(ty, b"content-start" | b"tool-call-start") {
@@ -328,6 +330,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) {
             _ => {}
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,6 +458,50 @@ mod tests {
         closed.push_str("event: message-end\ndata: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\"}}\n\n");
         let out = parse(closed.as_bytes(), Direction::Output, "text/event-stream");
         assert!(out.streams.iter().all(|s| !s.open));
+    }
+
+    #[test]
+    fn malformed_stream_event_fails() {
+        // F218: the event's text was read, then the JSON broke; it can't be screened, so the body fails.
+        let body = concat!(
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"secret\"}}},]\n\n",
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"more\"}}}}\n\n",
+        );
+        let mut out = Parsed::default();
+        let r = ADAPTER.parse(
+            body.as_bytes(),
+            &cx(Direction::Output, "text/event-stream"),
+            &mut out,
+        );
+        assert!(r.is_err());
+        // An event cut off at the end of the window is not malformed.
+        let cut = "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"sec";
+        let out = parse(cut.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"sec");
+    }
+
+    #[test]
+    fn role_lookup_many_messages_first_role_wins() {
+        // F267/F313: roles are looked up by binary search; kinds stay those of a linear first-match scan.
+        let mut body = String::from("{\"messages\":[");
+        for i in 0..2000 {
+            if i > 0 {
+                body.push(',');
+            }
+            let role = if i % 2 == 0 { "system" } else { "tool" };
+            body.push_str(&format!(
+                "{{\"role\":\"{role}\",\"role\":\"user\",\"content\":\"m{i}\"}}"
+            ));
+        }
+        body.push_str("]}");
+        let out = parse(body.as_bytes(), Direction::Send, "application/json");
+        let t = texts(&out);
+        assert_eq!(t.len(), 2000);
+        assert!(t.contains(&(SpanKind::System, true, "m0".to_string())));
+        assert!(t.contains(&(SpanKind::ToolResult, true, "m1".to_string())));
+        assert!(t.contains(&(SpanKind::System, true, "m1998".to_string())));
+        assert!(t.contains(&(SpanKind::ToolResult, true, "m1999".to_string())));
     }
 
     #[test]

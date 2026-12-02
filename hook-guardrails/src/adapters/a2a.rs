@@ -26,6 +26,8 @@
 //! In a stream, the text parts of one artifact (by `artifactId`, or `index` in v0.1) are joined into one stream
 //! across `append: true` chunks; `lastChunk: true` or a `final: true` status update closes it.
 
+use std::collections::HashMap;
+
 use super::{push_base64, push_json, push_single, sse_events, Adapter, Cx, ParseError, Parsed};
 use crate::json::{self, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -45,17 +47,14 @@ impl Adapter for A2a {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_doc(buf, out, true),
-            Direction::Output if cx.is_sse(buf) => {
-                parse_stream(buf, out);
-                Ok(())
-            }
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
             Direction::Output => parse_doc(buf, out, false),
         }
     }
 }
 
 /// Where a message or artifact sits inside a result object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Slot {
     /// The object itself is a Message (or the request's message).
     Root,
@@ -73,20 +72,16 @@ enum Slot {
 /// position within `history[]`/`artifacts[]`.
 type HKey = (u32, u32, Slot, u32);
 
-/// A message's role, which may come after its parts.
-struct Holder<'b> {
-    key: HKey,
-    role: Option<&'b [u8]>,
-}
-
 /// One part's strings, held until the whole document is read (the discriminator can come last).
 struct Part<'b> {
     holder: HKey,
     idx: u32,
     disc: Option<&'b [u8]>,
-    text: Option<JStr>,
+    /// Every `text` value: a duplicate key is screened too, whichever copy the receiver keeps.
+    text: Vec<JStr>,
     data: Vec<JStr>,
-    bytes: Option<JStr>,
+    /// Every `bytes`/`raw` value, for the same reason.
+    bytes: Vec<JStr>,
     media: Option<&'b [u8]>,
     uri: bool,
 }
@@ -97,9 +92,9 @@ impl Part<'_> {
             holder,
             idx,
             disc: None,
-            text: None,
+            text: Vec::new(),
             data: Vec::new(),
-            bytes: None,
+            bytes: Vec::new(),
             media: None,
             uri: false,
         }
@@ -115,7 +110,8 @@ impl Part<'_> {
 struct Doc<'b> {
     buf: &'b [u8],
     request: bool,
-    holders: Vec<Holder<'b>>,
+    /// Each message's role (which may come after its parts), by holder.
+    holders: HashMap<HKey, &'b [u8]>,
     parts: Vec<Part<'b>>,
     append: bool,
     last_chunk: bool,
@@ -129,7 +125,7 @@ impl<'b> Doc<'b> {
         Doc {
             buf,
             request,
-            holders: Vec::new(),
+            holders: HashMap::new(),
             parts: Vec::new(),
             append: false,
             last_chunk: false,
@@ -150,24 +146,14 @@ impl<'b> Doc<'b> {
     }
 
     fn set_role(&mut self, key: HKey, role: &'b [u8]) {
-        match self.holders.iter_mut().find(|h| h.key == key) {
-            Some(h) => h.role = Some(role),
-            None => self.holders.push(Holder {
-                key,
-                role: Some(role),
-            }),
-        }
+        self.holders.insert(key, role);
     }
 
     fn kind_of(&self, key: HKey) -> SpanKind {
         if matches!(key.2, Slot::Artifacts | Slot::ArtifactUpdate) {
             return SpanKind::AgentMessage;
         }
-        let role = self
-            .holders
-            .iter()
-            .find(|h| h.key == key)
-            .and_then(|h| h.role);
+        let role = self.holders.get(&key).copied();
         match role {
             Some(b"user" | b"ROLE_USER") => SpanKind::User,
             Some(b"agent" | b"ROLE_AGENT") => SpanKind::AgentMessage,
@@ -252,10 +238,10 @@ impl<'b> Visitor<'b> for Doc<'b> {
                 let part = self.part(key, *j);
                 match tail {
                     [PathSeg::Key(b"kind" | b"type")] => part.disc = Some(json::str_value(buf, s)),
-                    [PathSeg::Key(b"text")] => part.text = Some(s),
+                    [PathSeg::Key(b"text")] => part.text.push(s),
                     [PathSeg::Key(b"data"), ..] => part.data.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"bytes")]
-                    | [PathSeg::Key(b"raw" | b"bytes")] => part.bytes = Some(s),
+                    | [PathSeg::Key(b"raw" | b"bytes")] => part.bytes.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"mimeType" | b"mediaType")]
                     | [PathSeg::Key(b"mimeType" | b"mediaType")] => {
                         part.media = Some(json::str_value(buf, s))
@@ -301,7 +287,7 @@ fn is_text_media(m: &[u8]) -> bool {
 /// Artifact streams joined across `append` chunks of one SSE body.
 #[derive(Default)]
 struct ArtJoin {
-    by_id: Vec<(Vec<u8>, usize)>,
+    by_id: HashMap<Vec<u8>, usize>,
 }
 
 impl ArtJoin {
@@ -312,25 +298,24 @@ impl ArtJoin {
                 .push(Stream::new(SpanKind::AgentMessage, true, false));
             out.streams.len() - 1
         };
-        let found = self.by_id.iter().position(|(k, _)| k.as_slice() == id);
-        match found {
-            Some(n) if append => self.by_id[n].1,
-            Some(n) => {
-                out.streams[self.by_id[n].1].open = false;
-                let i = fresh(out);
-                self.by_id[n].1 = i;
-                i
+        match self.by_id.get_mut(id) {
+            Some(i) if append => *i,
+            Some(i) => {
+                out.streams[*i].open = false;
+                let n = fresh(out);
+                *i = n;
+                n
             }
             None => {
-                let i = fresh(out);
-                self.by_id.push((id.to_vec(), i));
-                i
+                let n = fresh(out);
+                self.by_id.insert(id.to_vec(), n);
+                n
             }
         }
     }
 
     fn close_all(&self, out: &mut Parsed) {
-        for &(_, i) in &self.by_id {
+        for &i in self.by_id.values() {
             out.streams[i].open = false;
         }
     }
@@ -345,16 +330,18 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
     for part in &d.parts {
         let kind = d.kind_of(part.holder);
         let new = d.is_new(part.holder);
-        if let Some(s) = part.text.filter(|_| part.is(b"text")) {
-            match (part.holder.2, arts.as_deref_mut()) {
-                (Slot::ArtifactUpdate, Some(j)) => {
-                    let i = j.stream(out, &ident, append);
-                    append = true;
-                    let st = &mut out.streams[i];
-                    st.open = !d.last_chunk;
-                    push_json(st, buf, s);
+        if part.is(b"text") {
+            for &s in &part.text {
+                match (part.holder.2, arts.as_deref_mut()) {
+                    (Slot::ArtifactUpdate, Some(j)) => {
+                        let i = j.stream(out, &ident, append);
+                        append = true;
+                        let st = &mut out.streams[i];
+                        st.open = !d.last_chunk;
+                        push_json(st, buf, s);
+                    }
+                    _ => push_single(out, buf, s, kind, new, false),
                 }
-                _ => push_single(out, buf, s, kind, new, false),
             }
         }
         if part.is(b"data") {
@@ -363,18 +350,17 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
             }
         }
         if part.is(b"file") {
-            match part.bytes {
-                Some(s) if part.media.is_some_and(is_text_media) => {
-                    let mut st = Stream::new(kind, new, false);
-                    if push_base64(&mut st, buf, s) {
-                        out.streams.push(st);
-                    } else {
-                        out.opaque_parts += 1;
-                    }
+            let text = part.media.is_some_and(is_text_media);
+            for &s in &part.bytes {
+                let mut st = Stream::new(kind, new, false);
+                if text && push_base64(&mut st, buf, s) {
+                    out.streams.push(st);
+                } else {
+                    out.opaque_parts += 1;
                 }
-                Some(_) => out.opaque_parts += 1,
-                None if part.uri => out.opaque_parts += 1,
-                None => {}
+            }
+            if part.bytes.is_empty() && part.uri {
+                out.opaque_parts += 1;
             }
         }
     }
@@ -387,15 +373,18 @@ fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseErr
     Ok(())
 }
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) {
+fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut arts = ArtJoin::default();
     for ev in sse_events(buf, 0) {
         let mut d = Doc::new(buf, false);
-        // Walk within the full buffer so offsets are absolute; a malformed event keeps what was read.
-        let _ = json::walk(&buf[..ev.data_end], ev.data_start, &mut d);
+        // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
+        // read as far as it goes; a malformed one can't be screened, so the body fails.
+        json::walk(&buf[..ev.data_end], ev.data_start, &mut d)
+            .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, buf, out, Some(&mut arts));
         if d.final_ {
             arts.close_all(out);
         }
     }
+    Ok(())
 }
