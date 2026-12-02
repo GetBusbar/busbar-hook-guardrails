@@ -350,9 +350,13 @@ impl ModuleInstance for Instance {
             }
         }
         // SSE or NDJSON: each line (after an optional `data:` prefix) that is a JSON document. A line that ends within
-        // the released context was read with an earlier window; one straddling the window start is read whole.
-        let mut at = 0usize;
-        for line in cx.bytes.split(|&b| b == b'\n') {
+        // the released context was read with an earlier window; one straddling the window start is read whole. SSE
+        // lines end in LF, CRLF or a bare CR (WHATWG SSE, as `adapters::sse_events` reads them); a leading UTF-8 byte
+        // order mark is dropped, as an SSE client drops it.
+        let sse = ct.starts_with("text/event-stream");
+        let body = cx.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cx.bytes);
+        let mut at = cx.bytes.len() - body.len();
+        for line in body.split(|&b| b == b'\n' || (sse && b == b'\r')) {
             let end = at + line.len();
             at = end + 1;
             if end <= cx.prefix_len {
@@ -525,6 +529,32 @@ mod tests {
         let sse = b"event: response.output_item.done\ndata: {\"item\":{\"type\":\"function_call\",\"name\":\"get_weather\",\"arguments\":\"{}\"}}\n\ndata: [DONE]\n";
         assert_eq!(run_bytes(&*m, Direction::Output, sse), ["args-invalid"]);
         assert!(run_bytes(&*m, Direction::Output, b"not json").is_empty());
+    }
+
+    #[test]
+    fn r4_sse_bare_cr_line_ends_and_bom_are_read() {
+        let m = inst(params("allow")).unwrap();
+        let call = r#"data: {"type":"response.output_item.done","item":{"type":"function_call","name":"get_weather","arguments":"{\"city\":5}"}}"#;
+        // Bare CR line ends (WHATWG SSE): each event is read.
+        let cr = format!("data: {{\"type\":\"message_start\"}}\r\r{call}\r\r");
+        assert_eq!(
+            run_typed(&*m, Direction::Output, "text/event-stream", cr.as_bytes()),
+            ["args-invalid"]
+        );
+        // CRLF line ends are still read.
+        let crlf = format!("{call}\r\n\r\n");
+        assert_eq!(
+            run_typed(&*m, Direction::Output, "text/event-stream", crlf.as_bytes()),
+            ["args-invalid"]
+        );
+        // A leading byte order mark does not hide the first event.
+        let mut bom = b"\xEF\xBB\xBF".to_vec();
+        bom.extend_from_slice(call.as_bytes());
+        bom.extend_from_slice(b"\n\n");
+        assert_eq!(
+            run_typed(&*m, Direction::Output, "text/event-stream", &bom),
+            ["args-invalid"]
+        );
     }
 
     #[test]
