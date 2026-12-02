@@ -7,8 +7,11 @@
 //! opaque. `tool_use.input` is an object: each string inside it is a `tool_call` (history) or, at output, a
 //! `tool_call` stream. Base64 `text/plain` documents are decoded and screened.
 
+use std::borrow::Cow;
+
 use super::{
-    key, push_base64, push_json, push_single, sse_events, Adapter, Cx, Joiner, ParseError, Parsed,
+    key, push_base64, push_json, push_single, sse_events, value, Adapter, Cx, Joiner, ParseError,
+    Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -28,10 +31,7 @@ impl Adapter for Anthropic {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_body(buf, out, true),
-            Direction::Output if cx.is_sse(buf) => {
-                parse_stream(buf, out);
-                Ok(())
-            }
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
             Direction::Output => parse_body(buf, out, false),
         }
     }
@@ -59,15 +59,17 @@ enum Field {
 struct Body<'b> {
     buf: &'b [u8],
     request: bool,
-    roles: Vec<(u32, &'b [u8])>,
+    /// `(message index, role)`, in message order (the walk visits messages in order).
+    roles: Vec<(u32, Cow<'b, [u8]>)>,
     blocks: Vec<Block>,
     cur: Option<Block>,
     plain: Vec<(Option<u32>, SpanKind, JStr)>,
     tool_desc: Vec<JStr>,
 }
 
-impl<'a> Body<'a> {
-    /// The block a path is inside: request `messages[i].content[j]`, `system[j]`; response `content[j]`.
+impl Body<'_> {
+    /// The block a path is inside: request `messages[i].content[j]`; response `content[j]`. (`system[j]` text
+    /// blocks are read as plain system text.)
     fn block_depth(&self, p: &[PathSeg<'_>]) -> Option<usize> {
         if self.request
             && path_starts(p, &["messages", "*", "content", "*"])
@@ -101,25 +103,42 @@ impl<'a> Visitor<'a> for Body<'a> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        use PathSeg::{Index, Key};
         if let Some(d) = self.block_depth(p) {
             let rest = &p[d..];
             let Some(b) = self.cur.as_mut() else { return };
             match rest {
-                [PathSeg::Key(b"type")] => b.ty = json::str_value(self.buf, s).to_vec(),
-                [PathSeg::Key(b"text")] => b.texts.push((Field::Text, s)),
-                [PathSeg::Key(b"thinking")] => b.texts.push((Field::Thinking, s)),
-                [PathSeg::Key(b"content")] => b.texts.push((Field::ToolResultText, s)),
-                [PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
+                [Key(b"type")] => b.ty = value(self.buf, s).into_owned(),
+                [Key(b"text")] => b.texts.push((Field::Text, s)),
+                [Key(b"thinking")] => b.texts.push((Field::Thinking, s)),
+                // Tool results: string or block-list content (`tool_result`, `mcp_tool_result`, `search_result`,
+                // and blocks nested one level, such as a `search_result` inside a `tool_result`); code
+                // execution output; a text editor view.
+                [Key(b"content")]
+                | [Key(b"content"), Index(_), Key(b"text")]
+                | [Key(b"content"), Index(_), Key(b"content"), Index(_), Key(b"text")]
+                | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
                     b.texts.push((Field::ToolResultText, s))
                 }
-                [PathSeg::Key(b"source"), PathSeg::Key(b"type")] => {
-                    b.source_type = json::str_value(self.buf, s).to_vec()
+                // `document` (and a `web_fetch_tool_result`'s fetched document) source.
+                [Key(b"source"), Key(b"type")]
+                | [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"type")] => {
+                    b.source_type = value(self.buf, s).into_owned()
                 }
-                [PathSeg::Key(b"source"), PathSeg::Key(b"media_type")] => {
-                    b.media_type = json::str_value(self.buf, s).to_vec()
+                [Key(b"source"), Key(b"media_type")]
+                | [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"media_type")] => {
+                    b.media_type = value(self.buf, s).into_owned()
                 }
-                [PathSeg::Key(b"source"), PathSeg::Key(b"data")] => b.texts.push((Field::Data, s)),
-                [PathSeg::Key(b"input"), ..] => b.texts.push((Field::InputString, s)),
+                [Key(b"source"), Key(b"data")]
+                | [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"data")] => {
+                    b.texts.push((Field::Data, s))
+                }
+                // A custom-content document: `source.content[].text`.
+                [Key(b"source"), Key(b"content")]
+                | [Key(b"source"), Key(b"content"), Index(_), Key(b"text")] => {
+                    b.texts.push((Field::Text, s))
+                }
+                [Key(b"input"), ..] => b.texts.push((Field::InputString, s)),
                 _ => {}
             }
             return;
@@ -127,7 +146,7 @@ impl<'a> Visitor<'a> for Body<'a> {
         if self.request {
             if path_is(p, &["messages", "*", "role"]) {
                 if let Some(i) = index_at(p, 1) {
-                    self.roles.push((i, json::str_value(self.buf, s)));
+                    self.roles.push((i, value(self.buf, s)));
                 }
             } else if path_is(p, &["messages", "*", "content"]) {
                 // String content: kind decided by role later.
@@ -138,6 +157,22 @@ impl<'a> Visitor<'a> for Body<'a> {
                 self.tool_desc.push(s);
             }
         }
+    }
+}
+
+/// A document's `source.data`: decoded base64 `text/*`, plain `text`, otherwise opaque.
+fn push_data(out: &mut Parsed, buf: &[u8], b: &Block, s: JStr, kind: SpanKind, new: bool) {
+    if b.source_type == b"base64" && b.media_type.starts_with(b"text/") {
+        let mut st = Stream::new(kind, new, false);
+        if push_base64(&mut st, buf, s) {
+            out.streams.push(st);
+        } else {
+            out.opaque_parts += 1;
+        }
+    } else if b.source_type == b"text" {
+        push_single(out, buf, s, kind, new, false);
+    } else {
+        out.opaque_parts += 1;
     }
 }
 
@@ -152,8 +187,15 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         tool_desc: Vec::new(),
     };
     json::walk(buf, 0, &mut v).map_err(|_| ParseError::Malformed("anthropic body"))?;
+    // A body cut off at the end of the window leaves its last block open: screen what it has.
+    if let Some(b) = v.cur.take() {
+        v.blocks.push(b);
+    }
     let role = |m: Option<u32>| -> SpanKind {
-        let r = m.and_then(|m| v.roles.iter().find(|(i, _)| *i == m).map(|(_, r)| *r));
+        let r = m.and_then(|m| {
+            let k = v.roles.partition_point(|(i, _)| *i < m);
+            v.roles.get(k).filter(|(i, _)| *i == m).map(|(_, r)| &r[..])
+        });
         match r {
             Some(b"assistant") => SpanKind::Assistant,
             Some(_) => SpanKind::User,
@@ -164,7 +206,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     let last_assistant = v
         .roles
         .iter()
-        .filter(|(_, r)| *r == b"assistant")
+        .filter(|(_, r)| &r[..] == b"assistant")
         .map(|(m, _)| *m)
         .max();
     let is_new = |m: Option<u32>| -> bool {
@@ -198,36 +240,37 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                     }
                 }
             }
-            b"tool_use" | b"server_tool_use" => {
+            b"tool_use" | b"server_tool_use" | b"mcp_tool_use" => {
                 for &(f, s) in &b.texts {
                     if f == Field::InputString {
                         push_single(out, buf, s, SpanKind::ToolCall, new, false);
                     }
                 }
             }
-            b"tool_result" | b"web_search_tool_result" | b"mcp_tool_result" => {
+            b"tool_result"
+            | b"web_search_tool_result"
+            | b"mcp_tool_result"
+            | b"search_result"
+            | b"code_execution_tool_result"
+            | b"bash_code_execution_tool_result"
+            | b"text_editor_code_execution_tool_result" => {
                 for &(f, s) in &b.texts {
                     if f == Field::ToolResultText {
                         push_single(out, buf, s, SpanKind::ToolResult, new, false);
                     }
                 }
             }
+            b"web_fetch_tool_result" => {
+                for &(f, s) in &b.texts {
+                    if f == Field::Data {
+                        push_data(out, buf, b, s, SpanKind::ToolResult, new);
+                    }
+                }
+            }
             b"document" => {
-                let text_doc = b.media_type.starts_with(b"text/");
                 for &(f, s) in &b.texts {
                     match f {
-                        Field::Data if b.source_type == b"base64" && text_doc => {
-                            let mut st = Stream::new(role(b.msg), new, false);
-                            if push_base64(&mut st, buf, s) {
-                                out.streams.push(st);
-                            } else {
-                                out.opaque_parts += 1;
-                            }
-                        }
-                        Field::Data if b.source_type == b"text" => {
-                            push_single(out, buf, s, role(b.msg), new, false)
-                        }
-                        Field::Data => out.opaque_parts += 1,
+                        Field::Data => push_data(out, buf, b, s, role(b.msg), new),
                         Field::Text => push_single(out, buf, s, role(b.msg), new, false),
                         _ => {}
                     }
@@ -243,12 +286,19 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     Ok(())
 }
 
-struct Ev<'j> {
-    joiner: &'j mut Joiner,
-    out: &'j mut Parsed,
-    buf: &'j [u8],
+/// One SSE event. Its strings are keyed after the walk, so an `index` member that follows `delta` still
+/// applies (JSON member order is not significant).
+struct Ev<'b> {
+    buf: &'b [u8],
     index: u32,
     stop: bool,
+    /// Delta strings: `(family, kind, signed, string)`.
+    deltas: Vec<(u32, SpanKind, bool, JStr)>,
+    /// Strings in a `content_block_start` block's `input`.
+    calls: Vec<JStr>,
+    /// A server tool result that arrives whole in `content_block_start` (`mcp_tool_result`, code execution,
+    /// a fetched document).
+    block: Block,
 }
 
 impl<'a> Visitor<'a> for Ev<'_> {
@@ -261,44 +311,88 @@ impl<'a> Visitor<'a> for Ev<'_> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        use PathSeg::{Index, Key};
         if path_is(p, &["type"]) {
-            self.stop = json::str_value(self.buf, s) == b"content_block_stop";
+            self.stop = &value(self.buf, s)[..] == b"content_block_stop";
             return;
         }
-        let (k, kind, signed) = if path_is(p, &["delta", "text"]) {
-            (key(0, self.index, 0), SpanKind::Assistant, false)
+        let d = if path_is(p, &["delta", "text"]) {
+            Some((0, SpanKind::Assistant, false))
         } else if path_is(p, &["delta", "thinking"]) {
-            (key(1, self.index, 0), SpanKind::Reasoning, true)
+            Some((1, SpanKind::Reasoning, true))
         } else if path_is(p, &["delta", "partial_json"]) {
-            (key(2, self.index, 0), SpanKind::ToolCall, false)
+            Some((2, SpanKind::ToolCall, false))
         } else if path_is(p, &["content_block", "text"]) {
-            (key(0, self.index, 0), SpanKind::Assistant, false)
+            Some((0, SpanKind::Assistant, false))
         } else {
-            return;
+            None
         };
-        let i = self.joiner.get(self.out, k, kind, true, signed);
-        let st: &mut Stream = &mut self.out.streams[i];
-        push_json(st, self.buf, s);
-        st.open = true;
+        if let Some((f, kind, signed)) = d {
+            self.deltas.push((f, kind, signed, s));
+            return;
+        }
+        if !path_starts(p, &["content_block"]) {
+            return;
+        }
+        let b = &mut self.block;
+        match &p[1..] {
+            [Key(b"input"), ..] => self.calls.push(s),
+            [Key(b"content")]
+            | [Key(b"content"), Index(_), Key(b"text")]
+            | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
+                b.texts.push((Field::ToolResultText, s))
+            }
+            [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"type")] => {
+                b.source_type = value(self.buf, s).into_owned()
+            }
+            [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"media_type")] => {
+                b.media_type = value(self.buf, s).into_owned()
+            }
+            [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"data")] => {
+                b.texts.push((Field::Data, s))
+            }
+            _ => {}
+        }
     }
 }
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) {
+fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     for ev in sse_events(buf, 0) {
         let mut v = Ev {
-            joiner: &mut joiner,
-            out: &mut *out,
             buf,
             index: 0,
             stop: false,
+            deltas: Vec::new(),
+            calls: Vec::new(),
+            block: Block::default(),
         };
-        let _ = json::walk(&buf[..ev.data_end], ev.data_start, &mut v);
+        // An event that is not JSON (or carries several `data:` lines) can't be screened: fail rather than
+        // pass it.
+        if json::walk(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
+            return Err(ParseError::Malformed("anthropic stream event"));
+        }
+        let idx = v.index;
+        for &(f, kind, signed, s) in &v.deltas {
+            let i = joiner.get(out, key(f, idx, 0), kind, true, signed);
+            let st: &mut Stream = &mut out.streams[i];
+            push_json(st, buf, s);
+            st.open = true;
+        }
+        for &s in &v.calls {
+            push_single(out, buf, s, SpanKind::ToolCall, true, false);
+        }
+        for &(f, s) in &v.block.texts {
+            match f {
+                Field::Data => push_data(out, buf, &v.block, s, SpanKind::ToolResult, true),
+                _ => push_single(out, buf, s, SpanKind::ToolResult, true, false),
+            }
+        }
         if v.stop {
-            let idx = v.index;
             for t in 0..3 {
                 joiner.close(out, key(t, idx, 0));
             }
         }
     }
+    Ok(())
 }

@@ -9,6 +9,7 @@
 //!
 //! Adding a format: a file here with `pub static ADAPTER: <type>` and a row in [`for_format`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::json::{self, JStr};
@@ -46,7 +47,10 @@ pub struct Cx<'a> {
 impl Cx<'_> {
     /// Whether the body is an SSE stream.
     pub fn is_sse(&self, buf: &[u8]) -> bool {
-        self.content_type.starts_with("text/event-stream")
+        // A media type is case-insensitive; agree with `Framing::detect`, which trims and lowercases.
+        let ct = self.content_type.trim_start().as_bytes();
+        ct.get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"text/event-stream"))
             || buf.starts_with(b"data:")
             || buf.starts_with(b"event:")
     }
@@ -143,7 +147,16 @@ pub fn push_base64(stream: &mut Stream, buf: &[u8], s: JStr) -> bool {
         return false;
     }
     let raw = &buf[s.raw_start..s.raw_end];
-    match base64::engine::general_purpose::STANDARD.decode(raw) {
+    // The JSON string may escape base64 characters (`\/`, `\u002b`): unescape before decoding. The segment
+    // still covers the whole raw string, which a rewrite replaces with plain (escape-free) base64.
+    let unescaped;
+    let b64: &[u8] = if s.escaped {
+        unescaped = json::decode(raw).0;
+        &unescaped
+    } else {
+        raw
+    };
+    match base64::engine::general_purpose::STANDARD.decode(b64) {
         Ok(text) => {
             stream.push(s.raw_start, raw.len(), Enc::Base64, &text, None);
             true
@@ -162,6 +175,17 @@ pub fn push_single(out: &mut Parsed, buf: &[u8], s: JStr, kind: SpanKind, new: b
     out.streams.push(st);
 }
 
+/// A small JSON string value (`type`, `role`, `media_type`) with its escapes decoded, so a JSON-escaped spelling
+/// (`te\u0078t`) compares equal to the plain one, as it does for the receiver's parser.
+pub(crate) fn value(buf: &[u8], s: JStr) -> Cow<'_, [u8]> {
+    let raw = json::str_value(buf, s);
+    if s.escaped {
+        Cow::Owned(json::decode(raw).0)
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
 /// One SSE event's data payload: `(start, end)` in the buffer, the event name if any, and whether the event
 /// was terminated by a blank line (complete).
 #[derive(Clone, Copy, Debug)]
@@ -170,37 +194,42 @@ pub struct SseEvent<'a> {
     pub event: Option<&'a [u8]>,
     /// Start of the (first) `data:` payload.
     pub data_start: usize,
-    /// End of the payload.
+    /// End of the payload: the end of the event's last `data:` line.
     pub data_end: usize,
     /// A blank line ended it.
     pub complete: bool,
 }
 
-/// Split an SSE buffer into events. Multi-line `data:` fields are reported by their first line only (the
-/// formats we read put one JSON document per `data:` line). A window can start mid-event: everything before
-/// the first line start is skipped (it is in `PRIOR_TAIL`, or was screened by the previous window).
+/// Split an SSE buffer into events. Lines end in LF, CRLF or a bare CR (WHATWG SSE). The formats we read put
+/// one JSON document per `data:` line; an event with several `data:` lines (which a client joins with LF) is
+/// reported from its first payload to the end of its last line, so the interleaved `data:` prefixes make the
+/// JSON walk fail instead of silently screening only the first line. A window can start mid-event: everything
+/// before the first line start is skipped (it is in `PRIOR_TAIL`, or was screened by the previous window).
 pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
     let mut out = Vec::new();
     let mut i = from;
     // Resync to a line start.
-    if i > 0 && buf.get(i - 1) != Some(&b'\n') {
-        match memchr::memchr(b'\n', &buf[i..]) {
-            Some(off) => i += off + 1,
+    if i > 0 && !matches!(buf.get(i - 1), Some(b'\n' | b'\r')) {
+        match memchr::memchr2(b'\n', b'\r', &buf[i..]) {
+            Some(off) => {
+                i += off + 1;
+                if buf[i - 1] == b'\r' && buf.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
             None => return out,
         }
     }
     let mut event: Option<&[u8]> = None;
     let mut data: Option<(usize, usize)> = None;
     while i < buf.len() {
-        let line_end = memchr::memchr(b'\n', &buf[i..]).map(|o| i + o);
+        let line_end = memchr::memchr2(b'\n', b'\r', &buf[i..]).map(|o| i + o);
         let (le, next, terminated) = match line_end {
+            Some(e) if buf[e] == b'\r' && buf.get(e + 1) == Some(&b'\n') => (e, e + 2, true),
             Some(e) => (e, e + 1, true),
             None => (buf.len(), buf.len(), false),
         };
-        let mut line = &buf[i..le];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
+        let line = &buf[i..le];
         if line.is_empty() && terminated {
             if let Some((s, e)) = data.take() {
                 out.push(SseEvent {
@@ -214,9 +243,11 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
         } else if let Some(rest) = line.strip_prefix(b"data:") {
             let skip = usize::from(rest.first() == Some(&b' '));
             let s = i + 5 + skip;
-            if data.is_none() {
-                data = Some((s, i + line.len()));
-            }
+            let e = i + line.len();
+            data = Some(match data {
+                None => (s, e),
+                Some((first, _)) => (first, e),
+            });
         } else if let Some(rest) = line.strip_prefix(b"event:") {
             let rest = rest.strip_prefix(b" ").unwrap_or(rest);
             event = Some(rest);
