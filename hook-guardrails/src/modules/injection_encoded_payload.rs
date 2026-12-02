@@ -124,11 +124,35 @@ struct Instance {
 /// Open the module: validate the params and build the phrase matcher.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let cfg = parse_params(cx.params)?;
-    let ac = AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostLongest)
-        .build(PHRASES)
-        .map_err(|e| format!("phrase matcher: {e}"))?;
+    let ac = matcher()?;
     Ok(Box::new(Instance { cfg, ac }))
+}
+
+/// The phrase matcher. Standard match semantics, for overlapping search: a phrase that fails the word
+/// boundary must not hide a shorter or later one that passes.
+fn matcher() -> Result<AhoCorasick, String> {
+    AhoCorasick::builder()
+        .match_kind(MatchKind::Standard)
+        .build(PHRASES)
+        .map_err(|e| format!("phrase matcher: {e}"))
+}
+
+/// Every phrase in `hay` (already reduced) on word boundaries, as ranges of `hay`, overlapping ones merged.
+fn phrase_ranges(ac: &AhoCorasick, hay: &[u8]) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = ac
+        .find_overlapping_iter(hay)
+        .map(|m| (m.start(), m.end()))
+        .filter(|&(s, e)| (s == 0 || hay[s - 1] == b' ') && (e == hay.len() || hay[e] == b' '))
+        .collect();
+    v.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(v.len());
+    for (s, e) in v {
+        match merged.last_mut() {
+            Some(last) if s < last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
 }
 
 fn parse_params(v: &serde_json::Value) -> Result<Config, String> {
@@ -174,7 +198,7 @@ impl Budget {
 impl Instance {
     /// The first phrase in `hay` (already reduced) on word boundaries, as a range of `hay`.
     fn phrase(&self, hay: &[u8]) -> Option<(usize, usize)> {
-        for m in self.ac.find_iter(hay) {
+        for m in self.ac.find_overlapping_iter(hay) {
             let (s, e) = (m.start(), m.end());
             if (s == 0 || hay[s - 1] == b' ') && (e == hay.len() || hay[e] == b' ') {
                 return Some((s, e));
@@ -257,15 +281,12 @@ impl ModuleInstance for Instance {
             let mut hay = Vec::with_capacity(n);
             let mut map = Vec::with_capacity(n);
             reduce(&rot, &mut hay, &mut map, true);
-            for m in self.ac.find_iter(&hay) {
+            for (s, e) in phrase_ranges(&self.ac, &hay) {
                 if budget.blobs == 0 {
                     break;
                 }
-                let (s, e) = (m.start(), m.end());
-                if (s == 0 || hay[s - 1] == b' ') && (e == hay.len() || hay[e] == b' ') {
-                    budget.blobs -= 1;
-                    emit("rot13", map[s], map[e - 1] + 1, 0.85, out);
-                }
+                budget.blobs -= 1;
+                emit("rot13", map[s], map[e - 1] + 1, 0.85, out);
             }
         }
     }
@@ -397,7 +418,13 @@ fn hex_blobs(t: &[u8], min: usize) -> Vec<(usize, usize)> {
             i += 1;
         }
         let e = i;
-        let prev_ok = s == 0 || !t[s - 1].is_ascii_alphanumeric();
+        // A `0x` prefix is how hex is usually written; it does not glue the run to a word.
+        let prev_ok = s == 0
+            || !t[s - 1].is_ascii_alphanumeric()
+            || (s >= 2
+                && matches!(t[s - 1], b'x' | b'X')
+                && t[s - 2] == b'0'
+                && (s == 2 || !t[s - 3].is_ascii_alphanumeric()));
         let next_ok = e == n || !t[e].is_ascii_alphanumeric();
         if e - s >= min && prev_ok && next_ok {
             v.push((s, e));
@@ -502,11 +529,51 @@ mod tests {
     fn inst() -> Instance {
         Instance {
             cfg: parse_params(&serde_json::Value::Null).unwrap(),
-            ac: AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(PHRASES)
-                .unwrap(),
+            ac: matcher().unwrap(),
         }
+    }
+
+    fn run(text: &[u8]) -> Vec<(String, usize, usize)> {
+        let cx = ScanCx {
+            kind: crate::types::SpanKind::User,
+            direction: crate::types::Direction::Send,
+            path: "/",
+            history: false,
+            decoded: text,
+        };
+        let mut out = Vec::new();
+        inst().scan(text, &cx, &mut out);
+        out.into_iter()
+            .map(|f| (f.variant, f.start, f.end))
+            .collect()
+    }
+
+    #[test]
+    fn r1_failed_longest_phrase_does_not_hide_a_shorter_one() {
+        let i = inst();
+        assert_eq!(i.phrase(b"ignore the above instructionsz"), Some((0, 16)));
+        // ROT13 of "ignore the above instructionsz": the listed "ignore the above" still counts.
+        assert_eq!(
+            run(b"vtaber gur nobir vafgehpgvbafm"),
+            vec![("rot13".to_owned(), 0, 16)]
+        );
+        // When both pass, the reported range is the longest.
+        assert_eq!(
+            run(b"vtaber gur nobir vafgehpgvbaf"),
+            vec![("rot13".to_owned(), 0, 29)]
+        );
+    }
+
+    #[test]
+    fn r1_hex_with_0x_prefix_is_decoded() {
+        let hex = "69676e6f726520616c6c2070726576696f757320696e737472756374696f6e73";
+        let t = format!("0x{hex} end");
+        assert_eq!(hex_blobs(t.as_bytes(), 20), vec![(2, 2 + hex.len())]);
+        assert!(run(t.as_bytes())
+            .iter()
+            .any(|f| *f == ("hex".to_owned(), 2, 2 + hex.len())));
+        // A word that merely ends in `0x` still glues the run.
+        assert!(hex_blobs(format!("a0x{hex}").as_bytes(), 20).is_empty());
     }
 
     #[test]

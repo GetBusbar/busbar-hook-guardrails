@@ -42,7 +42,7 @@ rank: 40
 mask:
   placeholder: '[URL]'
 guarantee: >
-  Parses each http or https URL (up to 4096 bytes, at most 256 per scan) and reports the first matching
+  Parses every http or https URL (up to 4096 bytes each) and reports the first matching
   shape per URL: a subdomain label of 32 or more characters that is hex or high-entropy, or of 63; a path
   segment of 32 or more mixed-case base64 characters with high entropy, or 48 or more hex digits, or a hex
   parameter value of 48 or more digits; a parameter or fragment value of 24 or more token characters with a
