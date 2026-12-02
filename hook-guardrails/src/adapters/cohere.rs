@@ -163,7 +163,7 @@ fn work(n: u64) {
     WORK.with(|w| w.set(w.get() + n));
 }
 
-/// Count `n` units of work (tests only).
+/// Count `n` units of work: a no-op outside tests.
 #[cfg(not(test))]
 #[inline(always)]
 fn work(_: u64) {}
@@ -312,8 +312,14 @@ impl<'a> Visitor<'a> for Ev<'a> {
     }
 }
 
+/// Joined-stream families (the first part of a joiner key).
+const F_TEXT: u32 = 0;
+const F_THINKING: u32 = 1;
+const F_PLAN: u32 = 2;
+const F_TOOL_ARGS: u32 = 3;
+
 /// The tool plan's joined stream (one per message, no index).
-const PLAN_KEY: u128 = key(2, 0, 0);
+const PLAN_KEY: u128 = key(F_PLAN, 0, 0);
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
@@ -343,10 +349,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         }
         for &(d, s) in &v.found {
             let (k, kind) = match d {
-                Delta::Text => (key(0, idx, 0), SpanKind::Assistant),
-                Delta::Thinking => (key(1, idx, 0), SpanKind::Reasoning),
+                Delta::Text => (key(F_TEXT, idx, 0), SpanKind::Assistant),
+                Delta::Thinking => (key(F_THINKING, idx, 0), SpanKind::Reasoning),
                 Delta::Plan => (PLAN_KEY, SpanKind::Assistant),
-                Delta::ToolArgs => (key(3, idx, 0), SpanKind::ToolCall),
+                Delta::ToolArgs => (key(F_TOOL_ARGS, idx, 0), SpanKind::ToolCall),
                 Delta::Citation => {
                     push_single(out, buf, s, SpanKind::Assistant, true, false);
                     continue;
@@ -362,10 +368,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         }
         match ty {
             b"content-end" => {
-                joiner.close(out, key(0, idx, 0));
-                joiner.close(out, key(1, idx, 0));
+                joiner.close(out, key(F_TEXT, idx, 0));
+                joiner.close(out, key(F_THINKING, idx, 0));
             }
-            b"tool-call-end" => joiner.close(out, key(3, idx, 0)),
+            b"tool-call-end" => joiner.close(out, key(F_TOOL_ARGS, idx, 0)),
             // Only joined streams are ever open (citations are whole), and each is in `opened`.
             b"message-end" => {
                 for i in opened.drain(..) {
