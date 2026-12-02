@@ -12,9 +12,9 @@
 //!
 //! Part fields: `text` (by role; `thought: true` → `reasoning`), `functionCall.args` strings → `tool_call`,
 //! `functionResponse.response` strings → `tool_result`, `executableCode.code` → `tool_call`,
-//! `codeExecutionResult.output` → `tool_result`, base64 `inlineData` with a `text/*` `mimeType` → decoded;
-//! other `inlineData` and `fileData` → opaque. Keys are matched in camelCase or snake_case (the REST API takes
-//! both).
+//! `codeExecutionResult.output` → `tool_result`, base64 `inlineData` with a `text/*` `mimeType` (any
+//! case) → decoded; other `inlineData` and `fileData` → opaque. Keys are matched in camelCase or snake_case
+//! (the REST API takes both).
 //!
 //! Signed scope (GUARDRAILS §2, §11a O21): thought parts; any part carrying `thoughtSignature` (on a
 //! `functionCall` part this covers its arguments); and, conservatively, all model text of a turn (content or
@@ -22,6 +22,8 @@
 //! arrive on a later, empty part. In a continued stream window (`prefix_len > 0`) the thought part may lie
 //! before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window shows no thinking
 //! (`thoughtsTokenCount` absent or 0).
+
+use std::collections::{HashMap, HashSet};
 
 use super::{push_base64, push_json, push_single, sse_events, Adapter, Cx, ParseError, Parsed};
 use crate::json::{self, index_at, End, JStr, PathSeg, Visitor};
@@ -247,12 +249,13 @@ impl<'b> Walk<'b> {
         }
     }
 
-    /// The candidate index of array position `pos`.
+    /// The candidate index of array position `pos` (`cand_index` is in walk order, so sorted by position).
     fn cand_of(&self, pos: u32) -> u32 {
+        let i = self.cand_index.partition_point(|(p, _)| *p < pos);
         self.cand_index
-            .iter()
-            .find(|(p, _)| *p == pos)
-            .map_or(pos, |(_, i)| *i)
+            .get(i)
+            .filter(|(p, _)| *p == pos)
+            .map_or(pos, |(_, c)| *c)
     }
 }
 
@@ -397,8 +400,10 @@ impl<'a> Visitor<'a> for Walk<'a> {
             }
             Mode::Chunk => {
                 if at(p, &["candidates", "*", "index"]) {
-                    if let (Some(pos), Some(n)) = (index_at(p, 1), parse_u64(raw)) {
-                        self.cand_index.push((pos, n as u32));
+                    // An index past u32 is no candidate index: the array position stands.
+                    let n = parse_u64(raw).and_then(|n| u32::try_from(n).ok());
+                    if let (Some(pos), Some(n)) = (index_at(p, 1), n) {
+                        self.cand_index.push((pos, n));
                     }
                 } else if at(p, &["usageMetadata", "thoughtsTokenCount"])
                     && parse_u64(raw).is_some_and(|n| n > 0)
@@ -415,7 +420,12 @@ impl<'a> Visitor<'a> for Walk<'a> {
 
 /// Push one base64 `inlineData` part (`text/*` decoded, anything else opaque).
 fn push_data(out: &mut Parsed, buf: &[u8], part: &Part, s: JStr, kind: SpanKind, new: bool) {
-    if !part.mime.starts_with(b"text/") {
+    // Media types are case-insensitive (RFC 9110 §8.3.1).
+    if !part
+        .mime
+        .get(..5)
+        .is_some_and(|t| t.eq_ignore_ascii_case(b"text/"))
+    {
         out.opaque_parts += 1;
         return;
     }
@@ -468,10 +478,12 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
+/// The role of content `m` (`roles` is in walk order, so sorted by index: the first entry for `m`).
 fn role_of<'b>(roles: &[(u32, &'b [u8])], m: u32) -> &'b [u8] {
+    let i = roles.partition_point(|(j, _)| *j < m);
     roles
-        .iter()
-        .find(|(i, _)| *i == m)
+        .get(i)
+        .filter(|(j, _)| *j == m)
         .map_or(b"user".as_slice(), |(_, r)| *r)
 }
 
@@ -486,7 +498,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         .filter(|(_, r)| matches!(*r, b"model" | b"assistant"))
         .map(|(m, _)| *m)
         .max();
-    let signed_msgs: Vec<u32> = w
+    let mut signed_msgs: Vec<u32> = w
         .parts
         .iter()
         .filter(|p| p.signs_text())
@@ -495,6 +507,8 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => None,
         })
         .collect();
+    signed_msgs.sort_unstable();
+    signed_msgs.dedup();
     for &s in &w.system_plain {
         push_single(out, buf, s, SpanKind::System, false, false);
     }
@@ -509,7 +523,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                     part,
                     role_kind(role_of(&w.roles, m)),
                     new,
-                    signed_msgs.contains(&m),
+                    signed_msgs.binary_search(&m).is_ok(),
                 );
             }
             Owner::Cand(_) => {}
@@ -526,7 +540,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Chunk);
     json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))?;
     w.finish();
-    let signed_cands: Vec<u32> = w
+    let mut signed_cands: Vec<u32> = w
         .parts
         .iter()
         .filter(|p| p.signs_text())
@@ -535,6 +549,8 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => None,
         })
         .collect();
+    signed_cands.sort_unstable();
+    signed_cands.dedup();
     for part in &w.parts {
         if let Owner::Cand(c) = part.owner {
             emit_part(
@@ -543,7 +559,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 part,
                 SpanKind::Assistant,
                 true,
-                signed_cands.contains(&c),
+                signed_cands.binary_search(&c).is_ok(),
             );
         }
     }
@@ -561,19 +577,17 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 struct Joined {
     /// `(candidate index, is thought, stream index)`.
     streams: Vec<(u32, bool, usize)>,
+    /// `(candidate index, is thought)` → stream index.
+    by_cand: HashMap<(u32, bool), usize>,
     /// Candidates whose model text is signed by a part seen in this buffer.
-    signed: Vec<u32>,
+    signed: HashSet<u32>,
     usage_seen: bool,
     thoughts: bool,
 }
 
 impl Joined {
     fn get(&mut self, out: &mut Parsed, cand: u32, thought: bool) -> usize {
-        if let Some(&(_, _, i)) = self
-            .streams
-            .iter()
-            .find(|(c, t, _)| *c == cand && *t == thought)
-        {
+        if let Some(&i) = self.by_cand.get(&(cand, thought)) {
             return i;
         }
         let kind = if thought {
@@ -584,6 +598,7 @@ impl Joined {
         out.streams.push(Stream::new(kind, true, thought));
         let i = out.streams.len() - 1;
         self.streams.push((cand, thought, i));
+        self.by_cand.insert((cand, thought), i);
         i
     }
 
@@ -594,8 +609,8 @@ impl Joined {
                 continue;
             };
             let cand = w.cand_of(pos);
-            if part.signs_text() && !self.signed.contains(&cand) {
-                self.signed.push(cand);
+            if part.signs_text() {
+                self.signed.insert(cand);
             }
             for &(f, s) in &part.texts {
                 match f {
@@ -632,8 +647,8 @@ impl Joined {
         }
         for &pos in &w.finished {
             let cand = w.cand_of(pos);
-            for &(c, _, i) in &self.streams {
-                if c == cand {
+            for thought in [false, true] {
+                if let Some(&i) = self.by_cand.get(&(cand, thought)) {
                     out.streams[i].open = false;
                 }
             }
@@ -676,11 +691,10 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) {
 
 /// The JSON-array stream (`streamGenerateContent` without `alt=sse`): `[{...},\r\n{...}` growing until `]`.
 /// Parsed element by element from `from` (after the `[`, or at the `,` before an element when resynced); a
-/// cut-off last element is read as far as it goes.
+/// cut-off last element is read as far as it goes. An element that is not a readable object fails the parse.
 fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut j = Joined::default();
     let mut i = from;
-    let mut any = false;
     loop {
         while i < buf.len() && matches!(buf[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
             i += 1;
@@ -689,17 +703,14 @@ fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result
             break;
         }
         if buf[i] != b'{' {
-            if !any {
-                return Err(ParseError::Malformed("gemini stream"));
-            }
-            break;
+            // Not an element we can read: the elements after it would go unscreened.
+            return Err(ParseError::Malformed("gemini stream"));
         }
         let mut w = Walk::new(buf, Mode::Chunk);
         match json::walk(buf, i, &mut w) {
             Ok(End::Complete(end)) => {
                 w.finish();
                 j.chunk(out, buf, &w);
-                any = true;
                 i = end;
             }
             Ok(End::Truncated) => {
@@ -707,8 +718,7 @@ fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result
                 j.chunk(out, buf, &w);
                 break;
             }
-            Err(_) if !any => return Err(ParseError::Malformed("gemini stream")),
-            Err(_) => break,
+            Err(_) => return Err(ParseError::Malformed("gemini stream")),
         }
     }
     j.settle(out, cx);
@@ -1017,5 +1027,49 @@ mod tests {
                 &mut out
             )
             .is_err());
+    }
+
+    #[test]
+    fn inline_data_mime_type_is_case_insensitive() {
+        // "aGVsbG8gZG9j" = "hello doc"
+        let body = br#"{"contents":[{"role":"user","parts":[
+            {"inlineData":{"mimeType":"Text/Plain","data":"aGVsbG8gZG9j"}}]}]}"#;
+        let out = parse(body, Direction::Send, "application/json");
+        assert_eq!(out.opaque_parts, 0);
+        let t = texts(&out);
+        assert_eq!(find(&t, "hello doc").0, SpanKind::User);
+    }
+
+    #[test]
+    fn candidate_index_past_u32_does_not_merge_candidates() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"first\"}],\"role\":\"model\"},\"index\":0},",
+            "{\"content\":{\"parts\":[{\"text\":\"second\"}],\"role\":\"model\"},\"index\":4294967296}]}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let t = texts(&out);
+        assert_eq!(t.len(), 2);
+        find(&t, "first");
+        find(&t, "second");
+    }
+
+    #[test]
+    fn json_array_stream_bad_element_fails_instead_of_dropping_the_rest() {
+        let c = cx(Direction::Output, "application/json", 0);
+        let malformed = concat!(
+            "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one\"}]}}]},\n",
+            "{\"candidates\":[}]},\n",
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"later\"}]}}]}]",
+        );
+        let mut out = Parsed::default();
+        assert!(ADAPTER.parse(malformed.as_bytes(), &c, &mut out).is_err());
+
+        let not_object = concat!(
+            "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one\"}]}}]},\n",
+            "\"x\",\n",
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"later\"}]}}]}]",
+        );
+        let mut out = Parsed::default();
+        assert!(ADAPTER.parse(not_object.as_bytes(), &c, &mut out).is_err());
     }
 }

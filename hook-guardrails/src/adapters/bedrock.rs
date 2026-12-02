@@ -7,22 +7,27 @@
 //!   `guardContent.text.text`, `citationsContent.content[].text` and `searchResult.content[].text` follow the
 //!   message role; strings inside `toolUse.input` are `tool_call`; `toolResult.content[]` `text`, strings inside
 //!   `json`, search results and documents are `tool_result`; `document` with a text `format` (`txt`, `md`,
-//!   `html`, `csv`) and base64 `source.bytes` is decoded and screened, `source.text` / `source.content[].text`
-//!   read as text; other documents, `image` and `video` are opaque. `reasoningContent.reasoningText.text` is
-//!   `reasoning` and signed; `redactedContent` is opaque. `toolConfig.tools[].toolSpec.description` is
-//!   `tool_description`. New spans are those after the last assistant message.
+//!   `html`, `csv`; also `markdown`, `text`) and base64 `source.bytes` is decoded and screened, `source.text` /
+//!   `source.content[].text` read as text; other documents, `image` and `video` are opaque.
+//!   `reasoningContent.reasoningText.text` is `reasoning` and signed; `redactedContent` is opaque.
+//!   `toolConfig.tools[].toolSpec.description` is `tool_description`. New spans are those after the last
+//!   assistant message.
 //! - **Converse response:** `output.message.content[]`, the same blocks, all new.
 //! - **ConverseStream:** AWS event-stream binary framing (`application/vnd.amazon.eventstream`): prelude (total
 //!   length u32 BE, headers length u32 BE, prelude CRC), headers, a JSON payload, message CRC. CRCs are not
 //!   checked, only bounds. `contentBlockDelta` payloads (`delta.text`, `delta.toolUse.input`,
 //!   `delta.reasoningContent.text`) are joined per `contentBlockIndex`; `contentBlockStop` closes the block.
-//!   A frame cut off at the end of the buffer is read as far as it goes.
+//!   A frame cut off at the end of the buffer is read as far as it goes. A payload may start with JSON whitespace.
+//!   Header parsing is bounded per buffer byte: a body that exhausts the bound while resyncing is malformed.
 //! - **InvokeModel** with an Anthropic Messages body (request with `anthropic_version`, response with
-//!   `content[]`) uses the Anthropic adapter.
+//!   `content[]`) uses the Anthropic adapter. A request whose content blocks carry no `type` (Converse-shaped, as
+//!   Amazon Nova sends), and every request on a `converse` / `converse-stream` path, is read by the Converse
+//!   rules (which also read string `messages[].content` and a string `system`).
 //! - **InvokeModelWithResponseStream:** event-stream `chunk` frames carry `{"bytes": base64(Anthropic event)}`.
 //!   The events are decoded and joined per block index, but the spans are marked **signed** (read-only): a
 //!   value inside base64-wrapped JSON inside a length-prefixed frame can't be spliced by the byte-level
-//!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked.
+//!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked. A chunk whose
+//!   bytes don't decode (base64, then JSON) is counted opaque.
 
 use base64::Engine;
 
@@ -44,13 +49,17 @@ impl Adapter for Bedrock {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         if cx.direction == Direction::Output && is_event_stream(buf, cx) {
-            parse_event_stream(buf, out);
-            return Ok(());
+            return parse_event_stream(buf, out);
         }
         let top = sniff(buf)?;
         match cx.direction {
             Direction::Send => {
-                if top.anthropic_version || (top.messages && cx.path.contains("/invoke")) {
+                // The path decides Converse; an Anthropic body is one whose blocks all carry a `type` (a
+                // Converse-shaped body, such as Amazon Nova's on InvokeModel, has none).
+                let anthropic_shaped = !is_converse_path(cx.path)
+                    && !top.untyped_block
+                    && (top.anthropic_version || (top.messages && cx.path.contains("/invoke")));
+                if anthropic_shaped {
                     anthropic::ADAPTER.parse(buf, cx, out)
                 } else if top.messages || top.system || top.tool_config {
                     parse_body(buf, out, true)
@@ -92,10 +101,34 @@ struct Top {
     content: bool,
     /// A top-level key other than the ones an error body carries.
     unknown: bool,
+    /// A request content block (`messages[i].content[j]` object) without a `type` key: Converse-shaped.
+    untyped_block: bool,
+    /// The content block being walked, and whether it has a `type` key so far.
+    block: Option<bool>,
+}
+
+/// A request content block: `messages[i].content[j]`.
+fn is_block(p: &[PathSeg<'_>]) -> bool {
+    p.len() == 4
+        && path_is(p, &["messages", "*", "content", "*"])
+        && index_at(p, 1).is_some()
+        && index_at(p, 3).is_some()
+}
+
+/// The Converse API (`/model/{id}/converse`, `/model/{id}/converse-stream`), by the path's last segment.
+fn is_converse_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or("");
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    last == "converse" || last == "converse-stream"
 }
 
 impl Top {
     fn see(&mut self, p: &[PathSeg<'_>]) {
+        if p.len() == 5 && matches!(p[4], PathSeg::Key(b"type")) && is_block(&p[..4]) {
+            if let Some(typed) = self.block.as_mut() {
+                *typed = true;
+            }
+        }
         let [PathSeg::Key(k)] = p else { return };
         match *k {
             b"anthropic_version" => self.anthropic_version = true,
@@ -118,14 +151,26 @@ impl<'a> Visitor<'a> for Top {
     fn scalar(&mut self, p: &[PathSeg<'a>], _raw: &'a [u8]) {
         self.see(p);
     }
-    fn enter(&mut self, p: &[PathSeg<'a>], _is_obj: bool) {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
         self.see(p);
+        if is_obj && is_block(p) {
+            self.block = Some(false);
+        }
+    }
+    fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if is_obj && is_block(p) && self.block.take() == Some(false) {
+            self.untyped_block = true;
+        }
     }
 }
 
 fn sniff(buf: &[u8]) -> Result<Top, ParseError> {
     let mut t = Top::default();
     json::walk(buf, 0, &mut t).map_err(|_| ParseError::Malformed("bedrock body"))?;
+    if t.block == Some(false) {
+        // Truncated inside a block that had no `type` yet.
+        t.untyped_block = true;
+    }
     Ok(t)
 }
 
@@ -305,7 +350,11 @@ impl<'a> Visitor<'a> for Body<'a> {
             if let Some(i) = index_at(p, 1) {
                 self.roles.push((i, json::str_value(self.buf, s)));
             }
-        } else if path_is(p, &["system", "*", "text"])
+        } else if path_is(p, &["messages", "*", "content"]) {
+            // String content (a non-Anthropic `messages` body on InvokeModel): by role.
+            self.items.push((index_at(p, 1), Cat::Text, s));
+        } else if path_is(p, &["system"])
+            || path_is(p, &["system", "*", "text"])
             || path_is(p, &["system", "*", "guardContent", "text", "text"])
         {
             self.items.push((None, Cat::System, s));
@@ -335,8 +384,12 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         // Truncated inside a document.
         v.docs.push(d);
     }
+    // `roles` is in walk order, so sorted by message index: the first entry for a message by binary search.
     let role = |m: Option<u32>| -> SpanKind {
-        let r = m.and_then(|m| v.roles.iter().find(|(i, _)| *i == m).map(|(_, r)| *r));
+        let r = m.and_then(|m| {
+            let i = v.roles.partition_point(|(j, _)| *j < m);
+            v.roles.get(i).filter(|(j, _)| *j == m).map(|(_, r)| *r)
+        });
         match r {
             Some(b"assistant") => SpanKind::Assistant,
             Some(_) => SpanKind::User,
@@ -406,6 +459,13 @@ const PRELUDE: usize = 12;
 const TRAILER: usize = 4;
 /// A bound on one message (the event-stream limit is 16 MiB of payload plus headers).
 const MAX_FRAME: usize = 24 << 20;
+/// Framing work (header entries read, payload whitespace skipped) one buffer may cost, per byte, plus a floor.
+/// Sequential parsing reads each byte's worth at most twice (the resync look-ahead), so real streams stay below
+/// this; it bounds resync over adversarial bytes, where every offset can pose as a prelude with a long header
+/// block.
+const WORK_PER_BYTE: usize = 4;
+/// The floor of the framing work bound.
+const WORK_FLOOR: usize = 4096;
 
 /// One event-stream message.
 struct Frame<'b> {
@@ -427,11 +487,13 @@ fn be32(b: &[u8], i: usize) -> Option<usize> {
 /// The `:event-type` and `:message-type` header values.
 type Names<'b> = (Option<&'b [u8]>, Option<&'b [u8]>);
 
-/// Parse the headers block; `None` when it isn't well formed. Returns `(:event-type, :message-type)`.
-fn headers(h: &[u8]) -> Option<Names<'_>> {
+/// Parse the headers block; `None` when it isn't well formed or `work` (header entries) runs out. Returns
+/// `(:event-type, :message-type)`.
+fn headers<'h>(h: &'h [u8], work: &mut usize) -> Option<Names<'h>> {
     let (mut et, mut mt) = (None, None);
     let mut i = 0usize;
     while i < h.len() {
+        *work = work.checked_sub(1)?;
         let nlen = h[i] as usize;
         i += 1;
         if nlen == 0 {
@@ -468,8 +530,8 @@ fn headers(h: &[u8]) -> Option<Names<'_>> {
     Some((et, mt))
 }
 
-/// The message starting at `at`, bounds-checked (CRCs are not verified).
-fn frame_at(buf: &[u8], at: usize) -> Option<Frame<'_>> {
+/// The message starting at `at`, bounds-checked (CRCs are not verified). Header parsing spends `work`.
+fn frame_at<'b>(buf: &'b [u8], at: usize, work: &mut usize) -> Option<Frame<'b>> {
     if buf.len() < at.checked_add(PRELUDE)? {
         return None;
     }
@@ -482,14 +544,19 @@ fn frame_at(buf: &[u8], at: usize) -> Option<Frame<'_>> {
     let h_end = h_start + hlen;
     let (mut event_type, mut message_type) = (None, None);
     if h_end <= buf.len() {
-        let (e, m) = headers(&buf[h_start..h_end])?;
+        let (e, m) = headers(&buf[h_start..h_end], work)?;
         event_type = e;
         message_type = m;
     }
     let p_end = at + total - TRAILER;
     let payload = (h_end.min(buf.len()), p_end.min(buf.len()));
-    // A JSON payload (or none yet).
-    if payload.0 < payload.1 && buf[payload.0] != b'{' {
+    // A JSON payload (or none yet), possibly after JSON whitespace (each byte skipped spends `work`).
+    let mut j = payload.0;
+    while j < payload.1 && matches!(buf[j], b' ' | b'\t' | b'\n' | b'\r') {
+        *work = work.checked_sub(1)?;
+        j += 1;
+    }
+    if j < payload.1 && buf[j] != b'{' {
         return None;
     }
     Some(Frame {
@@ -501,33 +568,46 @@ fn frame_at(buf: &[u8], at: usize) -> Option<Frame<'_>> {
 }
 
 /// A plausible message starts at `at`: it parses and is followed by another (or by the end of the buffer).
-fn synced_at(buf: &[u8], at: usize) -> Option<Frame<'_>> {
-    let f = frame_at(buf, at)?;
-    if f.end.saturating_add(PRELUDE) > buf.len() || frame_at(buf, f.end).is_some() {
+fn synced_at<'b>(buf: &'b [u8], at: usize, work: &mut usize) -> Option<Frame<'b>> {
+    let f = frame_at(buf, at, work)?;
+    if f.end.saturating_add(PRELUDE) > buf.len() || frame_at(buf, f.end, work).is_some() {
         Some(f)
     } else {
         None
     }
 }
 
+/// The work bound for one buffer.
+fn work_bound(buf: &[u8]) -> usize {
+    buf.len()
+        .saturating_mul(WORK_PER_BYTE)
+        .saturating_add(WORK_FLOOR)
+}
+
 /// The body is an event stream: by content type, or by a plausible first message.
 fn is_event_stream(buf: &[u8], cx: &Cx<'_>) -> bool {
-    cx.content_type
+    if cx
+        .content_type
         .starts_with("application/vnd.amazon.eventstream")
-        || (buf.first().is_some_and(|&b| b != b'{') && synced_at(buf, 0).is_some())
+    {
+        return true;
+    }
+    let mut work = work_bound(buf);
+    buf.first().is_some_and(|&b| b != b'{') && synced_at(buf, 0, &mut work).is_some()
 }
 
 /// Every message in the buffer. A buffer that doesn't start on a message boundary resyncs to the first
-/// plausible one; the last message may be cut off.
-fn frames(buf: &[u8]) -> Vec<Frame<'_>> {
+/// plausible one; the last message may be cut off. `None` when the work bound runs out.
+fn frames(buf: &[u8]) -> Option<Vec<Frame<'_>>> {
     let mut out = Vec::new();
+    let mut work = work_bound(buf);
     let mut i = 0usize;
     let mut need_sync = true;
     while i < buf.len() {
         let f = if need_sync {
-            synced_at(buf, i)
+            synced_at(buf, i, &mut work)
         } else {
-            frame_at(buf, i)
+            frame_at(buf, i, &mut work)
         };
         match f {
             Some(f) => {
@@ -536,6 +616,9 @@ fn frames(buf: &[u8]) -> Vec<Frame<'_>> {
                 out.push(f);
             }
             None => {
+                if work == 0 {
+                    return None;
+                }
                 if buf.len() - i < PRELUDE {
                     break;
                 }
@@ -544,7 +627,7 @@ fn frames(buf: &[u8]) -> Vec<Frame<'_>> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Event names a payload may be wrapped in (`{"contentBlockDelta": {...}}`) instead of carried in a header.
@@ -624,9 +707,14 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
     }
 }
 
-fn parse_event_stream(buf: &[u8], out: &mut Parsed) {
+fn parse_event_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+    let Some(frames) = frames(buf) else {
+        return Err(ParseError::Malformed(
+            "bedrock event stream: framing work bound exceeded",
+        ));
+    };
     let mut joiner = Joiner::default();
-    for f in frames(buf) {
+    for f in frames {
         if f.message_type.is_some_and(|m| m != b"event") {
             continue; // exception / error messages
         }
@@ -667,6 +755,7 @@ fn parse_event_stream(buf: &[u8], out: &mut Parsed) {
             invoke_chunk(buf, c, &mut joiner, out);
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -716,11 +805,14 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
         return; // cut off: the next window carries it whole
     }
     let (b64, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
+    // Bytes that don't decode can't be screened: counted, like any other unreadable part.
     let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(&b64) else {
+        out.opaque_parts += 1;
         return;
     };
     let mut v = AnthEv::default();
     if json::walk(&dec, 0, &mut v).is_err() {
+        out.opaque_parts += 1;
         return;
     }
     let ty: &[u8] = v.ty.map_or(&b""[..], |s| json::str_value(&dec, s));
