@@ -4,7 +4,7 @@ Busbar's packaged guardrails: deterministic checks for personal data, secrets, p
 safety and content, run on the exact bytes a Busbar 1.6.0 `send` or `output` hook sees. No ML and no LLM
 judge: every guardrail is a pattern, a checksum, a parser or a list. Apache-2.0.
 
-- **45 guardrails**, **359 detection rules** (220 from Gitleaks v8.30.1), **7 packs**.
+- **45 guardrails**, **360 detection rules** (220 from Gitleaks v8.30.1), **7 packs**.
 - **Monitor** runs as a tap (a copy after release; counts only). **Enforce** runs as a gate (inline; mask,
   strip or block; fails closed).
 - Formats: OpenAI Chat and Responses, Anthropic Messages, Gemini, Bedrock Converse and event streams,
