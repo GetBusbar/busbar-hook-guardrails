@@ -14,9 +14,11 @@
 //!
 //! A `deny` entry is a finding when the parameter is present with a non-null value. A body that is not JSON is
 //! not checked, except that a JSON Lines body is checked line by line (a line may hold the request under
-//! `body`). A body this module can't screen (JSON nested deeper than the parser's limit, JSON the parser refuses
-//! that other parsers accept, or a JSON Lines body with more than `MAX_LINES` requests) is reported under every
-//! configured variant (fail closed).
+//! `body`). A leading byte order mark is ignored, and a JSON object followed by more bytes (on its line, or in
+//! the body) is checked as a request, as a reader that decodes one value and stops would use it. A body this
+//! module can't screen (JSON nested deeper than the parser's limit, JSON the parser refuses that other parsers
+//! accept, or a JSON Lines body with more than `MAX_LINES` requests) is reported under every configured variant
+//! (fail closed).
 
 use serde_json::Value;
 
@@ -74,10 +76,26 @@ fn camel(name: &str) -> String {
     out
 }
 
-/// The keys to look for inside a nested container.
+/// `maxOutputTokens` to `max_output_tokens` (ASCII capitals only).
+fn snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for c in name.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('_');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The keys to look for inside a nested container: the name in snake_case and camelCase, whichever spelling
+/// the operator configured, plus the aliases.
 fn nested_keys(name: &str) -> Vec<String> {
-    let mut keys = vec![name.to_owned(), camel(name)];
-    match name {
+    let sn = snake(name);
+    let mut keys = vec![name.to_owned(), camel(name), camel(&sn), sn.clone()];
+    match sn.as_str() {
         "max_tokens" | "max_completion_tokens" | "max_output_tokens" => {
             for k in [
                 "maxOutputTokens",
@@ -128,6 +146,17 @@ fn number(v: &Value) -> Option<f64> {
 /// a document that starts like JSON and fails only on what other parsers accept.
 fn unreadable(e: &serde_json::Error, doc: &[u8]) -> bool {
     json_fail(e, doc, true, true) == JsonFail::Unread
+}
+
+/// The JSON object at the start of `doc` when more follows it (serde_json's `trailing characters`): a reader that
+/// decodes one value and stops (Go's `json.Decoder`) uses it. Only an object can be a request, so a line that
+/// merely starts with a number (`1,2,3`) is not one.
+fn leading_value(doc: &[u8]) -> Option<Value> {
+    serde_json::Deserializer::from_slice(doc)
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+        .filter(Value::is_object)
 }
 
 fn name_list(g: &str, v: &Value) -> Result<Vec<Param>, String> {
@@ -204,7 +233,12 @@ impl ParamsLimit {
         let over = self
             .max
             .iter()
-            .any(|(p, limit)| any_value(obj, p, |v| number(v).is_some_and(|n| n > *limit)));
+            // A `NaN` string (protobuf JSON accepts it for a float field) is never within a limit.
+            .any(|(p, limit)| {
+                any_value(obj, p, |v| {
+                    number(v).is_some_and(|n| n.is_nan() || n > *limit)
+                })
+            });
         let denied = self.deny.iter().any(|p| any_value(obj, p, |_| true));
         (over, denied)
     }
@@ -228,34 +262,43 @@ impl ModuleInstance for ParamsLimit {
         if self.max.is_empty() && self.deny.is_empty() {
             return;
         }
-        // The window alone: released context ahead of it was checked with its own window.
+        // The window alone: released context ahead of it was checked with its own window. A leading UTF-8 byte
+        // order mark is dropped, as a server that decodes the body as text drops it (RFC 8259 section 8.1).
         let body = cx.window();
+        let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
         let (over, denied) = match serde_json::from_slice::<Value>(body) {
             Ok(v) => self.check_value(&v),
             Err(e) => {
                 // Content that could not be screened: JSON this module could not read (nested too deeply, or
                 // refused by serde_json although other parsers accept it), or JSON Lines past the line cap.
                 let mut unscreened = unreadable(&e, body);
-                let (mut over, mut denied) = (false, false);
+                // A value with more after it (on its line or below) is checked too.
+                let (mut over, mut denied) =
+                    leading_value(body).map_or((false, false), |v| self.check_value(&v));
                 // Only lines that are JSON count toward the cap: a long non-JSON body is not JSON Lines.
                 let mut lines = 0usize;
                 for line in body.split(|&b| b == b'\n') {
                     if line.iter().all(|b| b.is_ascii_whitespace()) {
                         continue;
                     }
-                    match serde_json::from_slice::<Value>(line) {
-                        Ok(v) => {
-                            if lines == MAX_LINES {
-                                unscreened = true;
-                                break;
+                    let v = match serde_json::from_slice::<Value>(line) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            unscreened |= unreadable(&e, line);
+                            match leading_value(line) {
+                                Some(v) => v,
+                                None => continue,
                             }
-                            lines += 1;
-                            let (o, d) = self.check_value(&v);
-                            over |= o;
-                            denied |= d;
                         }
-                        Err(e) => unscreened |= unreadable(&e, line),
+                    };
+                    if lines == MAX_LINES {
+                        unscreened = true;
+                        break;
                     }
+                    lines += 1;
+                    let (o, d) = self.check_value(&v);
+                    over |= o;
+                    denied |= d;
                 }
                 if unscreened {
                     // Fail closed: report every configured variant.
@@ -573,6 +616,71 @@ mod tests {
         assert!(!balanced(b"[]]"));
         assert!(!balanced(b"[} "));
         assert!(!balanced(b"[] x"));
+    }
+
+    #[test]
+    fn byte_order_mark_is_dropped() {
+        let p = json!({"max": {"max_tokens": 4096}, "deny": ["logit_bias"]});
+        let body =
+            "\u{feff}{\"model\":\"m\",\"max_tokens\":1000000,\"logit_bias\":{\"50256\":-100}}";
+        assert_eq!(run(p.clone(), body), ["over-max", "denied-param"]);
+        assert!(run(p, "\u{feff}{\"model\":\"m\",\"max_tokens\":10}").is_empty());
+    }
+
+    #[test]
+    fn value_with_trailing_bytes_is_checked() {
+        let p = json!({"max": {"max_tokens": 4096}, "deny": ["logit_bias"]});
+        for body in [
+            "{\"model\":\"m\",\"max_tokens\":1000000} x",
+            "{\"max_tokens\":1000000}{\"model\":\"m\"}",
+            "{\"max_tokens\":1000000}\u{0}",
+            "{\n  \"max_tokens\": 1000000\n}\ntrailer",
+        ] {
+            assert_eq!(run(p.clone(), body), ["over-max"], "{body:?}");
+        }
+        // The same on a line of a JSON Lines body.
+        let jsonl = "{\"body\":{\"max_tokens\":1}}\n{\"body\":{\"logit_bias\":{\"1\":1}}} x\n";
+        assert_eq!(run(p.clone(), jsonl), ["denied-param"]);
+        // Lines that only start with a number are still not requests.
+        assert!(run(p.clone(), "1,2,3\n4,5,6\n").is_empty());
+        assert!(run(p, "{\"max_tokens\":10} x").is_empty());
+    }
+
+    #[test]
+    fn camel_case_configured_name_matches_snake_case() {
+        let p = json!({"max": {"maxOutputTokens": 1024, "candidateCount": 1}});
+        assert_eq!(
+            run(
+                p.clone(),
+                r#"{"generationConfig": {"max_output_tokens": 999999}}"#
+            ),
+            ["over-max"]
+        );
+        assert_eq!(
+            run(
+                p.clone(),
+                r#"{"generation_config": {"candidate_count": 8}}"#
+            ),
+            ["over-max"]
+        );
+        // The token-limit aliases apply to the camelCase spelling too.
+        assert_eq!(
+            run(p.clone(), r#"{"inferenceConfig": {"maxTokens": 4096}}"#),
+            ["over-max"]
+        );
+        assert!(run(p, r#"{"generationConfig": {"max_output_tokens": 10}}"#).is_empty());
+        assert_eq!(snake("maxOutputTokens"), "max_output_tokens");
+        assert_eq!(snake("top_p"), "top_p");
+    }
+
+    #[test]
+    fn nan_string_is_over_max() {
+        let p = json!({"max": {"temperature": 1.0}});
+        assert_eq!(
+            run(p.clone(), r#"{"generationConfig": {"temperature": "NaN"}}"#),
+            ["over-max"]
+        );
+        assert!(run(p, r#"{"generationConfig": {"temperature": "0.5"}}"#).is_empty());
     }
 
     #[test]

@@ -21,7 +21,8 @@ variants:
 threshold: 0.8
 rank: 80
 guarantee: >
-  Tool names are read from the response or request body itself (OpenAI chat and Responses, Anthropic, Gemini,
+  Tool names are read from the response or request body itself (OpenAI chat, function and custom tool calls,
+  and Responses, Anthropic, Gemini,
   Bedrock Converse, MCP tools/call; streamed events included: SSE, streamed JSON arrays and AWS event-stream
   frames), compared case-sensitively against the configured globs. Blocks the whole call; nothing is masked.
   Without allow or deny params the guardrail does nothing. Names that appear only inside tool arguments or tool
