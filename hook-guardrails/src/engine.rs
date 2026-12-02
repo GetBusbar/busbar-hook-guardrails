@@ -206,12 +206,30 @@ impl Guardrails {
             continued,
             is_final: input.is_final,
         };
-        let framing = Framing::detect(
+        let framing = match Framing::detect(
             input.content_type,
             input.path,
             input.bytes,
             input.prior_tail,
-        );
+        ) {
+            // A request body is never an AWS event stream (every adapter parses a send body as JSON): a caller's
+            // event-stream content type must not make the whole body uneditable.
+            Framing::EventStream if dir == Direction::Send => Framing::Document,
+            // The Bedrock adapter also recognises an unlabelled output event stream by its first bytes. A first
+            // window that can't start a JSON body is framed as the adapter reads it, so edits rebuild the frames.
+            Framing::Document
+                if dir == Direction::Output
+                    && adapter.name() == "bedrock"
+                    && input.prior_tail.is_empty()
+                    && input
+                        .bytes
+                        .first()
+                        .is_some_and(|&b| !matches!(b, b'{' | b' ' | b'\t' | b'\n' | b'\r')) =>
+            {
+                Framing::EventStream
+            }
+            f => f,
+        };
         let continued_doc = !framing.resyncs() && !input.prior_tail.is_empty();
         // Parse buffer: PRIOR_TAIL is prepended as read-only context: for SSE and JSON-array streams from the start
         // of the event (element) this window continues, for an AWS event stream and a document the whole tail.
@@ -543,7 +561,9 @@ impl Guardrails {
                 }
                 continue;
             }
-            if st.signed {
+            // A block edits nothing, so a block in a new signed span is enforced like any other (GUARDRAILS §1.1);
+            // `signed_finding` governs the mask- and strip-level findings that would have to edit it (§2).
+            if st.signed && !(action == Action::Block && st.new) {
                 // `signed_finding: block` applies to new spans; in history a signed finding is only logged.
                 if self.scope.signed_finding == SignedFinding::Block && st.new {
                     count(counts, Metric::Detected, Some(&gid));
@@ -783,34 +803,52 @@ struct RawJson {
 impl RawJson {
     fn new(buf: &[u8]) -> RawJson {
         let mut quotes = Vec::new();
+        // A quote whose run of backslashes (possibly empty) reaches the first byte may be escaped or not: a
+        // backslash may precede the window. Only the first quote can be one.
+        let mut ambiguous = None;
         for i in memchr::memchr_iter(b'"', buf) {
-            if backslashes_before(buf, i).is_multiple_of(2) {
+            let n = backslashes_before(buf, i);
+            if n == i {
+                ambiguous = Some(i);
+            }
+            if n.is_multiple_of(2) {
                 quotes.push(i);
             }
         }
-        // Region k runs between quote k-1 and quote k; if the first byte is outside a string, even regions are
-        // outside.
-        let fits = |first_outside: bool| {
-            let mut start = 0;
-            for k in 0..=quotes.len() {
-                let end = quotes.get(k).copied().unwrap_or(buf.len());
-                if k.is_multiple_of(2) == first_outside
-                    && !buf[start..end].iter().all(|&b| json_outside(b))
-                {
-                    return false;
+        // The other reading of the ambiguous quote.
+        let alt = ambiguous.map(|q| {
+            let mut a = quotes.clone();
+            match a.binary_search(&q) {
+                Ok(k) => {
+                    a.remove(k);
                 }
-                start = end + 1;
+                Err(k) => a.insert(k, q),
             }
-            true
-        };
-        let starts_inside = match (fits(true), fits(false)) {
-            (true, false) => Some(false),
-            (false, true) => Some(true),
-            _ => None,
-        };
-        RawJson {
-            quotes,
-            starts_inside,
+            a
+        });
+        // Every reading that fits: (alternative quotes, first byte outside a string). Only a single one decides.
+        let mut readings: Vec<(bool, bool)> = Vec::new();
+        for first_outside in [true, false] {
+            if fits(buf, &quotes, first_outside) {
+                readings.push((false, first_outside));
+            }
+            if alt.as_ref().is_some_and(|a| fits(buf, a, first_outside)) {
+                readings.push((true, first_outside));
+            }
+        }
+        match readings[..] {
+            [(use_alt, first_outside)] => RawJson {
+                quotes: if use_alt {
+                    alt.unwrap_or(quotes)
+                } else {
+                    quotes
+                },
+                starts_inside: Some(!first_outside),
+            },
+            _ => RawJson {
+                quotes,
+                starts_inside: None,
+            },
         }
     }
 
@@ -820,6 +858,21 @@ impl RawJson {
         self.starts_inside
             .is_some_and(|inside| k.is_multiple_of(2) == inside)
     }
+}
+
+/// Whether reading `quotes` as the window's unescaped quotes fits JSON. Region k runs between quote k-1 and quote
+/// k; if the first byte is outside a string, even regions are outside, and must hold only bytes JSON allows there.
+fn fits(buf: &[u8], quotes: &[usize], first_outside: bool) -> bool {
+    let mut start = 0;
+    for k in 0..=quotes.len() {
+        let end = quotes.get(k).copied().unwrap_or(buf.len());
+        if k.is_multiple_of(2) == first_outside && !buf[start..end].iter().all(|&b| json_outside(b))
+        {
+            return false;
+        }
+        start = end + 1;
+    }
+    true
 }
 
 /// A byte JSON allows outside strings: whitespace, structure, numbers and the letters of `true`, `false`, `null`.
@@ -941,6 +994,20 @@ mod tests {
         assert!(safe(buf, &[(0, at as u32, at as u32 + 16, 0, 16)]));
         // Nothing tells structure from text: unknown, so not safe.
         assert!(!safe(b"4111111111111111", &[(0, 0, 16, 0, 16)]));
+    }
+
+    #[test]
+    fn a_quote_after_backslashes_at_the_window_start_is_ambiguous() {
+        // R57: the window starts at the second backslash of `"x\\"`, so the closing quote looks escaped. Both
+        // readings fit, so the bare number is not taken to be inside a string.
+        let buf = br#"\","n":4111111111111111,"a":"s"}"#;
+        let at = buf.windows(4).position(|w| w == b"4111").expect("number");
+        assert!(!RawJson::new(buf).in_string(at));
+        assert!(!safe(buf, &[(0, at as u32, at as u32 + 16, 0, 16)]));
+        // A window whose first quote is preceded by other text still decides.
+        let buf = br#"x\\","n":"4111111111111111"}"#;
+        let at = buf.windows(4).position(|w| w == b"4111").expect("string");
+        assert!(RawJson::new(buf).in_string(at));
     }
 
     #[test]
