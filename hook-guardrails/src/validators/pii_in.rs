@@ -123,7 +123,7 @@ mod tests {
         // State 97 (Other Territory) and 99 (Centre Jurisdiction); check characters computed by hand.
         assert!(mod36_gstin(b"97AAACR5055K1Z0"));
         assert!(mod36_gstin(b"99AAACR5055K1ZW"));
-        assert!(!mod36_gstin(b"98AAACR5055K1Z0")); // state 98
+        assert!(!mod36_gstin(b"98AAACR5055K1ZY")); // state 98: checksum-valid, rejected only by the state code
         assert!(!mod36_gstin(b"39AAACR5055K1Z2")); // state 39
         assert!(!mod36_gstin(b"00AAACR5055K1ZN")); // state 00
         assert!(!mod36_gstin(b"27AAPFU0939F1Z"));

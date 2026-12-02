@@ -46,8 +46,9 @@ mask:
 guarantee: >
   JWTs are found only when the header decodes to JSON with an "alg" member; unsigned tokens with an empty
   signature segment and tokens split across lines are not detected. Segment lengths are bounded: a JWT whose
-  header exceeds 512, payload 2048 or signature 1024 characters is not matched by the jwt variant (after "Bearer" the
-  bearer variant still finds its first 2048 characters). Bearer tokens need 20 or more characters,
+  header exceeds 512 or payload 2048 characters is not matched by the jwt variant (after "Bearer" the bearer
+  variant still finds its first 2048 characters); a signature longer than 1024 characters is matched and masked
+  only up to its first 1024 characters, the rest stays in clear. Bearer tokens need 20 or more characters,
   at least two character classes and entropy of 3.5 bits per byte, so short or word-like tokens are missed.
   URL passwords containing characters outside the RFC 3986 userinfo set (raw "@", "/", "?", "#", "'" or
   spaces) are not detected; percent-encoded passwords are. A bearer JWT is reported by both the jwt and bearer

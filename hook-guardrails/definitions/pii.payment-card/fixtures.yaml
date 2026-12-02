@@ -43,6 +43,14 @@ cases:
     text: "ref 1234 4111 1111 1111 1111"
     expect:
       - { variant: pan, match: "4111 1111 1111 1111" }
+  - name: four digit year before a grouped number fails luhn and the number is still found
+    text: "invoice 2024 4111 1111 1111 1111"
+    expect:
+      - { variant: pan, match: "4111 1111 1111 1111" }
+  - name: four digit group whose reading passes luhn and prefix is taken instead (stated limit)
+    text: "ref 4008 4111 1111 1111 1111"
+    expect:
+      - { variant: pan, match: "4008 4111 1111 1111" }
   - name: hyphenated prefix before an unseparated number
     text: "order-55-4111111111111111"
     expect:

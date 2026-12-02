@@ -27,6 +27,10 @@ mask:
 guarantee: >
   Luhn and network-prefix checked. Masked whole when the number fits the holdback (streamed) or the body
   (non-streamed). Card numbers written as words, with other separators or in other groupings are not
-  detected. A short digit group next to the number (a CVV after it, a reference before it) is not taken into
-  the candidate; as a consequence a 19-digit number grouped 4-4-4-4-3 is read as 16 digits and missed.
+  detected. A group of one to three digits next to the number (a CVV after it, a reference before it) is not
+  taken into the candidate. A four-digit group before a grouped number is first read together with the
+  number's first three groups; when those 16 digits fail the Luhn or network-prefix check the search moves on
+  and the number itself is found, but when they happen to pass they are reported and masked instead and the
+  number's last group stays in clear. A 19-digit number grouped 4-4-4-4-3 is read as its first 16 digits and
+  missed unless those pass the checks on their own.
 corpus: corpus/pii.payment-card/

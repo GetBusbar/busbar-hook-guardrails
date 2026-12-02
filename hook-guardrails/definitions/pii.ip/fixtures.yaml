@@ -68,6 +68,14 @@ cases:
   - name: five parts
     text: "build 1.2.3.4.5"
     expect: []
+  - name: no four part run inside a longer dotted number
+    text: "build 1.2.3.4.5.6.7 and 9.8.7.6.5"
+    expect: []
+  - name: dotted quad after a word and a dot is still reported
+    text: "dev.10.0.0.1 and host.10.0.0.2"
+    expect:
+      - { variant: ipv4, match: "10.0.0.1" }
+      - { variant: ipv4, match: "10.0.0.2" }
   - name: embedded in a longer token
     text: "id a1.2.3.4 and 1.2.3.4x"
     expect: []
@@ -93,3 +101,7 @@ cases:
   - name: ipv6 prefix glued to a word is not cut short
     text: "token 2001:db8::1g"
     expect: []
+  - name: glued ipv6 with a further group reports the valid prefix (stated limit)
+    text: "token fe80::1:2g"
+    expect:
+      - { variant: ipv6, match: "fe80::1" }
