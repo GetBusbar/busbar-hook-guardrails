@@ -182,6 +182,12 @@ fn adversarial_resync_is_bounded_and_fails_closed() {
     // 13107 valid 5-byte headers (name length 3, bool type) followed by a cut-off one.
     let pattern = [0x03u8, b'x', 0x00, 0x01, 0x00];
     let buf: Vec<u8> = pattern.iter().copied().cycle().take(200_000).collect();
-    let (r, out) = try_parse(&buf, &cx(Direction::Output, "/model/m/converse-stream", ES));
+    // All released context (a continued window), so resyncing may skip every byte: the work bound must stop it.
+    let c = Cx {
+        prefix_len: buf.len(),
+        continued: true,
+        ..cx(Direction::Output, "/model/m/converse-stream", ES)
+    };
+    let (r, out) = try_parse(&buf, &c);
     assert!(r.is_err(), "parsed {:?}", texts(&out));
 }

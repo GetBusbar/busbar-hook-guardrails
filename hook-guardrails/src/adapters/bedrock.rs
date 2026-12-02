@@ -14,7 +14,9 @@
 //!   `toolConfig.tools[].toolSpec.description` and every `description` inside its `inputSchema.json` are
 //!   `tool_description`. New spans are those after the last assistant message.
 //!   `promptVariables.*.text` (values filled into a Prompt management prompt) are new `user` spans.
-//! - **Converse response:** `output.message.content[]`, the same blocks, all new.
+//! - **Converse response:** `output.message.content[]`, the same blocks, all new. An output body with none of
+//!   the known keys is an error body (`message`, `__type`) with nothing to screen; a top-level value that is not
+//!   an object fails.
 //! - **ConverseStream:** AWS event-stream binary framing (`application/vnd.amazon.eventstream`): prelude (total
 //!   length u32 BE, headers length u32 BE, prelude CRC), headers, a JSON payload, message CRC. CRCs are not
 //!   checked, only bounds. `contentBlockDelta` payloads (`delta.text`, `delta.toolUse.input`,
@@ -22,8 +24,10 @@
 //!   `delta.citation.sourceContent[].text` as `assistant`) are joined per `contentBlockIndex`;
 //!   `contentBlockStop` closes the block; a `delta.image` is opaque. A frame cut off at the end of the buffer is
 //!   read as far as it goes. A payload may start with JSON whitespace. Only the buffer's start resyncs to the
-//!   first plausible message: a message after it that doesn't parse fails the body (skipping it would pass its
-//!   bytes unscreened). Header parsing is bounded per buffer byte: a body that exhausts the bound while
+//!   first plausible message, and only within the released `PRIOR_TAIL` of a continued window (a buffer that
+//!   starts at the unit's first byte must start on a message): a message after it that doesn't parse, or a
+//!   resync that reaches the window's own bytes, fails the body (skipping them would pass them unscreened;
+//!   GUARDRAILS §11a O22). Header parsing is bounded per buffer byte: a body that exhausts the bound while
 //!   resyncing is malformed.
 //! - **InvokeModel** with an Anthropic Messages body (request with `anthropic_version`, response with
 //!   `content[]`) uses the Anthropic adapter. A request whose content blocks carry no `type` (Converse-shaped, as
@@ -34,8 +38,9 @@
 //!   value inside base64-wrapped JSON inside a length-prefixed frame can't be spliced by the byte-level
 //!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked. Besides the
 //!   joined deltas, citation `cited_text` (`citations_delta`, `content_block.citations[]`), strings inside a
-//!   `content_block.input`, and server tool results in `content_block.content` are read as single read-only
-//!   spans (nested base64 media there is opaque). A chunk whose bytes don't decode (base64, then JSON) is
+//!   `content_block.input`, server tool results in `content_block.content` (with search result titles and a
+//!   text editor replace's diff `lines`), and the text, thinking and tool input of blocks in a `message_start`
+//!   `message.content` are read as single read-only spans (nested base64 media there is opaque). A chunk whose bytes don't decode (base64, then JSON) is
 //!   counted opaque. A chunk cut off by the end of the window is read as far as its whole base64 quanta go (its
 //!   message's start may not be in the next window's `PRIOR_TAIL`); in the last window, one too short to show
 //!   what it is counts opaque. A decoded event without an Anthropic `type` that
@@ -67,7 +72,7 @@ impl Adapter for Bedrock {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         if cx.direction == Direction::Output && is_event_stream(buf, cx) {
-            return parse_event_stream(buf, cx.is_final, out);
+            return parse_event_stream(buf, cx, out);
         }
         let top = sniff(buf)?;
         match cx.direction {
@@ -163,16 +168,27 @@ impl Top {
         }
         self.unknown = true;
     }
+
+    /// A top-level value that is not an object (an array or a scalar) is no Bedrock body: not the error body (an
+    /// object of `message` / `__type`) that an output with no known key may be.
+    fn see_root(&mut self, p: &[PathSeg<'_>], is_obj: bool) {
+        if !is_obj && (p.is_empty() || matches!(p, [PathSeg::Index(_)])) {
+            self.unknown = true;
+        }
+    }
 }
 
 impl<'a> Visitor<'a> for Top {
     fn string(&mut self, p: &[PathSeg<'a>], _s: JStr) {
+        self.see_root(p, false);
         self.see(p);
     }
     fn scalar(&mut self, p: &[PathSeg<'a>], _raw: &'a [u8]) {
+        self.see_root(p, false);
         self.see(p);
     }
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.see_root(p, is_obj);
         self.see(p);
         if is_obj && is_block(p) {
             self.block = Some(false);
@@ -657,7 +673,12 @@ fn is_event_stream(buf: &[u8], cx: &Cx<'_>) -> bool {
 /// Every message in the buffer. A buffer that doesn't start on a message boundary resyncs to the first
 /// plausible one; the last message may be cut off. Once synced, a message that doesn't parse fails the body:
 /// resyncing past it would drop its bytes unscreened. Also an error when the work bound runs out.
-fn frames(buf: &[u8]) -> Result<Vec<Frame<'_>>, ParseError> {
+///
+/// Only bytes before `keep` (the released `PRIOR_TAIL` context of a continued window) may be skipped while
+/// resyncing: skipping a byte at or past it would pass the window's own bytes unscreened (the rest of a message
+/// whose start is lost, or a first message that doesn't parse), so the body fails instead, as a short tail does
+/// for SSE (GUARDRAILS §11a O22). A buffer that starts at the unit's first byte passes `keep = 0`.
+fn frames(buf: &[u8], keep: usize) -> Result<Vec<Frame<'_>>, ParseError> {
     let mut out = Vec::new();
     let mut work = work_bound(buf);
     let mut i = 0usize;
@@ -686,6 +707,11 @@ fn frames(buf: &[u8]) -> Result<Vec<Frame<'_>>, ParseError> {
                 if !need_sync {
                     return Err(ParseError::Malformed(
                         "bedrock event stream: a message after the first doesn't parse",
+                    ));
+                }
+                if i >= keep {
+                    return Err(ParseError::Malformed(
+                        "bedrock event stream: no message boundary before the window's own bytes",
                     ));
                 }
                 i += 1;
@@ -827,8 +853,11 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
     }
 }
 
-fn parse_event_stream(buf: &[u8], is_final: bool, out: &mut Parsed) -> Result<(), ParseError> {
-    let frames = frames(buf)?;
+fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+    let is_final = cx.is_final;
+    // A buffer that starts at the unit's first byte must start on a message.
+    let keep = if cx.continued { cx.prefix_len } else { 0 };
+    let frames = frames(buf, keep)?;
     let mut joiner = Joiner::default();
     for f in frames {
         if f.message_type.is_some_and(|m| m != b"event") {
@@ -928,9 +957,21 @@ impl<'a> Visitor<'a> for AnthEv {
                     }
                     [Key(b"content")]
                     | [Key(b"content"), Index(_), Key(b"text")]
-                    | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
+                    | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")]
+                    // A text editor replace's diff `lines`.
+                    | [Key(b"content"), Key(b"lines"), Index(_)]
+                    // A search result's title (`web_search_result`) is web text the model reads.
+                    | [Key(b"content"), Index(_), Key(b"title")] => {
                         self.whole.push((SpanKind::ToolResult, s))
                     }
+                    _ => {}
+                }
+            } else if let [Key(b"message"), Key(b"content"), Index(_), rest @ ..] = p {
+                // Blocks in a `message_start` message's `content` (SDKs keep them in the accumulated message).
+                match rest {
+                    [Key(b"text")] => self.whole.push((SpanKind::Assistant, s)),
+                    [Key(b"thinking")] => self.whole.push((SpanKind::Reasoning, s)),
+                    [Key(b"input"), ..] => self.whole.push((SpanKind::ToolCall, s)),
                     _ => {}
                 }
             } else if path_is(p, &["type"]) {
