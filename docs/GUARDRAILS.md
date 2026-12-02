@@ -193,7 +193,7 @@ wire bytes ─► format adapter ─► spans (kind, position, raw text, read-on
 - **Anthropic:** `thinking` and `redacted_thinking` blocks. In streams the signature arrives last (`signature_delta`), so the block type decides.
 - **Gemini:** **any part that carries `thoughtSignature`**, including text and `functionCall` parts (`busbar-plane-llm plane-models/src/codec/gemini/mod.rs:256`). On a `functionCall` part this also covers its tool arguments.
 - **OpenAI:** reasoning items with `encrypted_content`.
-- **Bedrock Converse:** `reasoningContent.reasoningText` with a `signature`, and `redactedContent` (`busbar-plane-llm plane-models/dialects/bedrock.toml:74`). **Bedrock invoke** with Anthropic uses the Anthropic rules.
+- **Bedrock Converse:** `reasoningContent.reasoningText` with a `signature`, and `redactedContent` (`busbar-plane-llm plane-models/dialects/bedrock.toml:74`). **Bedrock invoke** with Anthropic uses the Anthropic rules. InvokeModelWithResponseStream chunks are read-only (never edited): Anthropic and Nova (Converse-shaped) events are screened and counted, and chunks of other model families are counted opaque, so `opaque: reject` refuses them.
 - **Gemini text parts in streams:** the thought signature can arrive on a later, empty part. So all model text after a thought part in the same turn is treated as signed.
 - **One source of truth:** the signed scope is a per-dialect table generated from the plane dialect TOMLs (W0 SDK adapters).
 
@@ -239,7 +239,7 @@ wire bytes ─► format adapter ─► spans (kind, position, raw text, read-on
 **Gap: "new" is decided by the client.**
 - History is supplied by the caller. A payload placed in a fabricated earlier turn is never blocked (it's downgraded to a mask) and never counted.
 - For guardrails that can't mask, this is a **bypass**: injection, keywords and agent heuristics on request history. It's stated per guardrail in §5 and in the packs.
-- Operators who accept refusals on history can set `count: all` and `block_scope: all`.
+- Operators who accept refusals on history can set `block_scope: all`. (`count: all` is not implemented yet: the settings parser refuses it at open, see §6.)
 
 **"New" per adapter family:**
 

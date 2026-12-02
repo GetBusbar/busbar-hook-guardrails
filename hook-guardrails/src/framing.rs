@@ -1,4 +1,4 @@
-// SPDX-Li                if depth < lowest && k < last {ense-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! How a body is framed, and what that means across windows and after a rewrite.
