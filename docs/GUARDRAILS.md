@@ -130,7 +130,7 @@ Scoped attachments are recommended.
 **Deadline and scanning.**
 1. **One pass.** A gate scans only its enforcing variants. A tap scans all of its variants.
 2. Each span is scanned once, as a whole, with `regex-automata` over an `Input` range covering the whole span, so anchors and look-around see no false boundaries.
-   - The deadline is checked every 64 KiB of progress.
+   - The deadline is checked between streams, variants and modules, not inside a module.
    - Every pattern has a bounded `maximum_len()`. Unbounded patterns are refused, and repeats are capped at compile time; for example `[\s\S-]{64,}?` becomes `{64,8192}` and `\s*` becomes `\s{0,64}`. The caps are recorded as parity differences (W0g).
    - `line`-target allowlists match against the containing line within the span.
 3. **If the deadline arrives:**
@@ -272,7 +272,7 @@ Content in a format **with no adapter** is rejected when the plugin runs **as a 
 - This is a fixed byte holdback. WSO2 instead holds the assembled text until a placeholder can't be completing, which a stateless gate can't do.
 - **Acting and counting rule** (the same in DESIGN §2.2 and §5).
   - **Act on every complete finding in the content, the holdback included.** `S_RELEASE_LEN` never limits block, mask or strip.
-  - The **only** deferral: a match that **reaches the end of the content** in a non-final window may be truncated. It isn't acted on yet, and the holdback carries it whole into the next window.
+  - The **only** deferral: a gate defers a match that **reaches the end of the content** in a non-final window only when it **starts in the held-back tail** (at or after `S_RELEASE_LEN`), because only there may it be truncated. A match that starts earlier is released by this call, so it is acted on now. A deferred match isn't acted on yet, and the holdback carries it whole into the next window.
   - **A finding is counted when it is acted on.** A masked value can't be found again, so each value is counted once.
   - **Remaining case.** A **later** gate on the same unit grows the tail by more than (8 KiB − value length), which moves an unfinished match into the released part. Console orders `busbar-guardrails` gates **last** in their unit's chain, so no later gate can move the boundary. A guardrails gate placed earlier by an operator is flagged as a warning.
   - A value longer than the holdback that splits and can't be fully masked is counted as `guardrail_unscreened_total{reason="split_unmasked"}`. With `split_finding: block` (optional), the gate blocks instead. **It also blocks on `short_tail` for enforcing variants**, which is when the tail is too short to see a value whole. So a long secret written through a streamed tool call fails closed instead of going out uncounted.
@@ -456,7 +456,7 @@ Columns:
 | ID | Dir (LLM / MCP / A2A) | Kind | Default |
 |---|---|---|---|
 | injection.prompt-override | send (user) / — / send (agent_message) | M | log |
-| injection.hidden-text | send, output | M | **Strips** U+202A–202E and the tag block, except valid emoji tag sequences. **Logs** isolates, marks, ZWJ and homoglyphs. |
+| injection.hidden-text | send, output | M | **Strips** U+202A–202E and the tag block, except valid emoji tag sequences. **Logs** isolates, directional-mark runs, zero-width runs and variation-selector runs; a single ZWJ and homoglyphs are not reported. |
 | injection.encoded-payload | send | M | log |
 | injection.tool-result | send (tool_result) / output (tool_result) / output (agent_message) | M | log |
 | injection.tool-description | — / output (tool_description) / — | M | **Heuristics:** log, windowed. **Pinning:** compares a host-digest SHA-256 of each description with **operator-configured** hashes. Pinning **requires enforce and `whole`** on that MCP scope (§5). |
@@ -482,7 +482,7 @@ Columns:
 | content.code | send, output | M | log |
 | content.size | send | M | block |
 | content.params-limit | send. Can only reject. | M | block |
-| content.refusal | output. Refusal phrasing is checked **while `PRIOR_TAIL` is shorter than `output_overlap_bytes`**, which means the start of the response. On streamed SSE that is about the first 50–200 characters (§5); on non-streamed JSON, the whole answer. An empty response is checked at `S_FINAL`. | M | log |
+| content.refusal | output. Refusal phrasing is checked in the **first 400 characters** of the assistant text (streamed: the start of the response). | M | log |
 | url.domains | send, output | L | log until the lists are set |
 | url.exfil-shape | output | M | log |
 
@@ -520,7 +520,7 @@ Columns:
 | agent.\* | Counted, for arguments within the tail coverage | Arguments within the holdback: about 25 characters for OpenAI tool deltas (escaped twice), more on other formats. Longer ones need `whole`. | Full |
 | content.script, content.code | Counted, approximate | Per window, approximate | Full |
 | content.json-schema, content.tool-args-schema (output), injection.tool-description pinning | Inactive | Not run (`needs_whole`); best effort on a single-window JSON at `S_FINAL` | Full |
-| content.refusal | The start of the response (`PRIOR_TAIL` not yet full: about 50–200 streamed characters), and `S_FINAL` | Same | Full |
+| content.refusal | The first 400 characters of the assistant text (streamed: the start of the response) | Same | Full |
 | Tier B at output | Not offered: no bounded cost per tap window, and a 1500 ms cap against sequential vendor calls | Not offered | Enforce only |
 
 **Stated gaps:**
@@ -717,7 +717,7 @@ These are settled in implementation, each with a red-then-green test in CI. None
 - **O16.** The private-key header's default depends on direction (block at output, log at send). The W0d schema adds a per-direction `default_action`, or the header is split into two direction-scoped variants.
 - **O17. Logprobs generator.** Build the list from dialect rows with `prim = "logprobs"` **plus a code-level list**: Responses `include: ["message.output_text.logprobs"]`, handled in code (`openai_responses/mod.rs:334`, `reader.rs:832-836`, `writer.rs:804-810`). The test kit checks each dialect writer.
 - **O18. Batch output files.** When an output mask or strip is enforced, the output gate also refuses adapted content that carries logprobs fields, such as a batch JSONL output file.
-- **O19. Deferral at flushes.** Defer an end-reaching match **only when `S_RELEASE_LEN` < content length**, meaning a holdback follows. At forced and ceiling cuts there's nothing to defer to, so act. `S_RELEASE_LEN` is normative for this.
+- **O19. Deferral at flushes.** Defer an end-reaching match **only when `S_RELEASE_LEN` < content length** (a holdback follows) **and the match starts at or after `S_RELEASE_LEN`**; one that starts earlier is acted on now. At forced and ceiling cuts there's nothing to defer to, so act. `S_RELEASE_LEN` is normative for this.
 - **O20. Tap boundary.** Taps count findings that end **at or after** the `PRIOR_TAIL` boundary. The double-count sentence in §2 is superseded.
 - **O21. Gemini signed scope, stateless.** When the thought part is outside `PRIOR_TAIL`, the text is treated as **signed** unless per-chunk metadata shows no thinking (for example `usageMetadata.thoughtsTokenCount`). Add a fixture with a long thought part.
 - **O22. Gemini JSON-array streams.** Resync on element boundaries using `PRIOR_TAIL`. Only a fragment that can't be resynced fails closed.

@@ -34,5 +34,5 @@ guarantee: >
   line score, not a parser: it needs at least three clearly code-like lines in a run (blank lines and up
   to two weaker lines may sit between them), so one-line snippets, short code and unusual languages are
   missed, and prose that happens to look like code can be flagged. Lines inside fences are left to
-  `fenced`. Optional `params.content.code.min_code_lines` (3 to 100) raises the inline minimum.
+  `fenced`. Optional `params."content.code".min_code_lines` (3 to 100) raises the inline minimum.
 corpus: corpus/content.code/

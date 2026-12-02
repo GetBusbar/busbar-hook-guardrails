@@ -4,7 +4,7 @@ version: 1
 title: URL domain allow and deny lists
 description: >
   Finds http, https, ftp and ftps URLs, and bare domains with a known TLD, in text, and compares the host with
-  operator lists in `params.url.domains`: `{"deny": ["evil.com", "*.ru"]}` and/or `{"allow": ["example.com",
+  operator lists in `params."url.domains"`: `{"deny": ["evil.com", "*.ru"]}` and/or `{"allow": ["example.com",
   "*.example.com"]}`. Hosts are IDNA-normalised and compared case-insensitively. `evil.com` matches that host
   only; `*.evil.com` matches its subdomains. A denied host is `denied`; with an allow list set, any other host
   is `not-allowed`. Without params it reports nothing.
