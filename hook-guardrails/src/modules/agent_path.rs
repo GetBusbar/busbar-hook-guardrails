@@ -407,21 +407,36 @@ fn is_sensitive(r: &Resolved) -> bool {
 }
 
 impl ModuleInstance for AgentPath {
-    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
-        self.scan_text(text, out);
+    fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        self.scan_text(text, cx.continued, out);
     }
 }
 
 impl AgentPath {
-    fn scan_text(&self, text: &[u8], out: &mut Vec<ModFinding>) {
-        let mut buf = Vec::new();
-        let mut tmp = Vec::new();
-        let mut jbuf = Vec::new();
+    /// `continued`: the text may start in the middle of the tool arguments (see `ScanCx::continued`), so it
+    /// may be JSON without opening with `{` or `[`; such text with a backslash is read both ways.
+    fn scan_text(&self, text: &[u8], continued: bool, out: &mut Vec<ModFinding>) {
         // Tool-call arguments as JSON: their string values carry JSON escapes.
         let json = text
             .iter()
             .find(|b| !b.is_ascii_whitespace())
             .is_some_and(|&b| b == b'{' || b == b'[');
+        if continued && !json && memchr::memchr(b'\\', text).is_some() {
+            let mut found: Vec<ModFinding> = Vec::new();
+            self.scan_tokens(text, false, &mut found);
+            self.scan_tokens(text, true, &mut found);
+            found.sort_by(|x, y| (x.start, x.end, &x.variant).cmp(&(y.start, y.end, &y.variant)));
+            found.dedup_by(|x, y| x.start == y.start && x.end == y.end && x.variant == y.variant);
+            out.append(&mut found);
+        } else {
+            self.scan_tokens(text, json, out);
+        }
+    }
+
+    fn scan_tokens(&self, text: &[u8], json: bool, out: &mut Vec<ModFinding>) {
+        let mut buf = Vec::new();
+        let mut tmp = Vec::new();
+        let mut jbuf = Vec::new();
         // Every token is checked (no finding cap, so a flood of cheap findings cannot hide a later path).
         for_each_token(text, json, |start, end| {
             let tok = &text[start..end];
@@ -533,7 +548,7 @@ mod tests {
     /// (variant, matched text) of every finding, sorted.
     fn found(m: &AgentPath, text: &str) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        m.scan_text(text.as_bytes(), &mut out);
+        m.scan_text(text.as_bytes(), false, &mut out);
         let mut v: Vec<(String, String)> = out
             .iter()
             .map(|f| (f.variant.clone(), text[f.start..f.end].to_owned()))
@@ -614,5 +629,27 @@ mod tests {
         let got = found(&m, &text);
         assert!(got.contains(&pair("sensitive", "/etc/shadow")));
         assert_eq!(got.len(), 301);
+    }
+
+    #[test]
+    fn r4_continued_window_decodes_json_escapes() {
+        let m = module(None);
+        let scan = |text: &str, continued: bool| {
+            let mut out = Vec::new();
+            m.scan_text(text.as_bytes(), continued, &mut out);
+            out.iter()
+                .map(|f| (f.variant.clone(), text[f.start..f.end].to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let tok = r"\u002fetc\u002fshadow";
+        let text = format!(r#"pad","path":"{tok}"}}"#);
+        assert!(!scan(&text, false).contains(&pair("sensitive", tok)));
+        assert!(scan(&text, true).contains(&pair("sensitive", tok)));
+        let tok = r"\u002e\u002e/\u002e\u002e/x";
+        let text = format!(r#"ding":"{tok}"}}"#);
+        assert!(scan(&text, true).contains(&pair("traversal", tok)));
+        // A plain continued window keeps its plain reading.
+        let tok = r"C:\Windows\System32\config\SAM";
+        assert!(scan(&format!("type {tok}"), true).contains(&pair("sensitive", tok)));
     }
 }
