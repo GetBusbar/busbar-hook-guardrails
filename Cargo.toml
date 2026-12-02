@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# One repo per plugin, every repo a twin: the logic (`hook-guardrails`, the rlib a busbar build links and
+# every test drives) and the thin cdylib that packages it as a droppable `kind: hook` plugin
+# (`hook-guardrails-plugin`).
+#
+# FLEET NOTE. `busbar-release plugin heal` renders the shared third-party rows from busbar's root
+# `[workspace.dependencies]` and `fleet/deps.toml`. `regex-automata`, `aho-corasick` and `toml` (build only) are
+# not in either table yet: they need `fleet/deps.toml` rows in busbar before heal runs here. Until then they are
+# this repo's own rows below.
+[workspace]
+resolver = "2"
+members = [
+    "hook-guardrails",
+    "hook-guardrails-plugin",
+]
+exclude = ["hook-guardrails/fuzz"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/GetBusbar/busbar-hook-guardrails"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
+# carry the request-path marker; everywhere else these three stay off. The crate-wide rows
+# (clippy-crate-wide/clippy.toml) are run by a second clippy pass that raises these three on the
+# command line, which outranks this table.
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"
+# Always on, every crate and target: each one's suggested fix is itself allowed.
+assigning_clones = "deny"
+cloned_instead_of_copied = "deny"
+unnecessary_to_owned = "deny"
+mutex_atomic = "deny"
+rc_buffer = "deny"
+large_stack_arrays = "deny"
+large_futures = "deny"
+
+[workspace.dependencies]
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", tag = "engine-green", version = "=1.6.0-rc.2" }
+# Fleet rows (busbar root table).
+base64 = "0.22"
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
+sha2 = "0.10"
+smallvec = "1"
+unicode-normalization = "0.1.25"
+url = "2"
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+# New rows (need fleet/deps.toml entries in busbar). Both are already in busbar's lock as transitive crates.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "unicode", "meta", "nfa", "dfa", "hybrid"] }
+aho-corasick = "1"
+# Build-time only: reads the vendored Gitleaks config (MIT) into generated Rust.
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1
+
+# Dependencies (regex-automata, aho-corasick, unicode-normalization) run optimised under `cargo test`.
+[profile.test.package."*"]
+opt-level = 2

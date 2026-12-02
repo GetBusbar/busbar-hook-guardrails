@@ -1,0 +1,7 @@
+# RENDERED by `busbar-release plugin heal` from example-private/busbar-release template/ (the plugins.yaml
+# entry's `gitignore:` lines follow the fleet's own).
+/target
+/mutants.out*
+/hook-guardrails/fuzz/target
+/hook-guardrails/fuzz/artifacts
+/hook-guardrails/fuzz/corpus
