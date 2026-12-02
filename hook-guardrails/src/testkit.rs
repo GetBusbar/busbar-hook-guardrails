@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::compile::compile;
+use crate::compile::{compile, Compiled};
 use crate::registry;
 use crate::scan::{scan_stream, Scratch};
 use crate::settings::{RuleSettings, Scope, Settings};
@@ -77,6 +77,16 @@ pub fn scan_definition(
     dir: Direction,
     params: Option<serde_json::Value>,
 ) -> Result<Vec<Expect>, String> {
+    let c = compile_definition(id, dir, params)?;
+    scan_compiled(&c, text, kind, dir)
+}
+
+/// One guardrail compiled for a tap in `dir`, every variant enabled at `log`.
+fn compile_definition(
+    id: &str,
+    dir: Direction,
+    params: Option<serde_json::Value>,
+) -> Result<Compiled, String> {
     let cat = registry::catalogue()?;
     let mut rules = BTreeMap::new();
     rules.insert(
@@ -95,7 +105,16 @@ pub fn scan_definition(
         settings.params.insert(id.to_owned(), p);
     }
     let scope = Scope::resolve(&settings.scope, None);
-    let c = compile(&cat.definitions, &settings, None, &scope, Role::Tap, dir)?;
+    compile(&cat.definitions, &settings, None, &scope, Role::Tap, dir)
+}
+
+/// The findings of a compiled guardrail on `text`, as (variant, matched text).
+fn scan_compiled(
+    c: &Compiled,
+    text: &str,
+    kind: SpanKind,
+    dir: Direction,
+) -> Result<Vec<Expect>, String> {
     let mut st = Stream::new(kind, true, false);
     st.push(0, text.len(), Enc::Raw, text.as_bytes(), None);
     st.normalise();
@@ -103,7 +122,7 @@ pub fn scan_definition(
     let mut found = Vec::new();
     let mut errors = Vec::new();
     scan_stream(
-        &c,
+        c,
         &st,
         0,
         dir,
@@ -144,12 +163,28 @@ pub fn run_fixtures(id: &str, yaml: &str) -> Result<Vec<String>, String> {
         .iter()
         .find(|d| d.id == id)
         .ok_or_else(|| format!("{id}: no such definition"))?;
+    let Some(&first_dir) = def.applies_to.directions.first() else {
+        return Err(format!("{id}: no directions"));
+    };
     let mut failures = Vec::new();
+    // Compiled once per (direction, params), and reused by every case that shares them.
+    let mut compiled: Vec<(Direction, Option<serde_json::Value>, Compiled)> = Vec::new();
     for case in fx.cases {
-        let dir = case.direction.unwrap_or(def.applies_to.directions[0]);
+        let dir = case.direction.unwrap_or(first_dir);
         let kind = case.kind.unwrap_or(SpanKind::User);
         let text = unsplit(&case.text);
-        let got = scan_definition(id, &text, kind, dir, case.params.clone())?;
+        let at = match compiled
+            .iter()
+            .position(|(d, p, _)| *d == dir && *p == case.params)
+        {
+            Some(at) => at,
+            None => {
+                let c = compile_definition(id, dir, case.params.clone())?;
+                compiled.push((dir, case.params.clone(), c));
+                compiled.len() - 1
+            }
+        };
+        let got = scan_compiled(&compiled[at].2, &text, kind, dir)?;
         let mut want: Vec<Expect> = case
             .expect
             .iter()

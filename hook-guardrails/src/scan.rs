@@ -275,7 +275,6 @@ fn line_of(text: &[u8], start: usize, end: usize) -> &[u8] {
     &text[ls..le]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn allowed(
     a: &CAllow,
     text: &[u8],
@@ -307,7 +306,6 @@ fn allowed(
 }
 
 /// Whether the candidate is reported, and if not, which kind of check rejected it.
-#[allow(clippy::too_many_arguments)]
 fn accept(
     v: &CVariant,
     text: &[u8],

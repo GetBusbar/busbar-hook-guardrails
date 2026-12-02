@@ -18,6 +18,7 @@ use crate::scan::{scan_stream, Finding, ModuleError, Scratch as ScanScratch};
 use crate::settings::{BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding};
 use crate::types::{Action, Direction, Grant, Mode, Role, SpanKind};
 use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreened, Verdict};
+use crate::view::{Enc, RawPiece, Stream};
 
 /// One call's input: the wire bytes and core's facts (DESIGN §2.2).
 #[derive(Clone, Copy, Debug)]
@@ -166,7 +167,9 @@ impl Guardrails {
         if c.is_empty() && !refuse_logprobs {
             return Decision::Abstain;
         }
-        if input.bytes.is_empty() {
+        // An empty window has nothing new to screen, except a tap's final window: a match it deferred at the end
+        // of the previous window is counted from PRIOR_TAIL now.
+        if input.bytes.is_empty() && (gate || !input.is_final || input.prior_tail.is_empty()) {
             return Decision::Abstain;
         }
 
@@ -206,6 +209,7 @@ impl Guardrails {
             input.bytes,
             input.prior_tail,
         );
+        let continued_doc = !framing.resyncs() && !input.prior_tail.is_empty();
         let (buf, prefix_len): (&[u8], usize) = if framing.resyncs() && !input.prior_tail.is_empty()
         {
             let r = match framing.resync_point(input.prior_tail, input.tail_at_start) {
@@ -225,6 +229,13 @@ impl Guardrails {
             scratch.buf.extend_from_slice(pre);
             scratch.buf.extend_from_slice(input.bytes);
             (&scratch.buf, pre.len())
+        } else if continued_doc {
+            // A document can't be resynced structurally, but its tail is still read-only raw context: a value
+            // split across the window boundary is seen whole through PRIOR_TAIL (GUARDRAILS §2, §5).
+            scratch.buf.clear();
+            scratch.buf.extend_from_slice(input.prior_tail);
+            scratch.buf.extend_from_slice(input.bytes);
+            (&scratch.buf, input.prior_tail.len())
         } else {
             (input.bytes, 0)
         };
@@ -233,18 +244,20 @@ impl Guardrails {
             ..probe
         };
         let mut parsed = Parsed::default();
-        let mid_document = !framing.resyncs() && !input.prior_tail.is_empty();
-        if mid_document {
-            // A JSON document continued from the previous window can't be followed structurally: scan raw.
+        if continued_doc {
+            // A document continued from the previous window is scanned as raw text, the tail as released
+            // context. Plain text loses nothing; a JSON document can't be followed structurally (degraded).
             let kind = match dir {
                 Direction::Send => SpanKind::User,
                 Direction::Output => SpanKind::Assistant,
             };
             parsed
                 .streams
-                .push(adapters::text::raw_stream(buf, kind, !input.is_final));
-            parsed.degraded = true;
-            count(counts, Metric::Unscreened(Unscreened::Degraded), None);
+                .push(raw_window(buf, prefix_len, kind, !input.is_final));
+            if adapter.name() != "text" {
+                parsed.degraded = true;
+                count(counts, Metric::Unscreened(Unscreened::Degraded), None);
+            }
         } else if adapter.parse(buf, &cx, &mut parsed).is_err() {
             count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
             return if gate {
@@ -267,13 +280,12 @@ impl Guardrails {
         // Scan.
         scratch.findings.clear();
         scratch.errors.clear();
-        for st in parsed.streams.iter_mut() {
-            st.normalise();
-        }
-        for (si, st) in parsed.streams.iter().enumerate() {
-            // Checked before each stream and, inside it, before each variant's regex and each module.
-            let expired = input.deadline.is_some_and(|d| Instant::now() >= d)
-                || !scan_stream(
+        for (si, st) in parsed.streams.iter_mut().enumerate() {
+            // Checked before each stream (its normalisation included) and, inside it, before each variant's
+            // regex and each module.
+            let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {
+                st.normalise();
+                !scan_stream(
                     c,
                     st,
                     si as u32,
@@ -283,7 +295,8 @@ impl Guardrails {
                     &mut scratch.scan,
                     &mut scratch.findings,
                     &mut scratch.errors,
-                );
+                )
+            };
             if expired {
                 if gate {
                     return Decision::Fail(FailReason::Deadline);
@@ -390,6 +403,8 @@ impl Guardrails {
         let release_len = input.release_len.unwrap_or(input.bytes.len());
         let holdback_follows = release_len < input.bytes.len() && !input.is_final;
         let mut edits = Edits::default();
+        // Where a degraded window's strings are, built on its first edit.
+        let mut raw_json: Option<RawJson> = None;
 
         for g in &groups {
             let st = &parsed.streams[g.stream as usize];
@@ -515,9 +530,16 @@ impl Guardrails {
                     if input.grant == Grant::Ro {
                         return Decision::Fail(FailReason::Grant);
                     }
-                    // A raw-scanned (degraded) JSON window: an edit that cuts an escape or covers a quote would
-                    // leave invalid JSON, so the gate fails closed instead.
-                    if parsed.degraded && !raw_edit_safe(buf, &pieces) {
+                    // A raw-scanned (degraded) JSON window: an edit that cuts an escape, covers a quote or lies
+                    // outside a string would leave invalid JSON, so the gate fails closed instead.
+                    if parsed.degraded
+                        && !raw_edit_safe(
+                            buf,
+                            &pieces,
+                            prefix_len,
+                            raw_json.get_or_insert_with(|| RawJson::new(buf)),
+                        )
+                    {
                         return Decision::Fail(FailReason::Malformed);
                     }
                     let op = if action == Action::Mask {
@@ -592,7 +614,8 @@ fn count_soft(counts: &mut Vec<Count>, dir: Direction, mode: Mode, a: Action, gi
     let metric = match (mode, a) {
         (_, Action::Off) => return,
         (_, Action::Log) => Metric::Logged,
-        (_, Action::Alert) => Metric::Alerted,
+        (Mode::Monitor, Action::Alert) => Metric::WouldAlert,
+        (Mode::Enforce, Action::Alert) => Metric::Alerted,
         (_, a) => would(a),
     };
     counts.push(Count {
@@ -614,16 +637,98 @@ fn is_textual(ct: &str) -> bool {
         || ct.starts_with("application/x-www-form-urlencoded")
 }
 
-/// Whether editing these raw pieces of a raw-scanned JSON window keeps it valid JSON: no piece may start or end
-/// inside an escape, or contain an unescaped quote (it could cover structure). Whole escapes inside a piece are
-/// replaced with it and are safe.
-fn raw_edit_safe(buf: &[u8], pieces: &[(usize, u32, u32, u32, u32)]) -> bool {
-    pieces.iter().all(|&(_, rs, re, _, _)| {
-        let (rs, re) = (rs as usize, re as usize);
-        !inside_escape(buf, rs)
-            && !inside_escape(buf, re)
-            && !(rs..re).any(|i| buf[i] == b'"' && backslashes_before(buf, i).is_multiple_of(2))
-    })
+/// A continued document window as raw text: the released tail (`..prefix_len`) and the content as two segments,
+/// so a value straddling the boundary is seen whole and only its content part is editable.
+fn raw_window(buf: &[u8], prefix_len: usize, kind: SpanKind, open: bool) -> Stream {
+    let mut s = Stream::new(kind, true, false);
+    if prefix_len > 0 {
+        s.push(0, prefix_len, Enc::Raw, &buf[..prefix_len], None);
+    }
+    if prefix_len < buf.len() {
+        s.push(
+            prefix_len,
+            buf.len() - prefix_len,
+            Enc::Raw,
+            &buf[prefix_len..],
+            None,
+        );
+    }
+    s.open = open;
+    s
+}
+
+/// Where the strings of a raw-scanned JSON window are. The window starts mid-document, so whether its first byte
+/// is inside a string is inferred: outside strings, JSON holds only structure, numbers and literals. When both
+/// readings (or neither) fit, it is unknown.
+struct RawJson {
+    /// Offsets of the unescaped quotes.
+    quotes: Vec<usize>,
+    /// Whether the first byte is inside a string (`None`: unknown).
+    starts_inside: Option<bool>,
+}
+
+impl RawJson {
+    fn new(buf: &[u8]) -> RawJson {
+        let mut quotes = Vec::new();
+        for i in memchr::memchr_iter(b'"', buf) {
+            if backslashes_before(buf, i).is_multiple_of(2) {
+                quotes.push(i);
+            }
+        }
+        // Region k runs between quote k-1 and quote k; if the first byte is outside a string, even regions are
+        // outside.
+        let fits = |first_outside: bool| {
+            let mut start = 0;
+            for k in 0..=quotes.len() {
+                let end = quotes.get(k).copied().unwrap_or(buf.len());
+                if k.is_multiple_of(2) == first_outside
+                    && !buf[start..end].iter().all(|&b| json_outside(b))
+                {
+                    return false;
+                }
+                start = end + 1;
+            }
+            true
+        };
+        let starts_inside = match (fits(true), fits(false)) {
+            (true, false) => Some(false),
+            (false, true) => Some(true),
+            _ => None,
+        };
+        RawJson {
+            quotes,
+            starts_inside,
+        }
+    }
+
+    /// Whether offset `at` (not a quote) is inside a string; `false` when unknown.
+    fn in_string(&self, at: usize) -> bool {
+        let k = self.quotes.partition_point(|&q| q < at);
+        self.starts_inside
+            .is_some_and(|inside| k.is_multiple_of(2) == inside)
+    }
+}
+
+/// A byte JSON allows outside strings: whitespace, structure, numbers and the letters of `true`, `false`, `null`.
+fn json_outside(b: u8) -> bool {
+    b.is_ascii_digit() || b" \t\n\r{}[],:-+.eEtrufalsn".contains(&b)
+}
+
+/// Whether editing these raw pieces of a raw-scanned JSON window keeps it valid JSON. Pieces before `from` are
+/// released context and never edited. No edited piece may start or end inside an escape, contain an unescaped
+/// quote (it could cover structure), or lie outside a string (a bare number or literal). Whole escapes inside a
+/// piece are replaced with it and are safe.
+fn raw_edit_safe(buf: &[u8], pieces: &[RawPiece], from: usize, json: &RawJson) -> bool {
+    pieces
+        .iter()
+        .filter(|p| p.1 as usize >= from)
+        .all(|&(_, rs, re, _, _)| {
+            let (rs, re) = (rs as usize, re as usize);
+            !inside_escape(buf, rs)
+                && !inside_escape(buf, re)
+                && !(rs..re).any(|i| buf[i] == b'"' && backslashes_before(buf, i).is_multiple_of(2))
+                && json.in_string(rs)
+        })
 }
 
 /// The number of consecutive backslashes right before `at`.
@@ -664,26 +769,67 @@ mod tests {
     #[test]
     fn raw_edits_never_cut_an_escape_or_a_quote() {
         let buf = br#"password=abc\"x and abc"#;
-        assert!(!raw_edit_safe(buf, &[(0, 9, 13, 0, 4)]));
-        assert!(!raw_edit_safe(buf, &[(0, 13, 15, 0, 2)]));
-        assert!(raw_edit_safe(buf, &[(0, 20, 23, 0, 3)]));
+        assert!(!safe(buf, &[(0, 9, 13, 0, 4)]));
+        assert!(!safe(buf, &[(0, 13, 15, 0, 2)]));
+        assert!(safe(buf, &[(0, 20, 23, 0, 3)]));
     }
 
     #[test]
     fn raw_edits_may_cover_whole_escapes() {
         // `hunter2\nuser=app\\x`: the piece covers two complete escapes and is safe to replace.
         let buf = br#"password=hunter2\nuser=app\\x end"#;
-        assert!(raw_edit_safe(buf, &[(0, 9, 30, 0, 21)]));
+        assert!(safe(buf, &[(0, 9, 30, 0, 21)]));
         // Starting right after an escaped backslash pair is a boundary, not inside an escape.
-        assert!(raw_edit_safe(buf, &[(0, 28, 29, 0, 1)]));
+        assert!(safe(buf, &[(0, 28, 29, 0, 1)]));
         // Ending between the two backslashes of `\\` cuts the escape.
-        assert!(!raw_edit_safe(buf, &[(0, 9, 27, 0, 18)]));
+        assert!(!safe(buf, &[(0, 9, 27, 0, 18)]));
         // An escaped quote inside the piece is whole; an unescaped one is structure.
-        assert!(raw_edit_safe(br#"a\"b c"#, &[(0, 0, 4, 0, 4)]));
-        assert!(!raw_edit_safe(br#"ab" c"#, &[(0, 0, 4, 0, 4)]));
+        assert!(safe(br#"a\"b c"#, &[(0, 0, 4, 0, 4)]));
+        assert!(!safe(br#"ab" c"#, &[(0, 0, 4, 0, 4)]));
         // Inside the hex digits of `\u0041`, and a piece ending on a dangling backslash at the window end.
-        assert!(!raw_edit_safe(br#"a\u0041b"#, &[(0, 0, 4, 0, 4)]));
-        assert!(raw_edit_safe(br#"a\u0041b"#, &[(0, 0, 7, 0, 7)]));
-        assert!(!raw_edit_safe(br#"abc\"#, &[(0, 0, 4, 0, 4)]));
+        assert!(!safe(br#"a\u0041b"#, &[(0, 0, 4, 0, 4)]));
+        assert!(safe(br#"a\u0041b"#, &[(0, 0, 7, 0, 7)]));
+        assert!(!safe(br#"abc\"#, &[(0, 0, 4, 0, 4)]));
+    }
+
+    fn safe(buf: &[u8], pieces: &[RawPiece]) -> bool {
+        raw_edit_safe(buf, pieces, 0, &RawJson::new(buf))
+    }
+
+    #[test]
+    fn raw_edits_stay_inside_strings() {
+        // A bare JSON number is structure: masking it would splice the placeholder outside a string.
+        let buf = br#"cut text", "args": {"card": 4111111111111111}}"#;
+        let at = buf.windows(4).position(|w| w == b"4111").expect("number");
+        assert!(!safe(buf, &[(0, at as u32, at as u32 + 16, 0, 16)]));
+        // The same digits inside a string are text.
+        let buf = br#"cut text", "args": {"card": "4111111111111111"}}"#;
+        let at = buf.windows(4).position(|w| w == b"4111").expect("string");
+        assert!(safe(buf, &[(0, at as u32, at as u32 + 16, 0, 16)]));
+        // Nothing tells structure from text: unknown, so not safe.
+        assert!(!safe(b"4111111111111111", &[(0, 0, 16, 0, 16)]));
+    }
+
+    #[test]
+    fn released_context_is_read_when_deciding_an_escape() {
+        // The tail ends with the backslash of `\n`: the content's first byte is inside that escape.
+        let buf = br#"{"a":"x\n4111111111111111 end"#;
+        let from = buf.iter().position(|&b| b == b'n').expect("n");
+        let pieces: [RawPiece; 1] = [(0, from as u32, from as u32 + 5, 0, 5)];
+        assert!(!raw_edit_safe(buf, &pieces, from, &RawJson::new(buf)));
+        // Pieces in the released context are never edited and are not checked.
+        let pieces: [RawPiece; 2] = [(0, 0, 2, 0, 2), (1, from as u32 + 1, from as u32 + 5, 0, 4)];
+        assert!(raw_edit_safe(buf, &pieces, from, &RawJson::new(buf)));
+    }
+
+    #[test]
+    fn a_continued_document_window_is_raw_text_with_its_tail_as_context() {
+        let s = raw_window(b"tail|content", 5, SpanKind::Assistant, true);
+        assert_eq!(s.text, b"tail|content");
+        assert_eq!(s.segs.len(), 2);
+        assert_eq!(s.segs[1].raw_start, 5);
+        let p = s.raw_pieces(2, 8);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[1].1, p[1].2), (5, 8));
     }
 }

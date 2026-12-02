@@ -71,6 +71,8 @@ pub enum Metric {
     WouldStrip,
     /// `guardrail_would_block_total`.
     WouldBlock,
+    /// `guardrail_would_alert_total`: a monitor-mode variant whose action is `alert`.
+    WouldAlert,
     /// `guardrail_unscreened_total{reason}`.
     Unscreened(Unscreened),
 }

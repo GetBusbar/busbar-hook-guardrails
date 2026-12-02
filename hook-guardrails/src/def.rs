@@ -300,8 +300,21 @@ pub fn validate(d: &Definition) -> Result<(), String> {
     if d.variants.is_empty() {
         return Err(format!("definition {}: no variants", d.id));
     }
+    if d.applies_to.directions.is_empty() || d.applies_to.kinds.is_empty() {
+        return Err(format!(
+            "definition {}: applies_to needs a direction and a kind",
+            d.id
+        ));
+    }
+    if !unit(d.threshold) {
+        return Err(format!("definition {}: threshold must be in 0..=1", d.id));
+    }
     let ph = &d.mask.placeholder;
-    if !ph.is_ascii() || ph.contains('"') || ph.contains('\\') || ph.bytes().any(|b| b < 0x20) {
+    if !ph.is_ascii()
+        || ph.contains('"')
+        || ph.contains('\\')
+        || ph.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err(format!(
             "definition {}: placeholder must be printable ASCII without quote or backslash",
             d.id
@@ -323,8 +336,39 @@ pub fn validate(d: &Definition) -> Result<(), String> {
                 d.id, v.id
             ));
         }
+        if v.directions.as_ref().is_some_and(Vec::is_empty)
+            || v.kinds.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(format!(
+                "definition {}/{}: empty directions or kinds",
+                d.id, v.id
+            ));
+        }
+        if v.context
+            .as_ref()
+            .is_some_and(|c| c.window > MAX_CONTEXT_WINDOW)
+        {
+            return Err(format!(
+                "definition {}/{}: context window must be at most {MAX_CONTEXT_WINDOW} bytes",
+                d.id, v.id
+            ));
+        }
+        if !unit(v.confidence.base) || !unit(v.confidence.with_context) {
+            return Err(format!(
+                "definition {}/{}: confidence must be in 0..=1",
+                d.id, v.id
+            ));
+        }
     }
     Ok(())
+}
+
+/// The largest context window a definition may set, in bytes.
+pub const MAX_CONTEXT_WINDOW: usize = 4096;
+
+/// Whether `x` is a number in `0..=1` (NaN is not).
+fn unit(x: f32) -> bool {
+    (0.0..=1.0).contains(&x)
 }
 
 #[cfg(test)]
@@ -348,6 +392,52 @@ mask:
 "#
         );
         parse_definition("test.fill", &yaml).expect("parse")
+    }
+
+    #[test]
+    fn a_del_placeholder_is_refused() {
+        let mut d = with_fill("*");
+        assert!(validate(&d).is_ok());
+        d.mask.placeholder = "[X\u{7f}]".to_owned();
+        assert!(validate(&d).is_err());
+    }
+
+    #[test]
+    fn out_of_range_definition_values_are_refused() {
+        let ok = with_fill("*");
+        let mut d = ok.clone();
+        d.applies_to.directions.clear();
+        assert!(validate(&d).is_err());
+        let mut d = ok.clone();
+        d.applies_to.kinds.clear();
+        assert!(validate(&d).is_err());
+        let mut d = ok.clone();
+        d.variants[0].kinds = Some(Vec::new());
+        assert!(validate(&d).is_err());
+        let mut d = ok.clone();
+        d.threshold = f32::NAN;
+        assert!(validate(&d).is_err());
+        let mut d = ok.clone();
+        d.threshold = 1.5;
+        assert!(validate(&d).is_err());
+        let mut d = ok.clone();
+        d.variants[0].confidence.base = f32::NAN;
+        assert!(validate(&d).is_err());
+        let mut d = ok.clone();
+        d.variants[0].confidence.with_context = -0.1;
+        assert!(validate(&d).is_err());
+        let mut d = ok.clone();
+        d.variants[0].context = Some(ContextDef {
+            words: vec!["card".to_owned()],
+            window: usize::MAX,
+        });
+        assert!(validate(&d).is_err());
+        let mut d = ok;
+        d.variants[0].context = Some(ContextDef {
+            words: vec!["card".to_owned()],
+            window: MAX_CONTEXT_WINDOW,
+        });
+        assert!(validate(&d).is_ok());
     }
 
     #[test]

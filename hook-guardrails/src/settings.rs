@@ -358,7 +358,6 @@ impl Resolved {
 }
 
 /// Resolve one variant for one direction.
-#[allow(clippy::too_many_arguments)]
 pub fn resolve(
     op: &BTreeMap<String, RuleSettings>,
     op_default_mode: Option<Mode>,
