@@ -150,10 +150,10 @@ fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
     }
 }
 
-/// Comparisons and stream closes done so far on this thread (tests only), so a test can bound the work without
-/// a clock.
 #[cfg(test)]
 thread_local! {
+    /// Comparisons and stream closes done so far on this thread (tests only), so a test can bound the work without
+    /// a clock.
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

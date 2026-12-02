@@ -611,9 +611,9 @@ impl Opened {
     }
 }
 
-/// Stream closes done so far on this thread (tests only), so a test can bound the work without a clock.
 #[cfg(test)]
 thread_local! {
+    /// Stream closes done so far on this thread (tests only), so a test can bound the work without a clock.
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
