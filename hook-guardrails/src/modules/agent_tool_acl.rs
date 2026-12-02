@@ -287,9 +287,11 @@ fn event_stream(b: &[u8], from: usize, out: &mut Vec<Value>) -> bool {
 /// A single document, or JSON values one after another (JSON Lines), possibly among lines that are not JSON.
 fn document(cx: &CallCx<'_>, out: &mut Vec<Value>) -> bool {
     let ct = cx.content_type.trim().to_ascii_lowercase();
-    let json_type = ct.contains("json");
     // A `text/*` body that fails to parse is text, whatever it starts with.
     let strict = !ct.starts_with("text/");
+    // No content type, or a generic one, may still carry a JSON document: a cut one fails closed whatever the
+    // header says. Only a `text/*` type without "json" in it is taken as text.
+    let json_type = ct.contains("json") || strict;
     if cx.parsed.degraded {
         // The window continues a JSON document from an earlier window: its structure, and the tool names in it,
         // can't be followed.
@@ -781,6 +783,26 @@ mod tests {
             true,
             true
         ));
+        // The header does not decide: no content type, or a generic one, still fails closed.
+        let tail2 = br#"ell_exec","input":{}}]}"#;
+        for ct in ["", "application/octet-stream"] {
+            assert!(check(
+                deny(&["rm"]),
+                Direction::Output,
+                ct,
+                body,
+                false,
+                false
+            ));
+            assert!(check(
+                deny(&["rm"]),
+                Direction::Output,
+                ct,
+                tail2,
+                true,
+                true
+            ));
+        }
         // A whole document in one window, and plain text, are read as before.
         let whole = br#"{"content":[{"type":"tool_use","name":"ls","input":{}}]}"#;
         assert!(!check(
