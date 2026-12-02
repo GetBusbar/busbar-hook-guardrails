@@ -57,7 +57,7 @@ guarantee: >
   numbers are rejected. Bare 11 or 14 digit runs are not detected, because two mod-11 digits alone would
   match about one in a hundred arbitrary numbers. CURP is 18 characters with a valid state code, calendar
   date, sex marker and check digit. RFC (12 or 13 characters) has a single check digit, so it is detected only
-  with a context word such as RFC or contribuyente nearby; the generic RFCs (XAXX010101000, XEXX010101000) are
-  not valid under the check digit and are not reported. Identifiers written with other separators, as words,
+  with a context word such as RFC or contribuyente nearby; the generic RFCs (XAXX010101000, XEXX010101000) name
+  no taxpayer and are not reported. Identifiers written with other separators, as words,
   or with a leading non-ASCII N-tilde are not detected.
 corpus: corpus/pii.latam/

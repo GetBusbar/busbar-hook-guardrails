@@ -162,6 +162,10 @@ fn rfc_val(c: char) -> Option<u32> {
     }
 }
 
+/// The SAT generic RFCs: XAXX010101000 (general public) and XEXX010101000 (foreign customers). They name no
+/// taxpayer, and XEXX010101000 satisfies the check digit, so both are excluded by value.
+const GENERIC_RFCS: &[&str] = &["XAXX010101000", "XEXX010101000"];
+
 /// Mexican RFC: three (persona moral) or four (persona fisica) letters, `&` or N-tilde allowed, a calendar
 /// date YYMMDD, two homoclave characters and the SAT check character (mod 11 with weights 13..2 over the
 /// value padded on the left with a space to 13; result 10 is written `A`, 11 is written `0`).
@@ -171,6 +175,9 @@ pub fn latam_rfc(b: &[u8]) -> bool {
     };
     let c: smallvec::SmallVec<[char; 16]> = s.chars().flat_map(char::to_uppercase).collect();
     if c.len() != 12 && c.len() != 13 {
+        return false;
+    }
+    if GENERIC_RFCS.iter().any(|g| c.iter().copied().eq(g.chars())) {
         return false;
     }
     let letters = c.len() - 9;
@@ -265,7 +272,8 @@ mod tests {
 
     // RFC vectors: GODE561231GR8 is the SAT documentation example for persona fisica; SAT970701NN3 is the
     // SAT's own RFC (persona moral); ABC010101AB1 is computed with the SAT algorithm. The generic RFC
-    // XAXX010101000 does not satisfy the check digit; XEXX010101000 does (weighted sum 1342 = 11 * 122, check `0`).
+    // XAXX010101000 does not satisfy the check digit; XEXX010101000 does (weighted sum 1342 = 11 * 122,
+    // check `0`). Both are excluded by value, as the guarantee states.
     #[test]
     fn rfc_vectors() {
         assert!(latam_rfc(b"GODE561231GR8"));
@@ -275,7 +283,8 @@ mod tests {
         assert!(!latam_rfc(b"GODE561231GR9"));
         assert!(!latam_rfc(b"GODE561331GR8"));
         assert!(!latam_rfc(b"XAXX010101000"));
-        assert!(latam_rfc(b"XEXX010101000"));
+        assert!(!latam_rfc(b"XEXX010101000"));
+        assert!(!latam_rfc(b"xexx010101000"));
         assert!(!latam_rfc(b"GODE561231G"));
     }
 }

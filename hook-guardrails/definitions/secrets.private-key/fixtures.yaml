@@ -65,6 +65,19 @@ cases:
     expect:
       - { variant: full, match: "-----BEGIN EC PRIVATE KEY-----\nMHc{-}CAQEEIfakefakefake0123456789ABCDEFGHIJKL\n-----END EC PRIVATE KEY-----" }
       - { variant: header, match: "-----BEGIN EC PRIVATE KEY-----" }
+  - name: tool description at output
+    kind: tool_description
+    direction: output
+    text: "Deploy helper. Uses -----BEGIN OPENSSH PRIVATE KEY-----\nb3B{-}lbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----"
+    expect:
+      - { variant: full, match: "-----BEGIN OPENSSH PRIVATE KEY-----\nb3B{-}lbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----" }
+      - { variant: header, match: "-----BEGIN OPENSSH PRIVATE KEY-----" }
+  - name: header in a url field at output
+    kind: url
+    direction: output
+    text: "https://example.com/k?v=-----BEGIN RSA PRIVATE KEY-----"
+    expect:
+      - { variant: header, match: "-----BEGIN RSA PRIVATE KEY-----" }
   - name: header alone at output
     direction: output
     text: "-----BEGIN RSA PRIVATE KEY-----"
