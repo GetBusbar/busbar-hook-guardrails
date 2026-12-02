@@ -11,7 +11,7 @@ use busbar_hook_guardrails::{gitleaks, registry};
 #[test]
 fn every_definition_directory_is_in_the_catalogue() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("definitions");
-    let on_disk = std::fs::read_dir(&dir)
+    let on_disk = std::fs::read_dir(dir)
         .expect("definitions dir")
         .map(|e| e.expect("entry").path())
         .filter(|p| p.join("def.yaml").is_file())
