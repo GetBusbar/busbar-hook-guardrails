@@ -27,7 +27,9 @@
 //!   The events are decoded and joined per block index, but the spans are marked **signed** (read-only): a
 //!   value inside base64-wrapped JSON inside a length-prefixed frame can't be spliced by the byte-level
 //!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked. A chunk whose
-//!   bytes don't decode (base64, then JSON) is counted opaque.
+//!   bytes don't decode (base64, then JSON) is counted opaque. A decoded event without an Anthropic `type` that
+//!   is Converse-shaped (`{"contentBlockDelta": {...}}`, as Amazon Nova streams) is read by the ConverseStream
+//!   rules into the same read-only streams; any other event (another model family's body) is counted opaque.
 
 use std::borrow::Cow;
 
@@ -825,6 +827,10 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
         out.opaque_parts += 1;
         return;
     }
+    if v.ty.is_none() {
+        converse_chunk(c, &dec, joiner, out);
+        return;
+    }
     let ty = v.ty.map(|s| value(&dec, s));
     let ty: &[u8] = ty.as_deref().unwrap_or(&b""[..]);
     if v.block_ty
@@ -845,6 +851,44 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
         st.open = true;
     }
     if ty == b"content_block_stop" {
+        for t in 0..3 {
+            joiner.close(out, key(SLOT_INVOKE + t, v.index, 0));
+        }
+    }
+}
+
+/// A decoded chunk without an Anthropic `type`: a Converse-shaped event (`{"contentBlockDelta": {...}}`, as
+/// Amazon Nova streams), read by the ConverseStream rules into the same read-only invoke streams. Any other
+/// event (another model family's body) can't be screened and is counted opaque.
+fn converse_chunk(c: JStr, dec: &[u8], joiner: &mut Joiner, out: &mut Parsed) {
+    let mut v = StreamEv {
+        wrapper: None,
+        index: 0,
+        has_delta: false,
+        saw_index: false,
+        found: Vec::new(),
+        chunk: None,
+        opaque: 0,
+    };
+    let walked = json::walk(dec, 0, &mut v).is_ok();
+    if !walked || v.chunk.is_some() || matches!(v.wrapper, None | Some(b"chunk")) {
+        out.opaque_parts += 1;
+        return;
+    }
+    out.opaque_parts += v.opaque;
+    let raw_len = c.raw_end - c.raw_start;
+    for &(slot, kind, _, s) in &v.found {
+        let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
+        if text.is_empty() {
+            continue;
+        }
+        // Read-only (signed): see the module docs.
+        let i = joiner.get(out, key(SLOT_INVOKE + slot, v.index, 0), kind, true, true);
+        let st: &mut Stream = &mut out.streams[i];
+        st.push(c.raw_start, raw_len, Enc::Base64, &text, None);
+        st.open = true;
+    }
+    if v.wrapper == Some(&b"contentBlockStop"[..]) {
         for t in 0..3 {
             joiner.close(out, key(SLOT_INVOKE + t, v.index, 0));
         }

@@ -692,8 +692,74 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
 /// The JSON-array stream (`streamGenerateContent` without `alt=sse`): `[{...},\r\n{...}` growing until `]`.
 /// Parsed element by element from `from` (after the `[`, or at the `,` before an element when resynced); a
 /// cut-off last element is read as far as it goes. An element that is not a readable object fails the parse.
+///
+/// A resync point is found without knowing whether it lies inside a string (model text such as
+/// `merge({}, {})`) or an inner array, so it can be a false one. When the parse from it fails inside the
+/// read-only prefix, it is retried from the next element separator that is still inside the prefix: every
+/// window byte is still parsed, only less released context is joined. A failure in the window's own bytes, or
+/// no separator left in the prefix, fails the parse.
 fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
-    let mut j = Joined::default();
+    let resynced = buf.get(from) == Some(&b',');
+    let (streams, opaque) = (out.streams.len(), out.opaque_parts);
+    let mut start = from;
+    for _ in 0..RESYNC_TRIES {
+        let mut j = Joined::default();
+        match parse_elements(buf, start, cx.prefix_len, out, &mut j) {
+            Ok(()) => {
+                j.settle(out, cx);
+                return Ok(());
+            }
+            Err(at) => {
+                let next = if resynced && at < cx.prefix_len {
+                    next_separator(buf, start + 1, cx.prefix_len)
+                } else {
+                    None
+                };
+                let Some(n) = next else {
+                    return Err(ParseError::Malformed("gemini stream"));
+                };
+                out.streams.truncate(streams);
+                out.opaque_parts = opaque;
+                start = n;
+            }
+        }
+    }
+    Err(ParseError::Malformed("gemini stream"))
+}
+
+/// Resync points one JSON-array window may try (each try walks at most the buffer once more).
+const RESYNC_TRIES: usize = 16;
+
+/// The first `,` in `buf[from..limit]` with `}` before it and `{` after it, whitespace aside.
+fn next_separator(buf: &[u8], from: usize, limit: usize) -> Option<usize> {
+    let limit = limit.min(buf.len());
+    (from..limit).find(|&k| {
+        if buf[k] != b',' {
+            return false;
+        }
+        let mut a = k;
+        while a > 0 && matches!(buf[a - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            a -= 1;
+        }
+        let b = skip_ws(buf, k + 1);
+        a > 0 && buf[a - 1] == b'}' && buf.get(b) == Some(&b'{')
+    })
+}
+
+/// A visitor that only checks the JSON.
+struct Check;
+
+impl Visitor<'_> for Check {}
+
+/// The elements from `from`, folded into `j`. `Err` carries where the failure lies: an offset below
+/// `prefix_len` when it is in the read-only prefix, `usize::MAX` when it may be in the window's own bytes.
+fn parse_elements(
+    buf: &[u8],
+    from: usize,
+    prefix_len: usize,
+    out: &mut Parsed,
+    j: &mut Joined,
+) -> Result<(), usize> {
     let mut i = from;
     loop {
         while i < buf.len() && matches!(buf[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
@@ -706,13 +772,13 @@ fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result
             // The array's close ends the stream. Anything after it means the `]` closed an inner array (a
             // resync that landed inside an element): the rest would go unscreened.
             if skip_ws(buf, i + 1) < buf.len() {
-                return Err(ParseError::Malformed("gemini stream"));
+                return Err(i);
             }
             break;
         }
         if buf[i] != b'{' {
             // Not an element we can read: the elements after it would go unscreened.
-            return Err(ParseError::Malformed("gemini stream"));
+            return Err(i);
         }
         let mut w = Walk::new(buf, Mode::Chunk);
         match json::walk(buf, i, &mut w) {
@@ -726,10 +792,14 @@ fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result
                 j.chunk(out, buf, &w);
                 break;
             }
-            Err(_) => return Err(ParseError::Malformed("gemini stream")),
+            Err(_) => {
+                // In the prefix when the element already fails as far as the prefix goes.
+                let in_prefix = i < prefix_len
+                    && json::walk(&buf[..prefix_len.min(buf.len())], i, &mut Check).is_err();
+                return Err(if in_prefix { i } else { usize::MAX });
+            }
         }
     }
-    j.settle(out, cx);
     Ok(())
 }
 
@@ -1116,5 +1186,32 @@ mod tests {
         assert_eq!(find(&t, "answer").0, SpanKind::Assistant);
         assert!(!find(&t, "old").1);
         assert!(find(&t, "hello doc").1);
+    }
+
+    #[test]
+    fn r1rev_false_resync_inside_model_text_retries_from_the_next_prefix_boundary() {
+        // PRIOR_TAIL resynced on the `,` of model text `merge({}, {})`: the prefix holds the real element
+        // boundary after it, so the window is parsed from there instead of failing a benign stream.
+        let prefix = ", {})\"}]}}]}\r\n,\r\n";
+        let window = concat!(
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"second\"}],\"role\":\"model\"},",
+            "\"finishReason\":\"STOP\"}]}\r\n]",
+        );
+        let body = format!("{prefix}{window}");
+        let out = parse_at(
+            body.as_bytes(),
+            Direction::Output,
+            "application/json",
+            prefix.len(),
+        );
+        let t = texts(&out);
+        assert_eq!(t.len(), 1);
+        find(&t, "second");
+
+        // A malformed element in the window's own bytes still fails the parse.
+        let body = format!("{prefix}{{\"candidates\":[}}]}}");
+        let c = cx(Direction::Output, "application/json", prefix.len());
+        let mut out = Parsed::default();
+        assert!(ADAPTER.parse(body.as_bytes(), &c, &mut out).is_err());
     }
 }
