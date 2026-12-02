@@ -565,13 +565,14 @@ custom: [ ...at most 20... ]   # not implemented yet
   - A rotated value takes effect when the hook is reopened.
 
 **Metrics.**
-- Nine counters, each labelled `{guardrail}`:
+- Ten counters, each labelled `{guardrail}`:
+  - `guardrail_detected_total` (every finding counted, whatever its action);
   - `guardrail_masked_total`, `guardrail_blocked_total`, `guardrail_stripped_total`;
   - `guardrail_would_block_total`, `guardrail_would_mask_total`, `guardrail_would_strip_total`, `guardrail_would_alert_total`;
   - `guardrail_logged_total`, `guardrail_alerted_total`.
 - Each counter has at most about **73** label sets: 45 built-in, 8 curated secrets families, and at most 20 custom. Guardrail ids are at most 64 bytes.
-- Plus `guardrail_unscreened_total{reason}`, where `reason` is `binary`, `unknown_format`, `deadline`, `module_error`, `needs_whole`, `short_tail` or `split_unmasked`. Variants whose action is `log` count in `guardrail_logged_total` whatever their mode, so there is no `would_log`.
-- That's about **660 series per instance** (9 × 73), plus the unscreened series. DESIGN C5a sizes Console ingest from this figure.
+- Plus `guardrail_unscreened_total{reason}`, where `reason` is `binary`, `unknown_format`, `deadline`, `module_error`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` (a finding in a signed span left unedited; it carries the guardrail) or `degraded` (a window that started mid-document, scanned as raw text). Variants whose action is `log` count in `guardrail_logged_total` whatever their mode, so there is no `would_log`.
+- That's about **730 series per instance** (10 × 73), plus the unscreened series. DESIGN C5a sizes Console ingest from this figure.
 
 **Console prerequisite (DESIGN C5a, hard).** Labelled series must be kept. Today the Console agent:
 - keeps only `MAX_HOOK_METRICS = 64` entries per hook;
@@ -779,7 +780,7 @@ These are settled in implementation, each with a red-then-green test in CI. None
 
 9. **Remove "plane kind" from the §2.2 fact list.** `S_PLANE` is retired, and the plane is inferred from the format.
 10. **§2.2 and §5 unadapted formats.** Superseded by DESIGN v10: a gate rejects an unadapted format, and a tap counts it.
-11. **The `unscreened` reasons the plugin emits** (`needs_whole`, `short_tail`, `module_error`, `unknown_format`, `binary`, `deadline`). These are the plugin's own metric, distinct from core's `busbar_hook_unscreened_total`.
+11. **The `unscreened` reasons the plugin emits** (`needs_whole`, `short_tail`, `split_unmasked`, `signed`, `degraded`, `module_error`, `unknown_format`, `binary`, `deadline`). These are the plugin's own metric, distinct from core's `busbar_hook_unscreened_total`.
 
 **Requested in v7, applied in DESIGN v10:**
 

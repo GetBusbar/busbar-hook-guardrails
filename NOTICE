@@ -12,3 +12,10 @@ hook-guardrails/third_party/gitleaks/README.md.
 This product includes the "List of Dirty, Naughty, Obscene, and Otherwise Bad Words" (English),
 by Shutterstock, licensed under the Creative Commons Attribution 4.0 International License
 (https://creativecommons.org/licenses/by/4.0/). See hook-guardrails/third_party/keywords/README.md.
+
+Card network prefixes: the payment card prefix and length table in
+hook-guardrails/src/validators/cards.rs (pan_prefix_length) is derived from the ISO/IEC 7812
+issuer identification number (IIN) structure and major industry identifiers, and from the card
+networks' own published BIN/IIN range documentation (Visa, Mastercard, American Express,
+Discover/Diners Club International, JCB, UnionPay, Mir, Maestro). No third-party data file is
+included; only the published ranges are encoded.

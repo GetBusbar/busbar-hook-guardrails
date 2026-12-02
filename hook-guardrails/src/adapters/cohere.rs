@@ -66,6 +66,8 @@ enum Which {
 struct Req<'b> {
     buf: &'b [u8],
     pending: Vec<(u32, Which, JStr)>,
+    /// `(message index, role)` of the last `messages` array, in message order (the walk visits messages in
+    /// order, and a duplicate `role` key's copies are adjacent).
     roles: Vec<(u32, Cow<'b, [u8]>)>,
     documents: Vec<JStr>,
     tool_desc: Vec<JStr>,
@@ -74,6 +76,14 @@ struct Req<'b> {
 }
 
 impl<'a> Visitor<'a> for Req<'a> {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
+        // ones that count. (The earlier array's strings are still screened.)
+        if !is_obj && path_is(p, &["messages"]) {
+            self.roles.clear();
+        }
+    }
+
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         match p.first() {
             Some(PathSeg::Key(b"messages")) => {}
@@ -138,13 +148,14 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
-/// The first role recorded for message `i`; `roles` is sorted (stably) by message index.
+/// The role of message `i` (`user` when it has none); `roles` is sorted (stably) by message index. A duplicate
+/// `role` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
 fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
     let at = roles.partition_point(|(m, _)| {
         work(1);
-        *m < i
+        *m <= i
     });
-    match roles.get(at) {
+    match at.checked_sub(1).and_then(|at| roles.get(at)) {
         Some((m, r)) if *m == i => &r[..],
         _ => b"user".as_slice(),
     }
@@ -179,15 +190,19 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         opaque: 0,
     };
     walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere request"))?;
+    // A binary search per string, not a scan: the lookup stays O(log n) however many messages there are.
+    // The sort is stable, so a message's last `role` copy is still its last entry.
+    v.roles.sort_by_key(|&(m, _)| m);
+    // The last assistant message by its resolved role: the last entry recorded for each message.
     let last_assistant = v
         .roles
         .iter()
-        .filter(|(_, r)| &r[..] == b"assistant")
-        .map(|(m, _)| *m)
+        .enumerate()
+        .filter(|&(k, (m, r))| {
+            &r[..] == b"assistant" && v.roles.get(k + 1).is_none_or(|(n, _)| n != m)
+        })
+        .map(|(_, (m, _))| *m)
         .max();
-    // A binary search per string, not a scan: the lookup stays O(log n) however many messages there are.
-    // The sort is stable, so the first role of a message still wins.
-    v.roles.sort_by_key(|&(m, _)| m);
     for &(i, which, s) in &v.pending {
         let kind = match which {
             Which::Content => role_kind(role_of(&v.roles, i)),
@@ -258,14 +273,18 @@ struct Ev<'b> {
     buf: &'b [u8],
     ty: Option<Cow<'b, [u8]>>,
     index: u32,
+    /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real content or
+    /// tool call 0, so the event fails instead.
+    bad_index: bool,
     found: Vec<(Delta, JStr)>,
 }
 
 impl<'a> Visitor<'a> for Ev<'a> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
-            if let Some(n) = index_num(raw) {
-                self.index = n;
+            match index_num(raw) {
+                Some(n) => self.index = n,
+                None => self.bad_index |= raw != b"null",
             }
         }
     }
@@ -273,6 +292,11 @@ impl<'a> Visitor<'a> for Ev<'a> {
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         if path_is(p, &["type"]) {
             self.ty = Some(value(self.buf, s));
+            return;
+        }
+        if path_is(p, &["index"]) {
+            // A string index is not a stream index either.
+            self.bad_index = true;
             return;
         }
         if !path_starts(p, &["delta", "message"]) {
@@ -336,12 +360,14 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             buf,
             ty: None,
             index: 0,
+            bad_index: false,
             found: Vec::new(),
         };
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        walk_one(&buf[..ev.data_end], ev.data_start, &mut v)
-            .map_err(|_| ParseError::Malformed("cohere stream event"))?;
+        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() || v.bad_index {
+            return Err(ParseError::Malformed("cohere stream event"));
+        }
         let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
         let idx = v.index;
         if matches!(ty, b"content-start" | b"tool-call-start") {
@@ -534,8 +560,9 @@ mod tests {
     }
 
     #[test]
-    fn role_lookup_many_messages_first_role_wins() {
-        // F267/F313 behaviour guard: kinds stay those of a first-match scan (bounded work: role_lookup_bounded_work).
+    fn role_lookup_many_messages_last_role_wins() {
+        // F267/F313 behaviour guard, R96: a duplicate `role` key resolves to its last copy (bounded work:
+        // role_lookup_bounded_work).
         let mut body = String::from("{\"messages\":[");
         for i in 0..2000 {
             if i > 0 {
@@ -543,7 +570,7 @@ mod tests {
             }
             let role = if i % 2 == 0 { "system" } else { "tool" };
             body.push_str(&format!(
-                "{{\"role\":\"{role}\",\"role\":\"user\",\"content\":\"m{i}\"}}"
+                "{{\"role\":\"user\",\"role\":\"{role}\",\"content\":\"m{i}\"}}"
             ));
         }
         body.push_str("]}");
@@ -575,7 +602,7 @@ mod tests {
                 ("user", String::new())
             };
             body.push_str(&format!(
-                "{{\"role\":\"{role}\",\"role\":\"user\",\"content\":\"{text}\"}}"
+                "{{\"role\":\"user\",\"role\":\"{role}\",\"content\":\"{text}\"}}"
             ));
         }
         body.push_str("]}");

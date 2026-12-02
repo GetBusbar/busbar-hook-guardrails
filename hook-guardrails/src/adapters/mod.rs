@@ -37,8 +37,9 @@ pub struct Cx<'a> {
     pub content_type: &'a str,
     /// Bytes before this offset are already released (read-only context from `PRIOR_TAIL`).
     pub prefix_len: usize,
-    /// This window continues a unit (`PRIOR_TAIL` is non-empty), even when `prefix_len` is 0 because the
-    /// previous window ended exactly on a boundary.
+    /// The unit's start is not in the parse buffer: `PRIOR_TAIL` is non-empty and core did not state that it
+    /// starts at the unit's first byte (even when `prefix_len` is 0 because the previous window ended exactly on
+    /// a boundary).
     pub continued: bool,
     /// The last window of the unit.
     pub is_final: bool,

@@ -154,6 +154,9 @@ struct Walker<'b> {
     content_index: u32,
     summary_index: u32,
     command_index: u32,
+    /// A stream index that is not a whole `u32` (or `null`): keying it as 0 would join it with the real stream 0,
+    /// so the event fails instead.
+    bad_index: bool,
 }
 
 impl<'b> Walker<'b> {
@@ -173,6 +176,7 @@ impl<'b> Walker<'b> {
             content_index: 0,
             summary_index: 0,
             command_index: 0,
+            bad_index: false,
         }
     }
 
@@ -261,6 +265,11 @@ impl<'a> Visitor<'a> for Walker<'_> {
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         let buf = self.buf;
+        if self.mode == Mode::Event && is_stream_index(p) {
+            // A string index is not a stream index either.
+            self.bad_index = true;
+            return;
+        }
         if let Some(d) = self.item_depth(p) {
             if p.len() <= d {
                 return;
@@ -430,12 +439,23 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     [PathSeg::Key(b"command_index")] => &mut self.command_index,
                     _ => return,
                 };
-                if let Some(v) = index_num(raw) {
-                    *slot = v;
+                match index_num(raw) {
+                    Some(v) => *slot = v,
+                    None => self.bad_index |= raw != b"null",
                 }
             }
         }
     }
+}
+
+/// A stream event's top-level `output_index`, `content_index`, `summary_index` or `command_index`.
+fn is_stream_index(p: &[PathSeg<'_>]) -> bool {
+    matches!(
+        p,
+        [PathSeg::Key(
+            b"output_index" | b"content_index" | b"summary_index" | b"command_index"
+        )]
+    )
 }
 
 /// The base64 body of a `data:text/*;base64,` URL inside a JSON string.
@@ -663,8 +683,9 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut w = Walker::new(buf, Mode::Event);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        walk_one(&buf[..ev.data_end], ev.data_start, &mut w)
-            .map_err(|_| ParseError::Malformed("openai_responses stream event"))?;
+        if walk_one(&buf[..ev.data_end], ev.data_start, &mut w).is_err() || w.bad_index {
+            return Err(ParseError::Malformed("openai_responses stream event"));
+        }
         w.finish_item();
         let ty_value = w.ty.map(|s| value(buf, s));
         let ty: &[u8] = match &ty_value {

@@ -22,11 +22,11 @@
 //! Signed scope (GUARDRAILS §2, §11a O21): thought parts; any part carrying `thoughtSignature` (on a
 //! `functionCall` part this covers its arguments); and, conservatively, all model text of a turn (content or
 //! candidate) that has a thought part or a signature on a non-call part, because in streams the signature can
-//! arrive on a later, empty part. In a continued stream window (`Cx::continued`, or `prefix_len > 0`) the
-//! thought part may lie before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window shows no
-//! thinking (`thoughtsTokenCount` absent or 0). The same evidence settles a stream part cut off by the end of
-//! the window: its `thought` / `thoughtSignature` may follow the text it qualifies, so unless the window shows
-//! no thinking, it signs its candidate's model text and its own tool calls.
+//! arrive on a later, empty part. In a continued stream window (`Cx::continued`: the unit's start is not in the
+//! buffer) the thought part may lie before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window
+//! shows no thinking (`thoughtsTokenCount` absent or 0). The same evidence settles a stream part cut off by the end
+//! of the window: its `thought` / `thoughtSignature` may follow the text it qualifies, so unless the window
+//! shows no thinking, it signs its candidate's model text and its own tool calls.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -280,6 +280,11 @@ impl<'b> Walk<'b> {
 
 impl<'a> Visitor<'a> for Walk<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        // A duplicate `contents` key: the receiver's JSON parser keeps the last one, so its roles are the ones
+        // that count. (The earlier one's strings are still screened.)
+        if self.mode == Mode::Request && at(p, &["contents"]) {
+            self.roles.clear();
+        }
         if !is_obj {
             return;
         }
@@ -536,11 +541,12 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
-/// The role of content `m` (`roles` is in walk order, so sorted by index: the first entry for `m`).
+/// The role of content `m` (`user` when it has none; `roles` is in walk order, so sorted by index). A duplicate
+/// `role` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
 fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> &'r [u8] {
-    let i = roles.partition_point(|(j, _)| *j < m);
-    roles
-        .get(i)
+    let i = roles.partition_point(|(j, _)| *j <= m);
+    i.checked_sub(1)
+        .and_then(|i| roles.get(i))
         .filter(|(j, _)| *j == m)
         .map_or(b"user".as_slice(), |(_, r)| &r[..])
 }
@@ -553,8 +559,8 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let last_model = w
         .roles
         .iter()
-        .filter(|(_, r)| matches!(&r[..], b"model" | b"assistant"))
         .map(|(m, _)| *m)
+        .filter(|&m| is_model(m))
         .max();
     let mut signed_msgs: Vec<u32> = w
         .parts
@@ -717,8 +723,10 @@ impl Joined {
     fn settle(&self, out: &mut Parsed, cx: &Cx<'_>) {
         // Thinking can't be ruled out unless the window's usage metadata shows none.
         let maybe_thinking = self.thoughts || !self.usage_seen;
-        // A continued window may have its thought part before PRIOR_TAIL.
-        let unseen_thinking = (cx.continued || cx.prefix_len > 0) && maybe_thinking;
+        // A continued window may have its thought part before PRIOR_TAIL. When core states the tail starts at the
+        // unit's first byte (`continued` is false), the whole unit is in the buffer and nothing is unseen, even
+        // though `prefix_len` is non-zero.
+        let unseen_thinking = cx.continued && maybe_thinking;
         // A part cut off before its `thought` / `thoughtSignature` may be signed.
         let cut_signed = |c: u32| maybe_thinking && self.cut.contains(&c);
         for &(c, thought, i) in &self.streams {

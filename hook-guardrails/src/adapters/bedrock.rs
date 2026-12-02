@@ -260,6 +260,11 @@ fn doc_prefix(rest: &[PathSeg<'_>]) -> Option<(bool, usize)> {
 
 impl<'a> Visitor<'a> for Body<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
+        // ones that count. (The earlier array's strings are still screened.)
+        if self.request && !is_obj && path_is(p, &["messages"]) {
+            self.roles.clear();
+        }
         if !is_obj {
             return;
         }
@@ -400,6 +405,16 @@ fn is_text_format(f: &[u8]) -> bool {
     matches!(f, b"txt" | b"md" | b"html" | b"csv" | b"markdown" | b"text")
 }
 
+/// The role recorded for message `m`; `roles` is in walk order, so sorted by message index. A duplicate `role` key
+/// resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
+fn role_at<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> Option<&'r [u8]> {
+    let k = roles.partition_point(|(i, _)| *i <= m);
+    k.checked_sub(1)
+        .and_then(|k| roles.get(k))
+        .filter(|(i, _)| *i == m)
+        .map(|(_, r)| &r[..])
+}
+
 fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
     let mut v = Body {
         buf,
@@ -415,12 +430,8 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         // Truncated inside a document.
         v.docs.push(d);
     }
-    // `roles` is in walk order, so sorted by message index: the first entry for a message by binary search.
     let role = |m: Option<u32>| -> SpanKind {
-        let r = m.and_then(|m| {
-            let i = v.roles.partition_point(|(j, _)| *j < m);
-            v.roles.get(i).filter(|(j, _)| *j == m).map(|(_, r)| &r[..])
-        });
+        let r = m.and_then(|m| role_at(&v.roles, m));
         match r {
             Some(b"assistant") => SpanKind::Assistant,
             Some(_) => SpanKind::User,
@@ -431,8 +442,8 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     let last_assistant = v
         .roles
         .iter()
-        .filter(|(_, r)| &r[..] == b"assistant")
         .map(|(m, _)| *m)
+        .filter(|&m| role_at(&v.roles, m) == Some(b"assistant".as_slice()))
         .max();
     let is_new = |m: Option<u32>| -> bool {
         if !request {
@@ -734,6 +745,9 @@ fn is_delta_citation(p: &[PathSeg<'_>]) -> bool {
 struct StreamEv<'b> {
     wrapper: Option<&'b [u8]>,
     index: u32,
+    /// A `contentBlockIndex` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real
+    /// block 0, so the event fails instead.
+    bad_index: bool,
     has_delta: bool,
     saw_index: bool,
     found: Vec<(u32, SpanKind, bool, JStr)>,
@@ -758,9 +772,12 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
             self.wrapper = w;
         }
         if path_is(p, &["contentBlockIndex"]) {
-            if let Some(n) = index_num(raw) {
-                self.index = n;
-                self.saw_index = true;
+            match index_num(raw) {
+                Some(n) => {
+                    self.index = n;
+                    self.saw_index = true;
+                }
+                None => self.bad_index |= raw != b"null",
             }
         }
     }
@@ -769,6 +786,11 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
         let (w, p) = unwrap(p);
         if w.is_some() {
             self.wrapper = w;
+        }
+        if path_is(p, &["contentBlockIndex"]) {
+            // A string index is not a block index either.
+            self.bad_index = true;
+            return;
         }
         let (slot, kind, signed) = if path_is(p, &["delta", "text"]) {
             (SLOT_TEXT, SpanKind::Assistant, false)
@@ -807,8 +829,9 @@ fn parse_event_stream(buf: &[u8], is_final: bool, out: &mut Parsed) -> Result<()
         let mut v = StreamEv::default();
         // A frame cut off at the end of the buffer walks as truncated; a payload that is not JSON can't be
         // screened, so the body fails.
-        walk_one(&buf[..pe], ps, &mut v)
-            .map_err(|_| ParseError::Malformed("bedrock stream event"))?;
+        if walk_one(&buf[..pe], ps, &mut v).is_err() || v.bad_index {
+            return Err(ParseError::Malformed("bedrock stream event"));
+        }
         out.opaque_parts += v.opaque;
         let idx = v.index;
         for &(slot, kind, signed, s) in &v.found {
@@ -844,6 +867,9 @@ struct AnthEv {
     ty: Option<JStr>,
     block_ty: Option<JStr>,
     index: u32,
+    /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real block 0, so
+    /// the chunk is unreadable instead.
+    bad_index: bool,
     found: Vec<(u32, SpanKind, JStr)>,
     /// Strings that arrive whole (citations, tool input and results in `content_block_start`).
     whole: Vec<(SpanKind, JStr)>,
@@ -854,13 +880,19 @@ struct AnthEv {
 impl<'a> Visitor<'a> for AnthEv {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
-            if let Some(n) = index_num(raw) {
-                self.index = n;
+            match index_num(raw) {
+                Some(n) => self.index = n,
+                None => self.bad_index |= raw != b"null",
             }
         }
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        if path_is(p, &["index"]) {
+            // A string index is not a block index either.
+            self.bad_index = true;
+            return;
+        }
         let (slot, kind) = if path_is(p, &["delta", "text"])
             || path_is(p, &["content_block", "text"])
         {
@@ -913,7 +945,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
         return;
     };
     let mut v = AnthEv::default();
-    if walk_one(&dec, 0, &mut v).is_err() {
+    if walk_one(&dec, 0, &mut v).is_err() || v.bad_index {
         out.opaque_parts += 1;
         return;
     }
@@ -947,7 +979,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
 /// non-final window, which may not show its wrapper yet; one without it is left to the next window.
 fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &mut Parsed) {
     let mut v = StreamEv::default();
-    let walked = walk_one(dec, 0, &mut v).is_ok();
+    let walked = walk_one(dec, 0, &mut v).is_ok() && !v.bad_index;
     if walked && unsure && v.wrapper.is_none() && v.chunk.is_none() {
         return;
     }
