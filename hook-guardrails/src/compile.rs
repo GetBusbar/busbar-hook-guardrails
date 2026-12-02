@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind as AcKind};
 use regex_automata::meta::Regex;
-use regex_automata::MatchKind;
+use regex_automata::{MatchKind, PatternID};
 
 use crate::def::{Condition, ConfidenceDef, Definition, MaskDef, PackDef, RegexTarget, VariantDef};
 use crate::modules::{self, ModuleInstance, OpenCx};
@@ -24,8 +24,8 @@ use crate::validators::{self, ValidatorFn};
 pub struct CAllow {
     /// Any-of regexes.
     pub regex: Option<Regex>,
-    /// Lowercased stopwords.
-    pub stopwords: Vec<Vec<u8>>,
+    /// Stopwords (lowercased) as one automaton, when there are any.
+    pub stopwords: Option<AhoCorasick>,
     /// What the regexes match.
     pub target: RegexTarget,
     /// How the checks combine.
@@ -48,8 +48,8 @@ pub struct CVariant {
     pub validators: Vec<ValidatorFn>,
     /// Context words and window.
     pub context: Option<(AhoCorasick, usize)>,
-    /// Lowercased stopwords.
-    pub stopwords: Vec<Vec<u8>>,
+    /// Stopwords (lowercased) as one automaton, when there are any.
+    pub stopwords: Option<AhoCorasick>,
     /// Allowlists.
     pub allow: Vec<CAllow>,
     /// Minimum entropy.
@@ -120,10 +120,20 @@ fn kind_mask(def: &Definition, v: &VariantDef) -> u16 {
         .fold(0u16, |m, k| m | k.bit())
 }
 
-fn lower(v: &[String]) -> Vec<Vec<u8>> {
-    v.iter()
+/// Stopwords as one automaton over their lowercased forms (matched against a lowercased secret), or `None`
+/// when there are none.
+fn stopwords(v: &[String]) -> Result<Option<AhoCorasick>, String> {
+    let words: Vec<Vec<u8>> = v
+        .iter()
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase().into_bytes())
-        .collect()
+        .collect();
+    if words.is_empty() {
+        return Ok(None);
+    }
+    AhoCorasick::new(&words)
+        .map(Some)
+        .map_err(|e| format!("stopwords: {e}"))
 }
 
 /// Compile one (role, direction).
@@ -176,6 +186,15 @@ pub fn compile(
                 }
                 None => None,
             };
+            // A secret group the pattern doesn't have would silently drop every match.
+            if let Some(re) = &regex {
+                if v.secret_group >= re.group_info().group_len(PatternID::ZERO) {
+                    return Err(format!(
+                        "{}/{}: secret_group {} is not a group of the pattern",
+                        def.id, v.id, v.secret_group
+                    ));
+                }
+            }
             let mut vals = Vec::with_capacity(v.validators.len());
             for name in &v.validators {
                 vals.push(
@@ -206,17 +225,15 @@ pub fn compile(
                 };
                 allow.push(CAllow {
                     regex,
-                    stopwords: lower(&a.stopwords),
+                    stopwords: stopwords(&a.stopwords)
+                        .map_err(|e| format!("{}/{}: allowlist {e}", def.id, v.id))?,
                     target: a.regex_target,
                     condition: a.condition,
                 });
             }
-            let threshold = settings
-                .rules
-                .get(&format!("{}/{}", def.id, v.id))
-                .or_else(|| settings.rules.get(&def.id))
-                .and_then(|r| r.threshold)
-                .unwrap_or(def.threshold);
+            let threshold = settings::threshold(&settings.rules, pack, def, v);
+            let var_stopwords =
+                stopwords(&v.stopwords).map_err(|e| format!("{}/{}: {e}", def.id, v.id))?;
 
             if let Some(p) = &v.pattern {
                 if v.keywords.is_empty() {
@@ -267,7 +284,7 @@ pub fn compile(
                 secret_group: v.secret_group,
                 validators: vals,
                 context,
-                stopwords: lower(&v.stopwords),
+                stopwords: var_stopwords,
                 allow,
                 entropy: v.entropy,
                 confidence: v.confidence,
@@ -309,4 +326,51 @@ pub fn compile(
         unkeyed_ids,
         modules: modules_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::def::parse_definition;
+    use crate::settings::RuleSettings;
+    use crate::types::{Action, Mode};
+
+    #[test]
+    fn a_secret_group_the_pattern_lacks_fails_to_compile() {
+        let yaml = r#"
+id: test.group
+version: 1
+title: t
+applies_to: { directions: [send], kinds: [user] }
+variants:
+  - id: v
+    class: format
+    pattern: 'key=([a-z]{4})'
+    secret_group: 2
+    default_action: log
+"#;
+        let def = parse_definition("test.group", yaml).expect("parse");
+        let mut settings = Settings::default();
+        settings.rules.insert(
+            "test.group".to_owned(),
+            RuleSettings {
+                mode: Some(Mode::Monitor),
+                action: Some(Action::Log),
+                ..RuleSettings::default()
+            },
+        );
+        let scope = Scope::resolve(&settings.scope, None);
+        let r = compile(
+            &[def.clone()],
+            &settings,
+            None,
+            &scope,
+            Role::Tap,
+            Direction::Send,
+        );
+        assert!(r.is_err());
+        let mut ok = def;
+        ok.variants[0].secret_group = 1;
+        assert!(compile(&[ok], &settings, None, &scope, Role::Tap, Direction::Send).is_ok());
+    }
 }

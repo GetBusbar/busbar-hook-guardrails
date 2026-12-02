@@ -34,11 +34,7 @@ fn load() -> Result<Catalogue, String> {
         if d.id == "secrets.gitleaks" {
             d.variants.extend(crate::gitleaks::variants());
         }
-        if d.variants.is_empty() && d.id == "secrets.gitleaks" {
-            // W0g not landed yet: the guardrail exists but runs nothing.
-            definitions.push(d);
-            continue;
-        }
+        // An empty generated Gitleaks table (a missing `gitleaks.toml`) fails here, not silently at runtime.
         def::validate(&d)?;
         definitions.push(d);
     }

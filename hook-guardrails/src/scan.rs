@@ -5,7 +5,9 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+use std::time::Instant;
 
+use aho_corasick::AhoCorasick;
 use regex_automata::{Input, PatternSet};
 
 use crate::compile::{CAllow, CVariant, Compiled};
@@ -47,7 +49,8 @@ pub struct ModuleError {
     pub gid: Arc<str>,
 }
 
-/// Scan one stream. Module panics are reported, not propagated.
+/// Scan one stream. Module panics are reported, not propagated. Returns `false` when `deadline` passed before
+/// the scan finished (it is checked before each variant's regex and each module).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_stream(
     c: &Compiled,
@@ -55,14 +58,16 @@ pub fn scan_stream(
     si: u32,
     direction: Direction,
     path: &str,
+    deadline: Option<Instant>,
     scratch: &mut Scratch,
     out: &mut Vec<Finding>,
     errors: &mut Vec<ModuleError>,
-) {
+) -> bool {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let (text, _) = st.scan_text();
     // A span of only invisible characters normalises to nothing; modules still see `decoded`.
     if text.is_empty() && st.text.is_empty() {
-        return;
+        return true;
     }
     let kbit = st.kind.bit();
     let n = c.variants.len();
@@ -99,6 +104,9 @@ pub fn scan_stream(
             continue;
         }
         let Some(re) = &v.regex else { continue };
+        if expired() {
+            return false;
+        }
         if v.secret_group == 0 {
             for m in re.find_iter(text) {
                 if let Some(conf) = accept(
@@ -160,6 +168,9 @@ pub fn scan_stream(
         if cm.kinds & kbit == 0 {
             continue;
         }
+        if expired() {
+            return false;
+        }
         scratch.mod_out.clear();
         let mod_out = &mut scratch.mod_out;
         let r = catch_unwind(AssertUnwindSafe(|| cm.instance.scan(text, &cx, mod_out)));
@@ -191,6 +202,7 @@ pub fn scan_stream(
             });
         }
     }
+    true
 }
 
 fn lower_into(buf: &mut Vec<u8>, s: &[u8]) {
@@ -198,10 +210,8 @@ fn lower_into(buf: &mut Vec<u8>, s: &[u8]) {
     buf.extend(s.iter().map(u8::to_ascii_lowercase));
 }
 
-fn contains_any(hay_lower: &[u8], words: &[Vec<u8>]) -> bool {
-    words
-        .iter()
-        .any(|w| !w.is_empty() && memchr::memmem::find(hay_lower, w).is_some())
+fn contains_any(hay_lower: &[u8], words: Option<&AhoCorasick>) -> bool {
+    words.is_some_and(|ac| ac.is_match(hay_lower))
 }
 
 /// Shannon entropy in bits per byte.
@@ -224,9 +234,15 @@ pub fn entropy(s: &[u8]) -> f32 {
         .sum()
 }
 
+/// How far a `line`-target allowlist looks either side of the match. Bounding the line keeps the work per
+/// candidate constant on text with no newlines (minified JSON, joined deltas).
+const LINE_REACH: usize = 1024;
+
 fn line_of(text: &[u8], start: usize, end: usize) -> &[u8] {
-    let ls = memchr::memrchr(b'\n', &text[..start]).map_or(0, |i| i + 1);
-    let le = memchr::memchr(b'\n', &text[end..]).map_or(text.len(), |i| end + i);
+    let lo = start.saturating_sub(LINE_REACH);
+    let hi = end.saturating_add(LINE_REACH).min(text.len());
+    let ls = memchr::memrchr(b'\n', &text[lo..start]).map_or(lo, |i| lo + i + 1);
+    let le = memchr::memchr(b'\n', &text[end..hi]).map_or(hi, |i| end + i);
     &text[ls..le]
 }
 
@@ -248,7 +264,10 @@ fn allowed(
         };
         re.is_match(target)
     });
-    let stop_hit = (!a.stopwords.is_empty()).then(|| contains_any(secret_lower, &a.stopwords));
+    if a.condition == Condition::Or && regex_hit == Some(true) {
+        return true;
+    }
+    let stop_hit = a.stopwords.as_ref().map(|ac| ac.is_match(secret_lower));
     match a.condition {
         Condition::Or => regex_hit.unwrap_or(false) || stop_hit.unwrap_or(false),
         Condition::And => {
@@ -273,9 +292,9 @@ fn accept(
         return None;
     }
     let secret = &text[ss..se];
-    if !v.stopwords.is_empty() || v.allow.iter().any(|a| !a.stopwords.is_empty()) {
+    if v.stopwords.is_some() || v.allow.iter().any(|a| a.stopwords.is_some()) {
         lower_into(lower, secret);
-        if contains_any(lower, &v.stopwords) {
+        if contains_any(lower, v.stopwords.as_ref()) {
             return None;
         }
     } else {
@@ -308,4 +327,70 @@ fn accept(
         }
     };
     (conf >= v.threshold).then_some(conf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::compile;
+    use crate::registry;
+    use crate::settings::{Scope, Settings};
+    use crate::types::{Role, SpanKind};
+    use crate::view::Enc;
+
+    #[test]
+    fn line_target_is_bounded_on_text_without_newlines() {
+        let text = vec![b'a'; 64 * 1024];
+        let l = line_of(&text, 32 * 1024, 32 * 1024 + 10);
+        assert!(l.len() <= 2 * LINE_REACH + 10, "line of {} bytes", l.len());
+        let text = b"one\ntwo key three\nfour";
+        assert_eq!(line_of(text, 8, 11), b"two key three");
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_the_scan() {
+        let cat = registry::catalogue().expect("catalogue");
+        let settings: Settings =
+            serde_json::from_str(r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
+                .expect("settings");
+        let scope = Scope::resolve(&settings.scope, None);
+        let c = compile(
+            &cat.definitions,
+            &settings,
+            None,
+            &scope,
+            Role::Gate,
+            Direction::Send,
+        )
+        .expect("compile");
+        let text = b"card 4111 1111 1111 1111";
+        let mut st = Stream::new(SpanKind::User, true, false);
+        st.push(0, text.len(), Enc::Raw, text, None);
+        st.normalise();
+        let (mut s, mut out, mut errs) = (Scratch::default(), Vec::new(), Vec::new());
+        let past = Some(Instant::now());
+        assert!(!scan_stream(
+            &c,
+            &st,
+            0,
+            Direction::Send,
+            "/",
+            past,
+            &mut s,
+            &mut out,
+            &mut errs
+        ));
+        assert!(scan_stream(
+            &c,
+            &st,
+            0,
+            Direction::Send,
+            "/",
+            None,
+            &mut s,
+            &mut out,
+            &mut errs
+        ));
+        assert!(!out.is_empty());
+    }
 }
