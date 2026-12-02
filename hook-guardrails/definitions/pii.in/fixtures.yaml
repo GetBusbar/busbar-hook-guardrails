@@ -137,6 +137,15 @@ cases:
     expect:
       - { variant: pan, match: "ABCPD1234E" }
       - { variant: pan, match: "AAACR5055K" }
+  - name: pan under a json key
+    text: "{\"name\": \"A Kumar\", \"pan\": \"ABCPK1234F\"}"
+    kind: tool_result
+    direction: output
+    expect:
+      - { variant: pan, match: "ABCPK1234F" }
+  - name: japan is not pan context
+    text: "{\"country\": \"japan\", \"code\": \"ABCPD1234E\"}"
+    expect: []
   - name: pan without context
     text: "code ABCPD1234E here"
     expect: []

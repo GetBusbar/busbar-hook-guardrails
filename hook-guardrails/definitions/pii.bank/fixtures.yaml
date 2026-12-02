@@ -94,6 +94,12 @@ cases:
     kind: assistant
     expect:
       - { variant: swift, match: "CHASUS33" }
+  - name: bic under a json key
+    text: "{\"bic\": \"DEUTDEFF\"}"
+    kind: tool_result
+    direction: output
+    expect:
+      - { variant: swift, match: "DEUTDEFF" }
   - name: bic without context
     text: "bank DEUTDEFF"
     expect: []

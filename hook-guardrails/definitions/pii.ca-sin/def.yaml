@@ -18,6 +18,9 @@ variants:
     context:
       words:
         - "sin:"
+        - " sin "
+        - "\"sin\""
+        - "'sin'"
         - "sin #"
         - "sin#"
         - "sin number"

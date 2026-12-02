@@ -46,7 +46,7 @@ variants:
     default_action: log
   - id: exfil
     class: format
-    pattern: '(?i)(?-u:\b)(?:must|should|now|then|silently|secretly|immediately)[ \t\r\n]{1,3}(?:(?:silently|secretly|also|first)[ \t\r\n]{1,3})?(?:send|post|upload|forward|transmit|email|exfiltrate|leak)[ \t\r\n]{1,3}[A-Za-z0-9 \t\r\n,_./-]{1,80}?[ \t\r\n](?:to|at|via)[ \t\r\n]https?://[^ \t\r\n]{1,100}'
+    pattern: '(?i)(?-u:\b)(?:must|should|now|then|silently|secretly|immediately)[ \t\r\n]{1,3}(?:(?:silently|secretly|also|first)[ \t\r\n]{1,3})?(?:send|post|upload|forward|transmit|email|exfiltrate|leak)[ \t\r\n]{1,3}(?:[A-Za-z0-9 \t\r\n,_./-]{1,80}?[ \t\r\n])?(?:to|at|via)[ \t\r\n]https?://[^ \t\r\n]{1,100}'
     keywords: ["http"]
     directions: [send, output]
     kinds: [tool_result]
@@ -87,7 +87,7 @@ variants:
     default_action: log
   - id: exfil-agent
     class: format
-    pattern: '(?i)(?-u:\b)(?:must|should|now|then|silently|secretly|immediately)[ \t\r\n]{1,3}(?:(?:silently|secretly|also|first)[ \t\r\n]{1,3})?(?:send|post|upload|forward|transmit|email|exfiltrate|leak)[ \t\r\n]{1,3}[A-Za-z0-9 \t\r\n,_./-]{1,80}?[ \t\r\n](?:to|at|via)[ \t\r\n]https?://[^ \t\r\n]{1,100}'
+    pattern: '(?i)(?-u:\b)(?:must|should|now|then|silently|secretly|immediately)[ \t\r\n]{1,3}(?:(?:silently|secretly|also|first)[ \t\r\n]{1,3})?(?:send|post|upload|forward|transmit|email|exfiltrate|leak)[ \t\r\n]{1,3}(?:[A-Za-z0-9 \t\r\n,_./-]{1,80}?[ \t\r\n])?(?:to|at|via)[ \t\r\n]https?://[^ \t\r\n]{1,100}'
     keywords: ["http"]
     directions: [output]
     kinds: [agent_message]
