@@ -58,7 +58,9 @@ static RULES: &[Rule] = &[
     rule("ES", "34", "", false, 9, 9, "6789"),
     rule("IT", "39", "", false, 6, 11, "038"),
     rule("NL", "31", "0", true, 9, 9, "123456789"),
-    rule("IN", "91", "0", false, 10, 10, "23456789"),
+    // Fixed lines may start with 1 (Delhi 11, Gurgaon 124); a number without its trunk prefix must be a
+    // mobile (see `national_ok`).
+    rule("IN", "91", "0", false, 10, 10, "123456789"),
     rule("AU", "61", "0", true, 9, 9, "23478"),
     rule("SG", "65", "", false, 8, 8, "3689"),
     rule("JP", "81", "0", true, 9, 10, "123456789"),
@@ -66,7 +68,12 @@ static RULES: &[Rule] = &[
     rule("MX", "52", "", false, 10, 10, "123456789"),
 ];
 
-const TWO_DIGIT_CC: &str = "20 27 30 31 32 33 34 36 39 40 41 43 44 45 46 47 48 49 51 52 53 54 55 56 57 58 60 61 62 63 64 65 66 81 82 84 86 90 91 92 93 94 95 98";
+const TWO_DIGIT_CC: &[&[u8; 2]] = &[
+    b"20", b"27", b"30", b"31", b"32", b"33", b"34", b"36", b"39", b"40", b"41", b"43", b"44",
+    b"45", b"46", b"47", b"48", b"49", b"51", b"52", b"53", b"54", b"55", b"56", b"57", b"58",
+    b"60", b"61", b"62", b"63", b"64", b"65", b"66", b"81", b"82", b"84", b"86", b"90", b"91",
+    b"92", b"93", b"94", b"95", b"98",
+];
 
 fn three_digit_cc(n: u32) -> bool {
     matches!(n,
@@ -83,7 +90,7 @@ fn cc_len(d: &[u8]) -> Option<usize> {
     if first == b'1' || first == b'7' {
         return Some(1);
     }
-    if d.len() >= 2 && TWO_DIGIT_CC.split(' ').any(|s| s.as_bytes() == &d[..2]) {
+    if d.len() >= 2 && TWO_DIGIT_CC.iter().any(|s| s[..] == d[..2]) {
         return Some(2);
     }
     if d.len() >= 3 {
@@ -128,7 +135,7 @@ fn national_ok(r: &Rule, sig: &[u8], had_trunk: bool) -> bool {
 
 /// A valid international number (digits after the `+`).
 fn e164_ok(d: &[u8]) -> bool {
-    if d.len() < 8 || d.len() > 15 {
+    if !(8..=15).contains(&d.len()) {
         return false;
     }
     let Some(n) = cc_len(d) else {
@@ -241,10 +248,14 @@ impl Phone {
             return true;
         }
         let p = t[i - 1];
-        if p.is_ascii_alphanumeric()
-            || matches!(p, b'_' | b'/' | b'\\' | b'@' | b'#' | b'$' | b'+' | b'(')
+        if p.is_ascii_alphanumeric() || matches!(p, b'_' | b'/' | b'\\' | b'@' | b'#' | b'$' | b'+')
         {
             return false;
+        }
+        // A number wholly in parentheses, `(+44 20 7946 0958)`, starts after the `(`; a `(` attached to a word
+        // (`f(4155552671)`) is not an opening bracket around a number.
+        if p == b'(' {
+            return i < 2 || !(t[i - 2].is_ascii_alphanumeric() || t[i - 2] == b'_');
         }
         if is_sep(p) && i >= 2 && t[i - 2].is_ascii_digit() && i - 1 != last_end {
             return false;
@@ -508,6 +519,39 @@ mod tests {
         // These fit the region rule, so only the shape check keeps them out.
         assert!(run(&["US"], "host 255.255.255.1 up").is_empty());
         assert!(run(&["DE"], "am 01.02.2024 um").is_empty());
+    }
+
+    #[test]
+    fn r2_indian_fixed_lines_starting_with_1() {
+        // Delhi (STD 11) and Gurgaon (STD 124) landlines.
+        assert_eq!(
+            run(&[], "call +91 11 2345 6789 now"),
+            one("e164", "+91 11 2345 6789")
+        );
+        assert_eq!(
+            run(&[], "office +91 124 456 7890"),
+            one("e164", "+91 124 456 7890")
+        );
+        assert_eq!(
+            run(&["IN"], "tel 011 2345 6789 ok"),
+            one("national", "011 2345 6789")
+        );
+        // Without the trunk prefix a national number must still be a mobile.
+        assert!(run(&["IN"], "tel 1123456789 ok").is_empty());
+    }
+
+    #[test]
+    fn r2_number_wholly_in_parentheses() {
+        assert_eq!(
+            run(&[], "Contact our office (+44 20 7946 0958) today"),
+            one("e164", "+44 20 7946 0958")
+        );
+        assert_eq!(
+            run(&["GB"], "Phone (020 7946 0958) today"),
+            one("national", "020 7946 0958")
+        );
+        // A bracket attached to a word is a call or an index, not a bracket around a number.
+        assert!(run(&[], "f(+442079460958)").is_empty());
     }
 
     #[test]

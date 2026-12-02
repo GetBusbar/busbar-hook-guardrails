@@ -3,8 +3,8 @@ id: content.keywords
 version: 1
 title: Keyword lists
 description: >
-  Flags words and phrases from the operator's own lists (`params.content.keywords.lists`, a map of list id to
-  words), and optionally from a bundled English toxicity starter list (`params.content.keywords.starter: true`).
+  Flags words and phrases from the operator's own lists (`params."content.keywords".lists`, a map of list id to
+  words), and optionally from a bundled English toxicity starter list (`params."content.keywords".starter: true`).
   Matching is whole-word and case-insensitive. The guardrail only acts on configured lists: without any it
   finds nothing.
 applies_to:
@@ -33,6 +33,6 @@ guarantee: >
   A phrase matches only with the same single spaces. Not detected: misspellings, leetspeak, inserted
   punctuation or spacing, other languages than the lists cover, or meaning (a listed word is flagged whatever
   its context). The starter list is English only (Shutterstock's LDNOOBW list, CC-BY-4.0) and is a coarse
-  filter that flags some harmless uses; it is off unless params.starter is true. Detected but not masked when
+  filter that flags some harmless uses; it is off unless `params."content.keywords".starter` is true. Detected but not masked when
   split across streamed deltas beyond the stream holdback. Cannot mask history that is not new, so a block
   there is downgraded to a mask.
