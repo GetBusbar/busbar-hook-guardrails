@@ -540,6 +540,7 @@ mod tests {
             path: "/",
             history: false,
             decoded: text,
+            continued: false,
         };
         let mut out = Vec::new();
         inst().scan(text, &cx, &mut out);

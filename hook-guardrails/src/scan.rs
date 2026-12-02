@@ -50,7 +50,8 @@ pub struct ModuleError {
 }
 
 /// Scan one stream. Module panics are reported, not propagated. Returns `false` when `deadline` passed before
-/// the scan finished (it is checked before each variant's regex and each module).
+/// the scan finished (it is checked before each variant's regex and each module). `continued`: the stream may
+/// start mid-response (see `ScanCx::continued`).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_stream(
     c: &Compiled,
@@ -59,6 +60,7 @@ pub fn scan_stream(
     direction: Direction,
     path: &str,
     deadline: Option<Instant>,
+    continued: bool,
     scratch: &mut Scratch,
     out: &mut Vec<Finding>,
     errors: &mut Vec<ModuleError>,
@@ -164,6 +166,7 @@ pub fn scan_stream(
         path,
         history: !st.new,
         decoded: &st.text,
+        continued,
     };
     for cm in &c.modules {
         if cm.kinds & kbit == 0 {
@@ -407,6 +410,7 @@ mod tests {
             Direction::Send,
             "/",
             past,
+            false,
             &mut s,
             &mut out,
             &mut errs
@@ -418,6 +422,7 @@ mod tests {
             Direction::Send,
             "/",
             None,
+            false,
             &mut s,
             &mut out,
             &mut errs

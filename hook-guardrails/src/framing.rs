@@ -22,6 +22,8 @@
 //! AWS event-stream frames carry their own length and two CRC32s, so after a rewrite every edited frame is
 //! rebuilt ([`rebuild_event_stream`]): new total length, prelude CRC and message CRC.
 
+use crate::rewrite::Edit;
+
 /// A body's framing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
@@ -236,14 +238,14 @@ pub struct Unframeable;
 pub fn rebuild_event_stream(
     buf: &[u8],
     from: usize,
-    edits: &[(usize, usize, Vec<u8>)],
+    edits: &[Edit],
 ) -> Result<Vec<u8>, Unframeable> {
     let mut out = Vec::with_capacity(buf.len() - from);
     let mut pos = from;
     let mut ei = 0;
     // Bytes before the first whole frame.
     let first = first_frame(buf, from).unwrap_or(buf.len());
-    if edits.iter().any(|e| e.0 < first) {
+    if edits.iter().any(|e| e.start < first) {
         return Err(Unframeable);
     }
     out.extend_from_slice(&buf[pos..first]);
@@ -251,7 +253,7 @@ pub fn rebuild_event_stream(
     while pos < buf.len() {
         let Some((s, e)) = frame_at(buf, pos) else {
             // A trailing partial frame: copy it unchanged; it must not be edited.
-            if edits[ei..].iter().any(|x| x.0 >= pos) {
+            if edits[ei..].iter().any(|x| x.start >= pos) {
                 return Err(Unframeable);
             }
             out.extend_from_slice(&buf[pos..]);
@@ -261,24 +263,26 @@ pub fn rebuild_event_stream(
             u32::from_be_bytes(buf[s + 4..s + 8].try_into().map_err(|_| Unframeable)?) as usize;
         let body_start = s + 12 + headers;
         let body_end = e - 4;
-        let mine: Vec<&(usize, usize, Vec<u8>)> =
-            edits[ei..].iter().take_while(|x| x.0 < e).collect();
+        let mine: Vec<&Edit> = edits[ei..].iter().take_while(|x| x.start < e).collect();
         ei += mine.len();
         if mine.is_empty() {
             out.extend_from_slice(&buf[s..e]);
             pos = e;
             continue;
         }
-        if mine.iter().any(|x| x.0 < body_start || x.1 > body_end) {
+        if mine
+            .iter()
+            .any(|x| x.start < body_start || x.end > body_end)
+        {
             return Err(Unframeable);
         }
         let mut frame = Vec::with_capacity(e - s + 64);
         frame.extend_from_slice(&buf[s..body_start]);
         let mut p = body_start;
-        for (a, b, with) in mine {
-            frame.extend_from_slice(&buf[p..*a]);
-            frame.extend_from_slice(with);
-            p = *b;
+        for x in mine {
+            frame.extend_from_slice(&buf[p..x.start]);
+            frame.extend_from_slice(&x.with);
+            p = x.end;
         }
         frame.extend_from_slice(&buf[p..body_end]);
         let total = frame.len() + 4;
@@ -297,6 +301,14 @@ pub fn rebuild_event_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit(start: usize, end: usize, with: &[u8]) -> Edit {
+        Edit {
+            start,
+            end,
+            with: with.to_vec(),
+        }
+    }
 
     fn frame(payload: &[u8]) -> Vec<u8> {
         let total = (16 + payload.len()) as u32;
@@ -323,8 +335,7 @@ mod tests {
         let b = frame(br#"{"t":"ok"}"#);
         let buf = [a.clone(), b.clone()].concat();
         let s = 12 + br#"{"t":"card "#.len();
-        let out =
-            rebuild_event_stream(&buf, 0, &[(s, s + 16, b"[CARD]".to_vec())]).expect("rebuild");
+        let out = rebuild_event_stream(&buf, 0, &[edit(s, s + 16, b"[CARD]")]).expect("rebuild");
         let want = [frame(br#"{"t":"card [CARD]"}"#), b].concat();
         assert_eq!(out, want);
     }
@@ -334,7 +345,7 @@ mod tests {
         let a = frame(br#"{"t":"x"}"#);
         let cut = &a[..a.len() - 3];
         assert_eq!(
-            rebuild_event_stream(cut, 0, &[(13, 14, b"y".to_vec())]),
+            rebuild_event_stream(cut, 0, &[edit(13, 14, b"y")]),
             Err(Unframeable)
         );
     }

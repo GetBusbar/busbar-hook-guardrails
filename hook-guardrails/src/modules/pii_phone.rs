@@ -416,6 +416,7 @@ mod tests {
             path: "/",
             history: false,
             decoded: text.as_bytes(),
+            continued: false,
         };
         let mut out = Vec::new();
         m.scan(text.as_bytes(), &cx, &mut out);

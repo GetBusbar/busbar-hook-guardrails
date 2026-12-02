@@ -87,7 +87,7 @@ impl ModuleInstance for Size {
             });
         };
         if let Some(max) = self.max_body_bytes {
-            if cx.bytes.len() as u64 > max {
+            if cx.window().len() as u64 > max {
                 hit("body-bytes");
             }
         }
@@ -162,6 +162,7 @@ mod tests {
         let body = vec![b'x'; body_len];
         let cx = CallCx {
             bytes: &body,
+            prefix_len: 0,
             direction: Direction::Send,
             path: "/v1/chat/completions",
             content_type: "application/json",

@@ -20,7 +20,7 @@
 
 use serde_json::Value;
 
-use super::{CallCx, ModFinding, ModuleInstance, OpenCx};
+use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx};
 
 /// The module name used by `module:` in the definition.
 pub const NAME: &str = "content_params_limit";
@@ -123,70 +123,11 @@ fn number(v: &Value) -> Option<f64> {
     }
 }
 
-/// serde_json errors on JSON that the grammar allows (RFC 8259 leaves number range and lone surrogates to the
-/// implementation) or that common lenient parsers accept (`NaN`, `Infinity`, `-Infinity`, raw control
-/// characters, invalid UTF-8, a trailing comma): a provider may still read the request.
-const LENIENT: [&str; 8] = [
-    "number out of range",
-    "lone leading surrogate",
-    "unexpected end of hex escape",
-    "invalid unicode code point",
-    "control character",
-    "expected value",
-    "invalid number",
-    "trailing comma",
-];
-
 /// serde_json refused a document that is JSON this module could not read: valid JSON nested deeper than its
-/// recursion limit, or a document that starts like JSON and fails only on what other parsers accept. serde_json
-/// stops at the recursion limit before reading the rest, so the document must also be one balanced array or
-/// object: text that merely starts with many `[` or `{` is not JSON.
+/// recursion limit (one balanced array or object: text that merely starts with many `[` or `{` is not JSON), or
+/// a document that starts like JSON and fails only on what other parsers accept.
 fn unreadable(e: &serde_json::Error, doc: &[u8]) -> bool {
-    let msg = e.to_string();
-    if msg.starts_with("recursion limit exceeded") {
-        return balanced(doc);
-    }
-    !e.is_eof()
-        && matches!(doc.trim_ascii_start().first(), Some(b'{' | b'['))
-        && LENIENT.iter().any(|p| msg.starts_with(p))
-}
-
-/// Is `doc` one JSON array or object whose brackets balance (strings skipped), with only whitespace around it?
-fn balanced(doc: &[u8]) -> bool {
-    let b = doc.trim_ascii();
-    if !matches!(b.first(), Some(b'[' | b'{')) {
-        return false;
-    }
-    let mut stack: Vec<u8> = Vec::new();
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, &c) in b.iter().enumerate() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match c {
-            b'"' => in_str = true,
-            b'[' => stack.push(b']'),
-            b'{' => stack.push(b'}'),
-            b']' | b'}' => {
-                if stack.pop() != Some(c) {
-                    return false;
-                }
-                if stack.is_empty() {
-                    return i + 1 == b.len();
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    json_fail(e, doc, true, true) == JsonFail::Unread
 }
 
 fn name_list(g: &str, v: &Value) -> Result<Vec<Param>, String> {
@@ -287,16 +228,18 @@ impl ModuleInstance for ParamsLimit {
         if self.max.is_empty() && self.deny.is_empty() {
             return;
         }
-        let (over, denied) = match serde_json::from_slice::<Value>(cx.bytes) {
+        // The window alone: released context ahead of it was checked with its own window.
+        let body = cx.window();
+        let (over, denied) = match serde_json::from_slice::<Value>(body) {
             Ok(v) => self.check_value(&v),
             Err(e) => {
                 // Content that could not be screened: JSON this module could not read (nested too deeply, or
                 // refused by serde_json although other parsers accept it), or JSON Lines past the line cap.
-                let mut unscreened = unreadable(&e, cx.bytes);
+                let mut unscreened = unreadable(&e, body);
                 let (mut over, mut denied) = (false, false);
                 // Only lines that are JSON count toward the cap: a long non-JSON body is not JSON Lines.
                 let mut lines = 0usize;
-                for line in cx.bytes.split(|&b| b == b'\n') {
+                for line in body.split(|&b| b == b'\n') {
                     if line.iter().all(|b| b.is_ascii_whitespace()) {
                         continue;
                     }
@@ -355,6 +298,7 @@ mod tests {
         let parsed = Parsed::default();
         let ccx = CallCx {
             bytes: body.as_bytes(),
+            prefix_len: 0,
             direction: Direction::Send,
             path: "/v1/chat/completions",
             content_type: "application/json",
@@ -620,6 +564,10 @@ mod tests {
         // Balanced but too deep is still unscreenable valid JSON.
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         assert_eq!(run(p, &deep), ["over-max", "denied-param"]);
+        fn balanced(d: &[u8]) -> bool {
+            let b = d.trim_ascii();
+            super::super::value_end(b) == Some(b.len())
+        }
         assert!(balanced(br#"{"a":"]}{[","b":[[{}]]}"#));
         assert!(!balanced(b"[[]"));
         assert!(!balanced(b"[]]"));

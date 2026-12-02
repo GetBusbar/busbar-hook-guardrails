@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use jsonschema::Validator;
 use serde_json::Value;
 
-use super::{CallCx, ModFinding, ModuleInstance, OpenCx};
+use super::{recursion_limit, CallCx, ModFinding, ModuleInstance, OpenCx};
+use crate::framing::first_frame;
 use crate::types::Direction;
 
 /// The module name used by `module:` in the definition.
@@ -125,12 +126,6 @@ fn finding(variant: &str) -> ModFinding {
         confidence: 1.0,
         decoded: false,
     }
-}
-
-/// Whether `e` is serde_json's nesting limit: the document may be valid JSON that is too deep to read, so a
-/// call inside it cannot be checked.
-fn too_deep(e: &serde_json::Error) -> bool {
-    e.to_string().starts_with("recursion limit exceeded")
 }
 
 /// A streamed event that opens a call before its arguments arrive (Anthropic `content_block_start` with
@@ -293,19 +288,21 @@ fn be32(b: &[u8], i: usize) -> Option<usize> {
 }
 
 /// The payloads of the whole AWS event-stream frames in `b` (Bedrock ConverseStream): each frame is a prelude
-/// (total length, headers length, CRC), headers, the payload and a message CRC. Stops at the first frame that
-/// does not fit.
-fn event_stream_payloads(b: &[u8]) -> Vec<&[u8]> {
+/// (total length, headers length, CRC), headers, the payload and a message CRC. `b` may start mid-frame (a window,
+/// or `PRIOR_TAIL` ahead of one): reading starts at the first whole frame. A frame that ends within the released
+/// context (`b[..from]`) was read with an earlier window and is skipped.
+fn event_stream_payloads(b: &[u8], from: usize) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut i = 0usize;
-    while let (Some(total), Some(hl)) = (be32(b, i), be32(b, i + 4)) {
-        let Some(end) = i.checked_add(total) else {
+    while let Some(s) = first_frame(b, i) {
+        // `first_frame` checked the prelude: total >= 16, headers <= total - 16, and the frame fits in `b`.
+        let (Some(total), Some(hl)) = (be32(b, s), be32(b, s + 4)) else {
             break;
         };
-        if total < 16 || end > b.len() || hl > total - 16 {
-            break;
+        let end = s + total;
+        if end > from {
+            out.push(&b[s + 12 + hl..end - 4]);
         }
-        out.push(&b[i + 12 + hl..end - 4]);
         i = end;
     }
     out
@@ -320,10 +317,10 @@ impl ModuleInstance for Instance {
             .starts_with("application/vnd.amazon.eventstream")
         {
             // Binary frames: each payload is one JSON event (`contentBlockStart` names the call).
-            for payload in event_stream_payloads(cx.bytes) {
+            for payload in event_stream_payloads(cx.bytes, cx.prefix_len) {
                 match serde_json::from_slice::<Value>(payload) {
                     Ok(v) => self.event(&v, cx.direction, out),
-                    Err(e) if too_deep(&e) => {
+                    Err(e) if recursion_limit(&e) => {
                         out.push(finding("args-invalid"));
                         return;
                     }
@@ -335,25 +332,35 @@ impl ModuleInstance for Instance {
             }
             return;
         }
-        match serde_json::from_slice::<Value>(cx.bytes) {
-            Ok(v) => {
-                self.event(&v, cx.direction, out);
-                return;
+        // Released context ahead of the window means a resynced stream, never one document.
+        if cx.prefix_len == 0 {
+            match serde_json::from_slice::<Value>(cx.bytes) {
+                Ok(v) => {
+                    self.event(&v, cx.direction, out);
+                    return;
+                }
+                // Too deeply nested to read: a call inside cannot be checked, so the gate does not pass it.
+                Err(e) if recursion_limit(&e) => {
+                    out.push(finding("args-invalid"));
+                    return;
+                }
+                Err(_) => {}
             }
-            // Too deeply nested to read: a call inside cannot be checked, so the gate does not pass it.
-            Err(e) if too_deep(&e) => {
-                out.push(finding("args-invalid"));
-                return;
-            }
-            Err(_) => {}
         }
-        // SSE or NDJSON: each line (after an optional `data:` prefix) that is a JSON document.
+        // SSE or NDJSON: each line (after an optional `data:` prefix) that is a JSON document. A line that ends within
+        // the released context was read with an earlier window; one straddling the window start is read whole.
+        let mut at = 0usize;
         for line in cx.bytes.split(|&b| b == b'\n') {
+            let end = at + line.len();
+            at = end + 1;
+            if end <= cx.prefix_len {
+                continue;
+            }
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let line = line.strip_prefix(b"data:").unwrap_or(line);
             match serde_json::from_slice::<Value>(line) {
                 Ok(v) => self.event(&v, cx.direction, out),
-                Err(e) if too_deep(&e) => {
+                Err(e) if recursion_limit(&e) => {
                     out.push(finding("args-invalid"));
                     break;
                 }
@@ -404,6 +411,7 @@ mod tests {
         let parsed = Parsed::default();
         let cx = CallCx {
             bytes,
+            prefix_len: 0,
             direction: dir,
             path: "/v1/x",
             content_type: "application/json",
@@ -609,7 +617,7 @@ mod tests {
         assert_eq!(run(&*block, Direction::Output, &start), ["unknown-tool"]);
     }
 
-    /// One AWS event-stream frame (CRCs are not checked, so they are zero here).
+    /// One AWS event-stream frame, with both CRCs.
     fn frame(event: &str, payload: &str) -> Vec<u8> {
         let mut headers = vec![11u8];
         headers.extend_from_slice(b":event-type");
@@ -620,10 +628,12 @@ mod tests {
         let mut f = Vec::new();
         f.extend_from_slice(&(total as u32).to_be_bytes());
         f.extend_from_slice(&(headers.len() as u32).to_be_bytes());
-        f.extend_from_slice(&[0; 4]);
+        let pc = crate::framing::crc32(&f);
+        f.extend_from_slice(&pc.to_be_bytes());
         f.extend_from_slice(&headers);
         f.extend_from_slice(payload.as_bytes());
-        f.extend_from_slice(&[0; 4]);
+        let mc = crate::framing::crc32(&f);
+        f.extend_from_slice(&mc.to_be_bytes());
         f
     }
 
@@ -631,6 +641,7 @@ mod tests {
         let parsed = Parsed::default();
         let cx = CallCx {
             bytes,
+            prefix_len: 0,
             direction: Direction::Output,
             path: "/model/m/converse-stream",
             content_type: "application/vnd.amazon.eventstream",
@@ -640,6 +651,34 @@ mod tests {
         let mut out = Vec::new();
         m.check_call(&cx, &mut out);
         out.into_iter().map(|f| f.variant).collect()
+    }
+
+    #[test]
+    fn r2x_released_context_is_not_reread() {
+        let block = inst(params("block")).unwrap();
+        let first = "data: {\"type\":\"tool_use\",\"name\":\"rm_rf\",\"input\":{}}\n\n";
+        let body = format!(
+            "{first}data: {{\"type\":\"tool_use\",\"name\":\"get_weather\",\"input\":{{\"city\":\"x\"}}}}\n\n"
+        );
+        let screen = |prefix_len: usize| {
+            let parsed = Parsed::default();
+            let cx = CallCx {
+                bytes: body.as_bytes(),
+                prefix_len,
+                direction: Direction::Output,
+                path: "/v1/messages",
+                content_type: "text/event-stream",
+                parsed: &parsed,
+                is_final: true,
+            };
+            let mut out = Vec::new();
+            block.check_call(&cx, &mut out);
+            out.into_iter().map(|f| f.variant).collect::<Vec<_>>()
+        };
+        // An event straddling the window start is read whole.
+        assert_eq!(screen(10), ["unknown-tool"]);
+        // One wholly in the released context was read with its own window.
+        assert!(screen(first.len()).is_empty());
     }
 
     #[test]
