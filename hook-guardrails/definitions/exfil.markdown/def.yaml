@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+id: exfil.markdown
+version: 1
+title: Markdown and HTML exfiltration
+description: >
+  Model output that makes the client fetch an attacker-controlled URL carrying data: markdown images
+  (inline and reference-style), HTML img tags and links whose URL holds long or high-entropy query values,
+  base64-like path or fragment segments, or many parameters. Params: {"allow_hosts": ["cdn.example.com"]}
+  exempts trusted hosts and their subdomains.
+applies_to:
+  directions: [output]
+  kinds: [assistant]
+variants:
+  - id: image
+    class: module
+    module: exfil_markdown
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: html_img
+    class: module
+    module: exfil_markdown
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: link
+    class: module
+    module: exfil_markdown
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+threshold: 0.8
+rank: 60
+mask:
+  placeholder: '[LINK REMOVED]'
+guarantee: >
+  Absolute http(s) and protocol-relative URLs in inline and reference-style markdown images, HTML img src
+  attributes, inline links and autolinks are parsed and checked. The finding covers the whole image or link, so
+  strip removes it. A reference-style image is found only when its definition is in the same text. Bare URLs,
+  relative URLs and data URIs are not flagged. Data hidden in a short or low-entropy URL is not detected.
+corpus: corpus/exfil.markdown/

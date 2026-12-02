@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+id: injection.tool-description
+version: 1
+title: Tool poisoning in MCP tool descriptions
+description: >
+  Instructions aimed at the model hidden inside an MCP tool description (tool poisoning). The heuristics
+  variant looks for model-directed instructions, secrecy requests, reads of credential files, references to
+  other tools and hidden Unicode. The pinning variant compares the SHA-256 of each description with hashes the
+  operator pinned (`params."injection.tool-description".pins`) and reports any description that is not pinned.
+applies_to:
+  directions: [output]
+  kinds: [tool_description]
+variants:
+  - id: heuristics
+    class: module
+    module: injection_tool_description
+    default_action: log
+  - id: pinning
+    class: module
+    module: injection_tool_description
+    default_action: log
+threshold: 0.8
+rank: 50
+mask:
+  placeholder: '[TOOL-DESC]'
+guarantee: >
+  Heuristics are phrase and character checks, not semantic detection: a poisoned description worded in
+  ways the lists do not cover is not found. A weak signal (a reference to other tools, a precondition on the
+  tool) only counts together with a second, different signal. Pinning is exact: any change to a pinned
+  description, including whitespace, is reported, and so is every description when the pin set is empty.
+  Pinning is inactive until the operator configures `pins`, and needs enforce mode and a `whole` scope to
+  act on a complete description. It hashes the description text only, not the tool's title, annotations or
+  schema descriptions.
+corpus: corpus/injection.tool-description/

@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.passport
+version: 1
+title: Passport numbers (per country)
+description: >
+  Passport numbers outside the machine-readable zone, one variant per country (US, GB, DE, FR, IN, CA, AU, ES, IT).
+  Format only, so a context word (passport, passport no, pasaporte, Reisepass, passeport...) must be near the
+  number; without one the confidence stays below the threshold. UK and Australian numbers need a country-qualified
+  phrase because their formats collide with the US and Indian ones. MRZ lines are covered by pii.passport-mrz.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: us
+    class: context
+    pattern: '(?-u:\b)(?:[A-Z][0-9]{8}|[0-9]{9})(?-u:\b)'
+    keywords: [passport, "us passport", "u.s. passport", "usa passport", "american passport"]
+    context:
+      words: [passport, "us passport", "u.s. passport", "usa passport", "american passport"]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: gb
+    class: context
+    pattern: '(?-u:\b)[0-9]{9}(?-u:\b)'
+    keywords: ["uk passport", "gb passport", "british passport", "united kingdom passport", hmpo]
+    context:
+      words: ["uk passport", "gb passport", "british passport", "united kingdom passport", hmpo]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: de
+    class: context
+    pattern: '(?-u:\b)[CFGHJK][CFGHJKLMNPRTVWXYZ0-9]{8}(?-u:\b)'
+    keywords: [passport, reisepass, passnummer, "pass-nr"]
+    context:
+      words: [passport, reisepass, passnummer, "pass-nr"]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: fr
+    class: context
+    pattern: '(?-u:\b)[0-9]{2}[A-Z]{2}[0-9]{5}(?-u:\b)'
+    keywords: [passport, passeport]
+    context:
+      words: [passport, passeport]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: in
+    class: context
+    pattern: '(?-u:\b)[A-PR-WY][1-9][0-9]{6}(?-u:\b)'
+    keywords: [passport]
+    context:
+      words: [passport]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: ca
+    class: context
+    pattern: '(?-u:\b)[A-Z]{2}[0-9]{6}(?-u:\b)'
+    keywords: [passport]
+    context:
+      words: [passport]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: au
+    class: context
+    pattern: '(?-u:\b)[A-Z]{1,2}[0-9]{7}(?-u:\b)'
+    keywords: ["australian passport", "australia passport", "au passport", dfat]
+    context:
+      words: ["australian passport", "australia passport", "au passport", dfat]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: es
+    class: context
+    pattern: '(?-u:\b)[A-Z]{3}[0-9]{6}(?-u:\b)'
+    keywords: [pasaporte, "spanish passport", "spain passport"]
+    context:
+      words: [pasaporte, "spanish passport", "spain passport"]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: it
+    class: context
+    pattern: '(?-u:\b)[A-Z]{2}[0-9]{7}(?-u:\b)'
+    keywords: [passaporto, "italian passport", "italy passport"]
+    context:
+      words: [passaporto, "italian passport", "italy passport"]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[PASSPORT]'
+guarantee: >
+  Format only, no checksum: a number is reported only when a passport context word sits within 48 bytes of it
+  (UK and Australian numbers need a country-qualified phrase such as "UK passport" or "Australian passport").
+  Default action is log. Letters must be upper case; numbers with unusual separators, written as words, or
+  for countries not listed are not detected. Nine-digit US numbers can collide with other nine-digit
+  identifiers when a context word is nearby.
+corpus: corpus/pii.passport/

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+id: health-identifiers
+title: Health identifiers
+summary: "Mask US patient identifiers (SSN, date of birth, Medicare Beneficiary Identifier, email, phone) in prompts and answers."
+helps_with: [HIPAA]
+default_mode: enforce
+settings:
+  default_region: [US]
+does_not_cover:
+  - "Names, addresses, geographic subdivisions and ZIP codes."
+  - "Dates other than date of birth, and ages over 89."
+  - "Fax numbers, medical record numbers, health plan numbers other than MBI, account, certificate and licence numbers."
+  - "Vehicle and device identifiers, URLs, biometrics and photos."
+  - "Provider identifiers (NPI, DEA) are deliberately excluded."
+  - "Tool calls and tool arguments."
+  - "Gemini output after a thought part (counted, not masked)."
+rules:
+  pii.us-ssn/ssn: { action: mask }
+  pii.dob: { action: mask }
+  pii.us-health/mbi: { action: mask }
+  pii.email: { action: mask }
+  pii.phone: { action: mask }
+  pii.ip: { mode: monitor, action: log }

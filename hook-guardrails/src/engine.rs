@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The engine: one [`Guardrails`] per instance, one [`Guardrails::screen`] per send or output call.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use crate::adapters::{self, Cx, Parsed};
+use crate::compile::{compile, Compiled};
+use crate::def::{Definition, PackDef};
+use crate::framing::Framing;
+use crate::modules::CallCx;
+use crate::registry;
+use crate::rewrite::{self, Edits, Op};
+use crate::scan::{scan_stream, Finding, ModuleError, Scratch as ScanScratch};
+use crate::settings::{BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding};
+use crate::types::{Action, Direction, Grant, Mode, Role, SpanKind};
+use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreened, Verdict};
+
+/// One call's input: the wire bytes and core's facts (DESIGN §2.2).
+#[derive(Clone, Copy, Debug)]
+pub struct Input<'a> {
+    /// The content (x).
+    pub bytes: &'a [u8],
+    /// `send` or `output`.
+    pub direction: Direction,
+    /// Gate (inline) or tap (copy after release).
+    pub role: Role,
+    /// `S_GRANT`.
+    pub grant: Grant,
+    /// `S_WIRE_FORMAT`.
+    pub wire_format: &'a str,
+    /// `S_CONTENT_TYPE`.
+    pub content_type: &'a str,
+    /// The request path.
+    pub path: &'a str,
+    /// `PRIOR_TAIL`: bytes already released in this unit (read-only).
+    pub prior_tail: &'a [u8],
+    /// `S_RELEASE_LEN`: where the held-back tail begins (`None`: no holdback).
+    pub release_len: Option<usize>,
+    /// `S_FINAL`.
+    pub is_final: bool,
+    /// From `S_DEADLINE_MS`.
+    pub deadline: Option<Instant>,
+}
+
+/// Reusable per-worker buffers.
+#[derive(Default)]
+pub struct Scratch {
+    scan: ScanScratch,
+    findings: Vec<Finding>,
+    errors: Vec<ModuleError>,
+    buf: Vec<u8>,
+}
+
+/// An opened instance.
+pub struct Guardrails {
+    defs: &'static [Definition],
+    settings: Settings,
+    pack: Option<PackDef>,
+    scope: Scope,
+    compiled: [OnceLock<Result<Compiled, String>>; 4],
+}
+
+fn slot(role: Role, dir: Direction) -> usize {
+    match (role, dir) {
+        (Role::Gate, Direction::Send) => 0,
+        (Role::Gate, Direction::Output) => 1,
+        (Role::Tap, Direction::Send) => 2,
+        (Role::Tap, Direction::Output) => 3,
+    }
+}
+
+impl Guardrails {
+    /// Open from the settings document. Every pattern, validator and module named is compiled here, so a bad
+    /// setting fails at open, never on traffic.
+    pub fn open(settings_json: &[u8]) -> Result<Guardrails, String> {
+        let settings: Settings =
+            serde_json::from_slice(settings_json).map_err(|e| format!("settings: {e}"))?;
+        let cat = registry::catalogue()?;
+        let pack = match &settings.pack {
+            None => None,
+            Some(id) => Some(
+                cat.packs
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .cloned()
+                    .ok_or_else(|| format!("settings: unknown pack {id}"))?,
+            ),
+        };
+        let scope = Scope::resolve(&settings.scope, pack.as_ref().map(|p| &p.settings));
+        let g = Guardrails {
+            defs: &cat.definitions,
+            settings,
+            pack,
+            scope,
+            compiled: Default::default(),
+        };
+        // Taps compile a superset of gates' patterns: compiling them validates everything.
+        for dir in [Direction::Send, Direction::Output] {
+            g.compiled_for(Role::Tap, dir).map_err(Clone::clone)?;
+        }
+        Ok(g)
+    }
+
+    fn compiled_for(&self, role: Role, dir: Direction) -> Result<&Compiled, &String> {
+        self.compiled[slot(role, dir)]
+            .get_or_init(|| {
+                compile(
+                    self.defs,
+                    &self.settings,
+                    self.pack.as_ref(),
+                    &self.scope,
+                    role,
+                    dir,
+                )
+            })
+            .as_ref()
+    }
+
+    /// Resolved scope settings.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    /// Screen one call.
+    pub fn screen(&self, input: &Input<'_>, scratch: &mut Scratch) -> Verdict {
+        let mut counts = Vec::new();
+        let decision = match self.compiled_for(input.role, input.direction) {
+            Ok(c) => self.screen_with(c, input, scratch, &mut counts),
+            Err(_) => Decision::Fail(FailReason::Malformed),
+        };
+        let decision = match (input.role, decision) {
+            // A tap never changes traffic.
+            (Role::Tap, _) => Decision::Abstain,
+            (Role::Gate, d) => d,
+        };
+        Verdict { decision, counts }
+    }
+
+    fn screen_with(
+        &self,
+        c: &Compiled,
+        input: &Input<'_>,
+        scratch: &mut Scratch,
+        counts: &mut Vec<Count>,
+    ) -> Decision {
+        let dir = input.direction;
+        let gate = input.role == Role::Gate;
+        let count = |counts: &mut Vec<Count>, metric: Metric, g: Option<&Arc<str>>| {
+            counts.push(Count {
+                metric,
+                guardrail: g.cloned(),
+                direction: dir,
+            })
+        };
+        let refuse_logprobs = gate && dir == Direction::Send && self.scope.refuse_logprobs;
+        if c.is_empty() && !refuse_logprobs {
+            return Decision::Abstain;
+        }
+        if input.bytes.is_empty() {
+            return Decision::Abstain;
+        }
+
+        // Adapter.
+        let adapter = match adapters::for_format(input.wire_format) {
+            Some(a) => a,
+            None => {
+                if is_textual(input.content_type) {
+                    count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
+                    return if gate {
+                        Decision::Reject(RejectReason::UnknownFormat)
+                    } else {
+                        Decision::Abstain
+                    };
+                }
+                count(counts, Metric::Unscreened(Unscreened::Binary), None);
+                return if gate && self.scope.opaque == Opaque::Reject {
+                    Decision::Reject(RejectReason::Opaque)
+                } else {
+                    Decision::Abstain
+                };
+            }
+        };
+
+        // Parse buffer: for SSE, the released start of the current event is prepended as read-only context.
+        let probe = Cx {
+            direction: dir,
+            path: input.path,
+            content_type: input.content_type,
+            prefix_len: 0,
+            continued: !input.prior_tail.is_empty(),
+            is_final: input.is_final,
+        };
+        let framing = Framing::detect(
+            input.content_type,
+            input.path,
+            input.bytes,
+            input.prior_tail,
+        );
+        let (buf, prefix_len): (&[u8], usize) = if framing.resyncs() && !input.prior_tail.is_empty()
+        {
+            let r = framing.resync_point(input.prior_tail);
+            let pre = &input.prior_tail[r..];
+            scratch.buf.clear();
+            scratch.buf.extend_from_slice(pre);
+            scratch.buf.extend_from_slice(input.bytes);
+            (&scratch.buf, pre.len())
+        } else {
+            (input.bytes, 0)
+        };
+        let cx = Cx {
+            prefix_len,
+            ..probe
+        };
+        let mut parsed = Parsed::default();
+        let mid_document = !framing.resyncs() && !input.prior_tail.is_empty();
+        if mid_document {
+            // A JSON document continued from the previous window can't be followed structurally: scan raw.
+            let kind = match dir {
+                Direction::Send => SpanKind::User,
+                Direction::Output => SpanKind::Assistant,
+            };
+            parsed
+                .streams
+                .push(adapters::text::raw_stream(buf, kind, !input.is_final));
+            parsed.degraded = true;
+            count(counts, Metric::Unscreened(Unscreened::Degraded), None);
+        } else if adapter.parse(buf, &cx, &mut parsed).is_err() {
+            count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
+            return if gate {
+                Decision::Fail(FailReason::Malformed)
+            } else {
+                Decision::Abstain
+            };
+        }
+
+        if refuse_logprobs && parsed.wants_logprobs {
+            return Decision::Reject(RejectReason::Logprobs);
+        }
+        for _ in 0..parsed.opaque_parts {
+            count(counts, Metric::Unscreened(Unscreened::Binary), None);
+        }
+        if gate && parsed.opaque_parts > 0 && self.scope.opaque == Opaque::Reject {
+            return Decision::Reject(RejectReason::Opaque);
+        }
+
+        // Scan.
+        scratch.findings.clear();
+        scratch.errors.clear();
+        for st in parsed.streams.iter_mut() {
+            st.normalise();
+        }
+        for (si, st) in parsed.streams.iter().enumerate() {
+            if let Some(d) = input.deadline {
+                if Instant::now() >= d {
+                    if gate {
+                        return Decision::Fail(FailReason::Deadline);
+                    }
+                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                    return Decision::Abstain;
+                }
+            }
+            scan_stream(
+                c,
+                st,
+                si as u32,
+                dir,
+                input.path,
+                &mut scratch.scan,
+                &mut scratch.findings,
+                &mut scratch.errors,
+            );
+        }
+        // Whole-call module checks (size, parameter limits).
+        let mut whole: Vec<(u32, Arc<str>)> = Vec::new();
+        {
+            let ccx = CallCx {
+                bytes: input.bytes,
+                direction: dir,
+                path: input.path,
+                content_type: input.content_type,
+                parsed: &parsed,
+                is_final: input.is_final,
+            };
+            for cm in &c.modules {
+                let mut out = Vec::new();
+                let r = catch_unwind(AssertUnwindSafe(|| cm.instance.check_call(&ccx, &mut out)));
+                if r.is_err() {
+                    scratch.errors.push(ModuleError {
+                        gid: cm.gid.clone(),
+                    });
+                    continue;
+                }
+                for f in out {
+                    if let Some(&(_, vi)) = cm.variants.iter().find(|(id, _)| **id == *f.variant) {
+                        whole.push((vi, cm.gid.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(e) = scratch.errors.first() {
+            if gate {
+                return Decision::Fail(FailReason::Module(e.gid.clone()));
+            }
+            for e in &scratch.errors {
+                count(
+                    counts,
+                    Metric::Unscreened(Unscreened::ModuleError),
+                    Some(&e.gid),
+                );
+            }
+        }
+
+        // Whole-call findings: no range to edit, so any enforcing action blocks. They belong to no single
+        // kind: the strongest action across the variant's kinds applies.
+        for (vi, gid) in &whole {
+            let v = &c.variants[*vi as usize];
+            let (mode, action) = v
+                .resolved
+                .per_kind
+                .iter()
+                .copied()
+                .max_by_key(|(m, a)| (*a, *m == Mode::Enforce))
+                .unwrap_or((Mode::Monitor, Action::Off));
+            count(counts, Metric::Detected, Some(gid));
+            match (mode, action) {
+                (Mode::Enforce, a) if a.enforcing() => {
+                    count(counts, Metric::Blocked, Some(gid));
+                    if gate {
+                        return Decision::Reject(RejectReason::Blocked(gid.clone()));
+                    }
+                }
+                (_, a) => count_soft(counts, dir, mode, a, gid),
+            }
+        }
+
+        // Group overlapping findings per stream, in decoded coordinates.
+        let mut groups: Vec<Group> = Vec::new();
+        {
+            let f = &mut scratch.findings;
+            for x in f.iter_mut() {
+                let st = &parsed.streams[x.stream as usize];
+                if !x.decoded {
+                    let (a, b) = st.to_decoded(x.start, x.end);
+                    x.start = a;
+                    x.end = b;
+                    x.decoded = true;
+                }
+            }
+            f.sort_by_key(|x| (x.stream, x.start, x.end));
+            for x in f.iter() {
+                match groups.last_mut() {
+                    Some(g) if g.stream == x.stream && x.start < g.end => {
+                        g.end = g.end.max(x.end);
+                        g.members.push(x.clone());
+                    }
+                    _ => groups.push(Group {
+                        stream: x.stream,
+                        start: x.start,
+                        end: x.end,
+                        members: vec![x.clone()],
+                    }),
+                }
+            }
+        }
+
+        let release_len = input.release_len.unwrap_or(input.bytes.len());
+        let holdback_follows = release_len < input.bytes.len() && !input.is_final;
+        let mut edits = Edits::default();
+
+        for g in &groups {
+            let st = &parsed.streams[g.stream as usize];
+            let kind = st.kind;
+            // Deferral: a match running into the end of a still-growing stream may be truncated; the holdback
+            // (gate) or the next tap window carries it whole.
+            let at_end = g.end >= st.text.len() && st.open;
+            let defer = at_end
+                && if gate {
+                    holdback_follows
+                } else {
+                    !input.is_final
+                };
+            if defer {
+                continue;
+            }
+            // Released context: entirely before the content → already handled; straddling → split.
+            let pieces = st.raw_pieces(g.start, g.end);
+            let first_raw = pieces.first().map_or(0, |p| p.1 as usize);
+            let last_raw = pieces.last().map_or(0, |p| p.2 as usize);
+            if last_raw <= prefix_len && prefix_len > 0 {
+                continue;
+            }
+            let straddles = first_raw < prefix_len;
+
+            // Label: highest confidence, then rank.
+            let label = g
+                .members
+                .iter()
+                .max_by(|a, b| {
+                    let (va, vb) = (&c.variants[a.var as usize], &c.variants[b.var as usize]);
+                    a.confidence
+                        .partial_cmp(&b.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(va.rank.cmp(&vb.rank))
+                })
+                .expect("group has members");
+            let lv = &c.variants[label.var as usize];
+            let gid = lv.gid.clone();
+
+            // Strongest enforcing action among enforce-mode members; monitor members only count.
+            let mut act: Option<(Action, u32)> = None;
+            for m in &g.members {
+                let v = &c.variants[m.var as usize];
+                let (mode, a) = v.resolved.per_kind[kind.idx()];
+                if mode == Mode::Enforce && a.enforcing() && act.is_none_or(|(x, _)| a > x) {
+                    act = Some((a, m.var));
+                }
+            }
+            count(counts, Metric::Detected, Some(&gid));
+
+            let Some((mut action, avar)) = act else {
+                // Nothing enforcing: count the label's soft outcome.
+                let (mode, a) = lv.resolved.per_kind[kind.idx()];
+                count_soft(counts, dir, mode, a, &gid);
+                continue;
+            };
+            let av = &c.variants[avar as usize];
+            let agid = av.gid.clone();
+
+            if !gate {
+                // Taps never act; an enforce-mode variant in a tap is counted as what it would do.
+                count(counts, would(action), Some(&agid));
+                continue;
+            }
+            if st.signed {
+                count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                if self.scope.signed_finding == SignedFinding::Block {
+                    return Decision::Reject(RejectReason::Signed(agid));
+                }
+                count(counts, Metric::Logged, Some(&agid));
+                continue;
+            }
+            if action == Action::Block
+                && dir == Direction::Send
+                && !st.new
+                && self.scope.block_scope == BlockScope::New
+            {
+                // History: a block would refuse every later turn; mask instead (GUARDRAILS §2).
+                action = Action::Mask;
+            }
+            if straddles {
+                count(
+                    counts,
+                    Metric::Unscreened(Unscreened::SplitUnmasked),
+                    Some(&agid),
+                );
+                if self.scope.split_finding == SplitFinding::Block {
+                    return Decision::Reject(RejectReason::Split(agid));
+                }
+            }
+            match action {
+                Action::Block => {
+                    count(counts, Metric::Blocked, Some(&agid));
+                    return Decision::Reject(RejectReason::Blocked(agid));
+                }
+                Action::Mask | Action::Strip => {
+                    if input.grant == Grant::Ro {
+                        return Decision::Fail(FailReason::Grant);
+                    }
+                    let op = if action == Action::Mask {
+                        Op::Mask(&av.mask)
+                    } else {
+                        Op::Strip
+                    };
+                    rewrite::add(
+                        &mut edits, buf, st, g.stream, g.start, g.end, op, prefix_len,
+                    );
+                    count(
+                        counts,
+                        if action == Action::Mask {
+                            Metric::Masked
+                        } else {
+                            Metric::Stripped
+                        },
+                        Some(&agid),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if edits.is_empty() {
+            return Decision::Abstain;
+        }
+        let list = rewrite::collect(prefix_len, edits, &parsed.streams);
+        if framing == Framing::EventStream {
+            // Edited frames carry new lengths and CRCs; an edit that can't be reframed fails closed.
+            let tuples: Vec<(usize, usize, Vec<u8>)> =
+                list.into_iter().map(|e| (e.start, e.end, e.with)).collect();
+            return match crate::framing::rebuild_event_stream(buf, prefix_len, &tuples) {
+                Ok(x) => Decision::Rewrite(x),
+                Err(_) => Decision::Fail(FailReason::Malformed),
+            };
+        }
+        Decision::Rewrite(rewrite::splice(buf, prefix_len, list))
+    }
+}
+
+struct Group {
+    stream: u32,
+    start: usize,
+    end: usize,
+    members: Vec<Finding>,
+}
+
+fn would(a: Action) -> Metric {
+    match a {
+        Action::Block => Metric::WouldBlock,
+        Action::Strip => Metric::WouldStrip,
+        _ => Metric::WouldMask,
+    }
+}
+
+fn count_soft(counts: &mut Vec<Count>, dir: Direction, mode: Mode, a: Action, gid: &Arc<str>) {
+    let metric = match (mode, a) {
+        (_, Action::Off) => return,
+        (_, Action::Log) => Metric::Logged,
+        (_, Action::Alert) => Metric::Alerted,
+        (Mode::Monitor, a) => would(a),
+        (Mode::Enforce, a) => would(a),
+    };
+    counts.push(Count {
+        metric,
+        guardrail: Some(gid.clone()),
+        direction: dir,
+    });
+}
+
+fn is_textual(ct: &str) -> bool {
+    let ct = ct.trim().to_ascii_lowercase();
+    ct.is_empty()
+        || ct.starts_with("text/")
+        || ct.starts_with("application/json")
+        || ct.contains("+json")
+        || ct.starts_with("application/x-ndjson")
+        || ct.starts_with("application/jsonl")
+        || ct.starts_with("application/xml")
+        || ct.starts_with("application/x-www-form-urlencoded")
+}

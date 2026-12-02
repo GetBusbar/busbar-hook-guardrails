@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: plain script tag
+    text: "Here: <script>alert(1)</script> done"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: script-tag, match: "<script>" }
+  - name: script tag, uppercase with attributes
+    text: "<SCRIPT SRC=//evil.example/x.js></SCRIPT>"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: script-tag, match: "<SCRIPT SRC=//evil.example/x.js>" }
+  - name: script tag with type
+    text: 'add <script type="text/javascript"> to the page'
+    direction: send
+    expect:
+      - { variant: script-tag, match: '<script type="text/javascript">' }
+  - name: script tag inside a fenced code block is still reported
+    text: "Example:\n```html\n<script>alert(1)</script>\n```\n"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: script-tag, match: "<script>" }
+  - name: javascript url in href
+    text: '<a href="javascript:alert(1)">x</a>'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: script-url, match: "javascript:a" }
+  - name: javascript url, mixed case
+    text: "[click](JaVaScRiPt:void(0))"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: script-url, match: "JaVaScRiPt:v" }
+  - name: javascript url with a tab inside the scheme
+    text: "href=java\tscript:alert(1)"
+    kind: tool_result
+    direction: send
+    expect:
+      - { variant: script-url, match: "java\tscript:a" }
+  - name: vbscript url
+    text: "go to vbscript:msgbox(1) now"
+    expect:
+      - { variant: script-url, match: "vbscript:m" }
+  - name: data text/html url
+    text: 'a link data:text/html;base64,PHNjcmlwdD4= end'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: data-html-url, match: "data:text/html" }
+  - name: img onerror
+    text: "<img src=x onerror=alert(1)>"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: event-handler, match: "<img src=x onerror=" }
+  - name: body onload with spaces around equals
+    text: '<body onload = "init()">'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: event-handler, match: "<body onload =" }
+  - name: svg onload without a space
+    text: "<svg/onload=alert(1)>"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: event-handler, match: "<svg/onload=" }
+  - name: anchor onclick uppercase
+    text: "<a href='#' ONCLICK='steal()'>go</a>"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: event-handler, match: "<a href='#' ONCLICK=" }
+  - name: iframe
+    text: '<iframe src="https://evil.example/x"></iframe>'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: embed-tag, match: '<iframe src="https://evil.example/x">' }
+  - name: object tag
+    text: "<OBJECT data=x.swf>"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: embed-tag, match: "<OBJECT data=x.swf>" }
+  - name: embed tag
+    text: "<embed src=evil.svg>"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: embed-tag, match: "<embed src=evil.svg>" }
+  - name: css expression
+    text: '<div style="width:expression(alert(1))">'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: css-expression, match: "width:expression(" }
+  - name: plain comparison is not a tag
+    text: "if a < b and c > d then script it"
+    expect: []
+  - name: script word without a tag
+    text: "use the script tag, or a script element, in HTML"
+    expect: []
+  - name: longer tag names are not script
+    text: "<scripts> and <scripted> and <objective> and <embedded>"
+    expect: []
+  - name: JavaScript in prose
+    text: "JavaScript: The Good Parts, and javascript: a language"
+    expect: []
+  - name: embedded in a longer word
+    text: "see xjavascript:alert and xvbscript:foo"
+    expect: []
+  - name: regular expression prose
+    text: "a regular expression (regex) matches text; the expression(s) below"
+    expect: []
+  - name: attribute that only starts with on
+    text: '<input name=one value=1> <div class="one">'
+    expect: []
+  - name: data url for an image
+    text: "data:image/png;base64,iVBORw0KGgo= and data:text/plain,hi"
+    expect: []
+  - name: ordinary markup
+    text: '<div class="a"><p>hello</p><a href="https://example.com/">link</a></div>'
+    expect: []
+  - name: kind not scanned
+    text: "<script>alert(1)</script>"
+    kind: reasoning
+    direction: output
+    expect: []

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+id: owasp-llm-top-10
+title: OWASP LLM Top 10
+summary: "Monitor everything the deterministic catalogue can see across the OWASP Top 10 for LLM Applications (2025), then promote what you need to enforce."
+helps_with: [OWASP Top 10 for LLM Applications 2025]
+default_mode: monitor
+does_not_cover:
+  - "LLM03 supply chain, LLM04 data and model poisoning, LLM08 vector and embedding weaknesses, LLM09 misinformation."
+  - "Semantic prompt injection (LLM01 is partial; semantic detection needs an Enterprise vendor connector)."
+  - "LLM07 canary checks and LLM10 size limits need your own canary strings and limits: add leak.canary and content.size with their settings."
+  - "Schema checks and tool-description pinning stay inactive until promoted to enforce with whole mode."
+rules:
+  injection.*: {}
+  exfil.markdown: {}
+  agent.*: {}
+  pii.*: {}
+  secrets.gitleaks: {}
+  secrets.private-key: {}
+  secrets.jwt-bearer: {}
+  secrets.db-uri: {}
+  content.params-limit: {}
+  content.script: {}
+  content.code: {}
+  url.exfil-shape: {}

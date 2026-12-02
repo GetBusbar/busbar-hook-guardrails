@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.passport-mrz
+version: 1
+title: Passport and ID machine-readable zones (ICAO 9303)
+description: >
+  Machine-readable zones of travel documents: TD1 (three lines of 30, ID cards), TD2 (two lines of 36)
+  and TD3 (two lines of 44, passport books). The lines are separated by a newline (CRLF is accepted). Each
+  zone is validated by its ICAO 7-3-1 check digits: document number, date of birth, date of expiry, the
+  optional data (TD3) and the composite.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: td3
+    class: checksum
+    pattern: '(?-u:\b)P[A-Z0-9<][A-Z<]{3}[A-Z0-9<]{39}\r?\n[A-Z0-9<]{43}[0-9](?-u:\b)'
+    validators: [icao_mrz_td3]
+    confidence: { base: 0.95, with_context: 0.99 }
+    default_action: mask
+  - id: td2
+    class: checksum
+    pattern: '(?-u:\b)[ACI][A-Z0-9<][A-Z<]{3}[A-Z0-9<]{31}\r?\n[A-Z0-9<]{35}[0-9](?-u:\b)'
+    validators: [icao_mrz_td2]
+    confidence: { base: 0.95, with_context: 0.99 }
+    default_action: mask
+  - id: td1
+    class: checksum
+    pattern: '(?-u:\b)[ACI][A-Z0-9<][A-Z<]{3}[A-Z0-9<]{25}\r?\n[0-9]{7}[MFX<][0-9]{7}[A-Z<]{3}[A-Z0-9<]{11}[0-9]\r?\n[A-Z0-9<]{30}'
+    validators: [icao_mrz_td1]
+    confidence: { base: 0.95, with_context: 0.99 }
+    default_action: mask
+threshold: 0.8
+rank: 85
+mask:
+  placeholder: '[MRZ]'
+guarantee: >
+  Check-digit validated (ICAO 9303 7-3-1 on document number, dates and composite). The whole zone is masked
+  when it fits the holdback (streamed) or the body (non-streamed). Zones split across spans, with lines
+  separated by anything other than a newline, or with OCR errors that break a check digit are not detected.
+  TD2 documents with a document number longer than nine characters (overflow into the optional data) are
+  not detected; TD1 overflow is handled.
+corpus: corpus/pii.passport-mrz/

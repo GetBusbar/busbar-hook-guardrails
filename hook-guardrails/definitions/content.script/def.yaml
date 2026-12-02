@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.script
+version: 1
+title: Active web content (scripts and event handlers)
+description: >
+  Markup that a client may render and that can run code or load active content: script tags, javascript:
+  and vbscript: URLs, data:text/html URLs, on* event-handler attributes inside a tag (this includes
+  svg elements with onload), iframe, object and embed tags, and CSS expression(). Matching is
+  case-insensitive. Gaps are bounded: tab, carriage return and line feed inside a javascript: scheme, and
+  attributes within 256 characters of the tag name.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, tool_result, agent_message]
+variants:
+  - id: script-tag
+    class: format
+    pattern: '(?i)<script(?-u:\b)[^<>]{0,256}>?'
+    keywords: ["<script"]
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: log
+  - id: embed-tag
+    class: format
+    pattern: '(?i)<(?:iframe|object|embed)(?-u:\b)[^<>]{0,256}>?'
+    keywords: ["<iframe", "<object", "<embed"]
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: event-handler
+    class: format
+    pattern: '(?i)<[a-z][a-z0-9]{0,15}[^<>]{0,256}?[\s/"''](?:on[a-z]{3,24})[\t\r\n ]{0,8}='
+    keywords: ["<"]
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: script-url
+    class: format
+    pattern: '(?i)(?-u:\b)(?:java|vb)[\t\r\n]{0,8}script[\t\r\n]{0,8}:[A-Za-z0-9_$(\[!~/''"`+\-]'
+    keywords: ["script"]
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: data-html-url
+    class: format
+    pattern: '(?i)(?-u:\b)data:text/html'
+    keywords: ["data:"]
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: css-expression
+    class: format
+    pattern: '(?i)(?-u:\b)[a-z-]{1,32}[\t\r\n ]{0,4}:[\t\r\n ]{0,8}expression[\t\r\n ]{0,4}\('
+    keywords: ["expression"]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[SCRIPT]'
+guarantee: >
+  Pattern-matched, case-insensitive, with bounded gaps; it is not an HTML parser or sanitiser. Opening
+  tags (script, iframe, object, embed) are matched up to the closing bracket, so strip removes the tag;
+  event handlers and CSS expression() are matched up to the attribute or call start. javascript: and
+  vbscript: are found with tabs or newlines inside the scheme. Code inside fenced markdown code blocks is
+  still reported: the guardrail cannot tell an example from live markup. Entity-encoded or split-up forms
+  (&lt;script, &#106;avascript:) and attribute values containing ">" are not detected, and ordinary code
+  that merely resembles a tag with an on* name can match. On streams it is counted per window and is
+  approximate; a tag split across windows beyond the holdback is detected but may not be removed. Complete
+  coverage needs whole-body scanning.
+corpus: corpus/content.script/

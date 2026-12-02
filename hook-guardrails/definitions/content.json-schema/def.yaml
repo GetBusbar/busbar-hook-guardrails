@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.json-schema
+version: 1
+title: Structured output matches a schema
+description: >
+  The assistant's reply must be JSON that validates against the operator's JSON Schema for the request path
+  (`params.schemas`, keyed by path, with an optional `default`). A single ```json fence around the JSON is
+  accepted. Needs enforce mode and `whole`; inactive on taps and windowed gates.
+applies_to:
+  directions: [output]
+  kinds: [assistant]
+variants:
+  - id: schema-mismatch
+    class: module
+    module: content_json_schema
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: block
+threshold: 0.8
+rank: 50
+mask:
+  placeholder: '[INVALID]'
+guarantee: >
+  Deterministic JSON Schema validation (jsonschema crate, no remote references) of the whole assistant text.
+  Runs only in an enforce gate with `whole`; never masks. Paths with no schema and no default are not checked.
+  Reasoning and tool-call spans are not checked.

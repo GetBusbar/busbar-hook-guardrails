@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.uk
+version: 1
+title: UK identifiers (NHS number, National Insurance number)
+description: >
+  NHS numbers (10 digits, first digit 3-9, modulus 11 check digit, optional space or dash grouping 3-3-4) and
+  National Insurance numbers (two prefix letters, six digits, suffix letter A-D, HMRC prefix rules applied).
+  An NHS number needs a context word such as "NHS" or "patient" because 10 digits with one check digit
+  would otherwise match about 1 in 11 of unrelated ten-digit numbers.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: nhs
+    class: checksum
+    pattern: '(?-u:\b)[3-9][0-9]{2}[ -]?[0-9]{3}[ -]?[0-9]{4}(?-u:\b)'
+    validators: [nhs_mod11]
+    context:
+      words: [nhs, "national health", patient, "health service", "nhs number", gp, hospital, clinical]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.97 }
+    default_action: mask
+  - id: nino
+    class: format
+    pattern: '(?i-u:\b[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z](?: ?[0-9]{2}){3} ?[A-D]\b)'
+    validators: [uk_nino]
+    context:
+      words: [nino, "national insurance", "ni number", hmrc, "ni no", payroll]
+      window: 48
+    confidence: { base: 0.85, with_context: 0.97 }
+    default_action: log
+threshold: 0.8
+rank: 80
+mask:
+  placeholder: '[UK-ID]'
+guarantee: >
+  NHS numbers are masked only with a nearby context word, and only when the modulus 11 check digit and the
+  first-digit rule agree. National Insurance numbers are format-checked (HMRC prefix and suffix rules) and
+  logged by default. Numbers written as words, or with other separators, are not detected.

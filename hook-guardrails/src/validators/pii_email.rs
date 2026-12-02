@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Email address shape checks for `pii.email`: the rules a regex can't express cheaply.
+//!
+//! Limits follow RFC 5321 section 4.5.3.1 (local part 64 octets, total 254 characters) and RFC 1035 /
+//! RFC 5890 (labels of 1..=63 octets, no leading or trailing hyphen).
+
+use super::ValidatorFn;
+
+/// This family's validators.
+pub const VALIDATORS: &[(&str, ValidatorFn)] = &[("email_shape", email_shape)];
+
+/// TLDs that never belong to a deliverable public address (RFC 2606, RFC 6761, RFC 6762, common LAN names).
+const RESERVED_TLDS: &[&str] = &[
+    "localhost",
+    "localdomain",
+    "local",
+    "internal",
+    "invalid",
+    "test",
+    "lan",
+    "home",
+    "corp",
+    "intranet",
+];
+
+/// File extensions that are not TLDs, so `image@2x.png` and `app@bundle.js` are not addresses.
+const FILE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic", "css",
+    "scss", "js", "mjs", "cjs", "jsx", "tsx", "json", "html", "htm", "xml", "yml", "yaml", "toml",
+    "txt", "log", "pdf", "woff", "woff2", "ttf", "eot", "otf", "map", "mp3", "mp4", "wav", "webm",
+    "gz", "tgz", "tar", "rpm", "deb", "lock",
+];
+
+/// A syntactically plausible address: sane lengths, label shape, a letters-only TLD that isn't reserved or a
+/// file extension, and not an `@2x` asset name or a dotted version string.
+pub fn email_shape(b: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(b) else {
+        return false;
+    };
+    let Some((local, domain)) = s.rsplit_once('@') else {
+        return false;
+    };
+    if s.len() > 254 || local.is_empty() || local.len() > 64 {
+        return false;
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    if domain.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for l in &labels {
+        if l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-') {
+            return false;
+        }
+        if !l.chars().all(|c| c == '-' || c.is_alphanumeric()) {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    let tld_lower = tld.to_lowercase();
+    if let Some(rest) = tld_lower.strip_prefix("xn--") {
+        if rest.len() < 2 || !rest.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+    } else if tld.chars().count() < 2 || !tld.chars().all(char::is_alphabetic) {
+        return false;
+    }
+    if RESERVED_TLDS.contains(&tld_lower.as_str()) || FILE_EXTENSIONS.contains(&tld_lower.as_str())
+    {
+        return false;
+    }
+    let first = labels[0];
+    // `@2x` / `@3x` asset suffixes.
+    if let Some(n) = first.strip_suffix(['x', 'X']) {
+        if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    // Dotted version strings such as `pkg@1.2.final`.
+    let numeric = |l: &str| l.bytes().all(|c| c.is_ascii_digit());
+    if labels.len() >= 3 && numeric(labels[0]) && numeric(labels[1]) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::email_shape;
+
+    fn ok(s: &str) -> bool {
+        email_shape(s.as_bytes())
+    }
+
+    #[test]
+    fn accepts_addresses() {
+        // RFC 5321 / RFC 5322 style examples and plus-addressing.
+        assert!(ok("alice@example.com"));
+        assert!(ok("first.last+tag@mail.example.co.uk"));
+        assert!(ok("x1@163.com"));
+        assert!(ok("jose@bücher.de"));
+        assert!(ok("me@例え.日本"));
+        assert!(ok("user@example.xn--p1ai"));
+    }
+
+    #[test]
+    fn rejects_non_addresses() {
+        assert!(!ok("user@localhost"));
+        assert!(!ok("user@host.localdomain"));
+        assert!(!ok("image@2x.png"));
+        assert!(!ok("react@18.2.0"));
+        assert!(!ok("pkg@1.2.final"));
+        assert!(!ok("user@example.c"));
+        assert!(!ok("user.@example.com"));
+        assert!(!ok("a..b@example.com"));
+        assert!(!ok("user@-example.com"));
+        assert!(!ok("user@example-.com"));
+    }
+
+    #[test]
+    fn enforces_limits() {
+        let long_local = format!("{}@example.com", "a".repeat(65));
+        assert!(!ok(&long_local));
+        let long_label = format!("a@{}.com", "b".repeat(64));
+        assert!(!ok(&long_label));
+        let max_label = format!("a@{}.com", "b".repeat(63));
+        assert!(ok(&max_label));
+    }
+}

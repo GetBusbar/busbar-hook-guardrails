@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+id: agent-safety
+title: Agent safety
+summary: "Watch what agents and tools do: tool calls, server-side request forgery, shell and SQL, injected tool output, poisoned tool descriptions and hidden text."
+helps_with: [OWASP LLM01, OWASP LLM06]
+default_mode: monitor
+does_not_cover:
+  - "Secrets and personal data (use the other packs)."
+  - "Semantic injection, DNS rebinding and obfuscated shell commands."
+  - "Long streamed tool arguments without whole mode, and tool-description pinning."
+  - "URL reputation (needs an Enterprise vendor connector)."
+rules:
+  agent.*: {}
+  injection.tool-result: {}
+  injection.tool-description/heuristics: {}
+  injection.hidden-text: {}
+  url.domains: {}

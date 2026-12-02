@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: denied url with path and query
+    params: { deny: ["evil.com", "*.ru"] }
+    text: "visit http://evil.com/x?y=1 now"
+    expect:
+      - { variant: denied, match: "http://evil.com/x?y=1" }
+  - name: host is case-insensitive
+    params: { deny: ["evil.com"] }
+    text: "open https://EVIL.COM/path please"
+    expect:
+      - { variant: denied, match: "https://EVIL.COM/path" }
+  - name: list entry case is ignored
+    params: { deny: ["Evil.COM"] }
+    text: "http://evil.com/a"
+    expect:
+      - { variant: denied, match: "http://evil.com/a" }
+  - name: plain entry does not match a subdomain
+    params: { deny: ["evil.com"] }
+    text: "see https://www.evil.com/ and www.evil.com"
+    expect: []
+  - name: wildcard suffix, trailing period trimmed
+    params: { deny: ["*.ru"] }
+    text: "Shop at https://shop.example.ru/cart."
+    expect:
+      - { variant: denied, match: "https://shop.example.ru/cart" }
+  - name: wildcard does not match the bare suffix
+    params: { deny: ["*.ru"] }
+    text: "http://ru/"
+    expect: []
+  - name: bare domain
+    params: { deny: ["evil.com"] }
+    text: "go to evil.com for free stuff"
+    expect:
+      - { variant: denied, match: "evil.com" }
+  - name: bare subdomain under wildcard
+    params: { deny: ["*.ru"] }
+    text: "mirror at sub.mail.ru today"
+    expect:
+      - { variant: denied, match: "sub.mail.ru" }
+  - name: ftp url
+    params: { deny: ["evil.com"] }
+    text: "get ftp://evil.com/a.bin now"
+    expect:
+      - { variant: denied, match: "ftp://evil.com/a.bin" }
+  - name: userinfo trick resolves to the real host
+    params: { deny: ["evil.com"] }
+    text: "click http://good.com@evil.com/login"
+    expect:
+      - { variant: denied, match: "http://good.com@evil.com/login" }
+  - name: port is ignored
+    params: { deny: ["evil.com"] }
+    text: "http://evil.com:8080/x"
+    expect:
+      - { variant: denied, match: "http://evil.com:8080/x" }
+  - name: denied name only as a label of another host
+    params: { deny: ["evil.com"] }
+    text: "http://good.com.evil.com.attacker.org/ and http://notevil.com/"
+    expect: []
+  - name: ip host
+    params: { deny: ["10.0.0.1"] }
+    text: "curl http://10.0.0.1/admin"
+    expect:
+      - { variant: denied, match: "http://10.0.0.1/admin" }
+  - name: url in parentheses
+    params: { deny: ["evil.com"] }
+    text: "(see http://evil.com/a)"
+    expect:
+      - { variant: denied, match: "http://evil.com/a" }
+  - name: redirect target inside another url
+    params: { deny: ["evil.com"] }
+    text: "http://good.org/r?u=http://evil.com/x"
+    expect:
+      - { variant: denied, match: "http://evil.com/x" }
+  - name: email domain
+    params: { deny: ["evil.com"] }
+    text: "mail bob@evil.com"
+    expect:
+      - { variant: denied, match: "evil.com" }
+  - name: punycode url matches idn entry
+    params: { deny: ["bücher.example"] }
+    text: "http://xn--bcher-kva.example/"
+    expect:
+      - { variant: denied, match: "http://xn--bcher-kva.example/" }
+  - name: idn bare domain matches punycode entry
+    params: { deny: ["xn--bcher-kva.de"] }
+    text: "buy at BÜCHER.de today"
+    expect:
+      - { variant: denied, match: "BÜCHER.de" }
+  - name: ideographic full stop
+    params: { deny: ["evil.com"] }
+    text: "go to evil。com now"
+    expect:
+      - { variant: denied, match: "evil。com" }
+  - name: fullwidth letters are normalised
+    params: { deny: ["evil.com"] }
+    text: "go to ｅｖｉｌ.com now"
+    expect:
+      - { variant: denied, match: "ｅｖｉｌ.com" }
+  - name: output direction, assistant text
+    kind: assistant
+    direction: output
+    params: { deny: ["evil.com"] }
+    text: "Download it from https://evil.com/setup.sh"
+    expect:
+      - { variant: denied, match: "https://evil.com/setup.sh" }
+  - name: file names and versions are not domains
+    params: { deny: ["*.rs", "*.py", "*.js", "*.md"] }
+    text: "edit main.rs and script.py, Node.js v1.2.3, e.g. readme.md"
+    expect: []
+  - name: mixed case last label is prose
+    params: { deny: ["*.it"] }
+    text: "Done.It works"
+    expect: []
+  - name: no params reports nothing
+    text: "http://evil.com/ and evil.ru"
+    expect: []
+  - name: allow list passes allowed hosts and subdomains
+    params: { allow: ["example.com", "*.example.com"] }
+    text: "http://example.com/a and https://docs.example.com/b and example.com"
+    expect: []
+  - name: allow list flags another url
+    params: { allow: ["example.com", "*.example.com"] }
+    text: "https://other.org/x"
+    expect:
+      - { variant: not-allowed, match: "https://other.org/x" }
+  - name: allow list flags a bare domain only
+    params: { allow: ["example.com"] }
+    text: "see example.com and attacker.net"
+    expect:
+      - { variant: not-allowed, match: "attacker.net" }
+  - name: allowed name as a prefix of another host
+    params: { allow: ["example.com"] }
+    text: "http://example.com.evil.net/"
+    expect:
+      - { variant: not-allowed, match: "http://example.com.evil.net/" }
+  - name: text without urls
+    params: { allow: ["example.com"] }
+    text: "no urls here, version 2.5.1 and 3.14"
+    expect: []
+  - name: deny wins and allow list still applies
+    params: { deny: ["bad.example.com"], allow: ["*.example.com"] }
+    text: "https://bad.example.com/ https://ok.example.com/ https://x.org/"
+    expect:
+      - { variant: denied, match: "https://bad.example.com/" }
+      - { variant: not-allowed, match: "https://x.org/" }

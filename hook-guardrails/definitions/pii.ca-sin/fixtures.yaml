@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: sin with spaces and context
+    text: "my SIN is 193 456 787 please"
+    expect:
+      - { variant: sin, match: "193 456 787" }
+  - name: sin with dashes
+    text: "SIN: 130-692-544"
+    expect:
+      - { variant: sin, match: "130-692-544" }
+  - name: sin plain nine digits
+    text: "Social Insurance Number 123456782 on file"
+    expect:
+      - { variant: sin, match: "123456782" }
+  - name: french context
+    text: "numéro d'assurance sociale 193-456-787"
+    expect:
+      - { variant: sin, match: "193-456-787" }
+  - name: fullwidth digits are normalised
+    text: "sin number １９３ ４５６ ７８７"
+    expect:
+      - { variant: sin, match: "１９３ ４５６ ７８７" }
+  - name: temporary resident first digit 9
+    text: "SIN: 900 000 001"
+    expect:
+      - { variant: sin, match: "900 000 001" }
+  - name: output direction
+    direction: output
+    text: "Your social insurance number is 700-000-003."
+    expect:
+      - { variant: sin, match: "700-000-003" }
+  - name: tool result kind
+    kind: tool_result
+    text: "{name: 'x', sin: 130 692 544}"
+    expect:
+      - { variant: sin, match: "130 692 544" }
+  - name: tool args kind
+    kind: tool_args
+    text: "{\"note\": \"SIN no 193456787\"}"
+    expect:
+      - { variant: sin, match: "193456787" }
+  - name: two sins
+    text: "SIN: 193 456 787, spouse SIN: 130 692 544"
+    expect:
+      - { variant: sin, match: "193 456 787" }
+      - { variant: sin, match: "130 692 544" }
+  - name: no context word
+    text: "ref 193 456 787 attached"
+    expect: []
+  - name: sin inside another word is not context
+    text: "using 193 456 787 for the test"
+    expect: []
+  - name: context too far away
+    text: "SIN                                                  193 456 787"
+    expect: []
+  - name: luhn failure
+    text: "SIN: 193 456 788"
+    expect: []
+  - name: first digit 0
+    text: "SIN: 046 454 286"
+    expect: []
+  - name: first digit 8
+    text: "SIN: 800 000 002"
+    expect: []
+  - name: too short
+    text: "SIN: 19345678"
+    expect: []
+  - name: inside a longer number
+    text: "SIN: 1934567871"
+    expect: []
+  - name: preceded by more digits
+    text: "SIN: 9193456787"
+    expect: []

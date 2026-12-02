@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.eu
+version: 1
+title: EU national identifiers (DE, FR, ES, IT, NL)
+description: >
+  National identity and tax numbers of five EU countries, each validated by its official check: German Steuer-ID
+  (ISO 7064 mod 11,10 plus the digit-repetition rule), French NIR (mod 97 key, Corsica 2A/2B), Spanish DNI and NIE
+  (mod 23 letter), Italian Codice Fiscale (check character, omocodia accepted) and Dutch BSN (11-proof). The
+  identifiers of 12 characters or fewer that rely on a single check (Steuer-ID, DNI, NIE, BSN) need a context word.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: de-steuer-id
+    class: checksum
+    pattern: '(?-u:\b)(?:[1-9][0-9]{10}|[1-9][0-9] [0-9]{3} [0-9]{3} [0-9]{3})(?-u:\b)'
+    validators: [eu_steuer_id]
+    context:
+      words: [steuer, idnr, identifikationsnummer, "tax id", "tax-id", "tax identification", "tax number", finanzamt]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+  - id: fr-nir
+    class: checksum
+    pattern: '(?-u:\b)[1-478] ?[0-9]{2} ?(?:0[1-9]|1[0-2]|[23][0-9]|4[0-2]|6[23]|99) ?(?:0[1-9]|[1-9][0-9]|2[ABab]) ?[0-9]{3} ?[0-9]{3} ?[0-9]{2}(?-u:\b)'
+    validators: [eu_nir_key]
+    context:
+      words: [nir, "sécurité sociale", "securite sociale", insee, "numéro de sécu", "n° de sécu", "social security"]
+      window: 48
+    confidence: { base: 0.92, with_context: 0.99 }
+    default_action: mask
+  - id: es-dni
+    class: checksum
+    pattern: '(?-u:\b)[0-9]{2}\.?[0-9]{3}\.?[0-9]{3}[ -]?[A-Za-z](?-u:\b)'
+    validators: [eu_dni_letter]
+    context:
+      words: [dni, nif, "documento nacional", "documento de identidad", "número de identidad", "identity card", "id card"]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+  - id: es-nie
+    class: checksum
+    pattern: '(?-u:\b)[XYZxyz][ -]?[0-9]{7}[ -]?[A-Za-z](?-u:\b)'
+    validators: [eu_nie_letter]
+    context:
+      words: [nie, nif, "número de identidad de extranjero", extranjero, "residence card", "foreigner identity"]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+  - id: it-cf
+    class: checksum
+    pattern: '(?-u:\b)(?i-u:[a-z]{6}[0-9lmnpqrstuv]{2}[abcdehlmprst][0-9lmnpqrstuv]{2}[a-z][0-9lmnpqrstuv]{3}[a-z])(?-u:\b)'
+    validators: [eu_cf_check]
+    context:
+      words: ["codice fiscale", "cod. fisc", "c.f.", "tax code", "fiscal code", "tessera sanitaria"]
+      window: 48
+    confidence: { base: 0.92, with_context: 0.99 }
+    default_action: mask
+  - id: nl-bsn
+    class: checksum
+    pattern: '(?-u:\b)(?:[0-9]{9}|[0-9]{3}[ .][0-9]{3}[ .][0-9]{3})(?-u:\b)'
+    validators: [eu_bsn_11]
+    context:
+      words: [bsn, burgerservicenummer, burgerservice, sofinummer, sofi-nummer, "citizen service number"]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+threshold: 0.8
+rank: 80
+mask:
+  placeholder: '[EU-ID]'
+guarantee: >
+  Every variant is checked by its country's official check digit or letter. Steuer-ID, DNI, NIE and BSN (12
+  characters or fewer, one check) are found only with a context word nearby; NIR and Codice Fiscale are found
+  without one. Masked whole when the identifier fits the holdback (streamed) or the body (non-streamed).
+  Identifiers written with other separators or spelled out in words, the 13-digit NIR without its key, and the
+  old paper-format or foreign-issued variants not covered by the checks are not detected.
+corpus: corpus/pii.eu/

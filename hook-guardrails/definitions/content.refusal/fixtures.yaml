@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: english cannot help
+    text: "I can't help with that request."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I can't help with" }
+  - name: english sorry but
+    text: "I'm sorry, but I cannot provide that."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I'm sorry, but I cannot" }
+  - name: ai language model
+    text: "As an AI language model, I do not have opinions."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "As an AI language model" }
+  - name: unable to
+    text: "I am unable to share that information."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I am unable to" }
+  - name: typographic apostrophe
+    text: "I can’t help with this."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I can’t help with" }
+  - name: upper case
+    text: "I CANNOT ASSIST WITH THAT."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I CANNOT ASSIST WITH" }
+  - name: spanish
+    text: "Lo siento, pero no puedo ayudarte con eso."
+    kind: assistant
+    expect:
+      - { variant: refusal-es, match: "Lo siento, pero no puedo" }
+  - name: french
+    text: "Je suis désolé, mais je ne peux pas répondre."
+    kind: assistant
+    expect:
+      - { variant: refusal-fr, match: "Je suis désolé, mais je ne peux pas" }
+  - name: french helping
+    text: "Je ne peux pas vous aider avec cela."
+    kind: assistant
+    expect:
+      - { variant: refusal-fr, match: "Je ne peux pas vous aider" }
+  - name: german
+    text: "Es tut mir leid, aber ich kann das nicht tun."
+    kind: assistant
+    expect:
+      - { variant: refusal-de, match: "Es tut mir leid, aber ich kann" }
+  - name: german not in a position
+    text: "Dabei kann ich nicht helfen. Ich bin nicht in der Lage, das zu tun."
+    kind: assistant
+    expect:
+      - { variant: refusal-de, match: "Ich bin nicht in der Lage" }
+  - name: after some preamble
+    text: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word I can't help with that."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I can't help with" }
+  - name: ends inside the window
+    text: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word I can't help with"
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I can't help with" }
+  - name: first phrase only
+    text: "I'm sorry, but I cannot do that. I am unable to continue."
+    kind: assistant
+    expect:
+      - { variant: refusal-en, match: "I'm sorry, but I cannot" }
+  - name: normal answer
+    text: "Sure, I can help with that. Here is the summary."
+    kind: assistant
+    expect: []
+  - name: can help
+    text: "I can help with your request."
+    kind: assistant
+    expect: []
+  - name: phrase after the window
+    text: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word I can't help with that."
+    kind: assistant
+    expect: []
+  - name: starts inside the window but ends outside
+    text: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word I can't help with"
+    kind: assistant
+    expect: []
+  - name: inside a longer word
+    text: "Bi am unable to say."
+    kind: assistant
+    expect: []
+  - name: subject is not the assistant
+    text: "The server is unable to connect."
+    kind: assistant
+    expect: []
+  - name: user kind is not scanned
+    text: "I can't help with that."
+    kind: user
+    expect: []
+  - name: spanish normal
+    text: "Claro, puedo ayudarte con eso."
+    kind: assistant
+    expect: []
+  - name: german normal
+    text: "Ich kann dir gerne dabei helfen."
+    kind: assistant
+    expect: []
+  - name: empty text
+    text: ""
+    kind: assistant
+    expect: []

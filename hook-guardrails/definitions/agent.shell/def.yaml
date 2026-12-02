@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+id: agent.shell
+version: 1
+title: Dangerous shell commands in tool arguments
+description: >
+  Finds dangerous shell commands in the arguments of a tool call (an LLM tool_call at output, MCP tool_args at
+  send). A bounded POSIX-shell tokenizer understands quotes, escapes, the operators ; && || | and &, command
+  substitution $(...) and backticks, process substitution, wrapper commands (sudo, env, nohup, timeout...) and
+  sh -c / eval strings. Five families, one variant each: destructive commands, remote code execution,
+  credential access, reverse shells and privilege escalation. Findings are logged by default; packs may raise
+  the action.
+applies_to:
+  directions: [output, send]
+  kinds: [tool_call, tool_args]
+variants:
+  - id: destructive
+    class: module
+    module: agent_shell
+    default_action: log
+  - id: remote-exec
+    class: module
+    module: agent_shell
+    default_action: log
+  - id: credential-access
+    class: module
+    module: agent_shell
+    default_action: log
+  - id: reverse-shell
+    class: module
+    module: agent_shell
+    default_action: log
+  - id: privilege
+    class: module
+    module: agent_shell
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[SHELL]'
+guarantee: >
+  Deterministic detection of literal dangerous commands: rm -r on / or ~ or a system directory, mkfs, dd to a
+  device, the canonical fork bomb, a fetcher piped into a shell or fed to a shell through a substitution,
+  reads of ~/.ssh, ~/.aws/credentials and /etc/shadow, /dev/tcp reverse shells and nc -e, sudo, chmod 777 /
+  and chown -R on /. Obfuscated shell is not covered: variable indirection, encoded payloads piped to a shell,
+  ANSI-C quoting, here documents, and commands split across several tool calls or downloaded to a file and run
+  later. An allow-listed or benign use of a flagged command (for example sudo apt-get) is still reported, which
+  is why the default action is log.

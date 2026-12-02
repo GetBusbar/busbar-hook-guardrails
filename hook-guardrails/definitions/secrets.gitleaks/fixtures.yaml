@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+# Cases follow the Gitleaks v8.30.1 rule tests (cmd/generate/config/rules/*.go): their literal true and false
+# positives where they have them, otherwise values shaped like their generated samples. Every value here is
+# synthetic. `match` is the rule's secret group (the whole match for rules without one).
+cases:
+  # --- @cloud ---
+  - name: aws access key id (Gitleaks sample)
+    text: "aws_{-}access_key_id = AKIA{-}LALEMEL33243OLIB"
+    expect:
+      - { variant: aws-access-token, match: "AKIA{-}LALEMEL33243OLIB" }
+  - name: gcp api key
+    text: "const firebaseKey = 'AIza{-}mlNOykOZCtgPd0ZnjF11JxiUfeTQEB4LsGu';"
+    expect:
+      - { variant: gcp-api-key, match: "AIza{-}mlNOykOZCtgPd0ZnjF11JxiUfeTQEB4LsGu" }
+  - name: digitalocean personal access token
+    text: "DIGI{-}TALOCEAN_ACCESS_TOKEN=dop_{-}v1_c50e24e1e1ee7a7b3403b6eb371651e2c224aac3b5f69446dabfd059433965c7"
+    expect:
+      - { variant: digitalocean-pat, match: "dop_{-}v1_c50e24e1e1ee7a7b3403b6eb371651e2c224aac3b5f69446dabfd059433965c7" }
+  - name: databricks token
+    text: "host = https://ad{-}b-1234.azuredatabricks.net token = dapi{-}7e6e0fb98ab0f8499b2a0966130297ca"
+    expect:
+      - { variant: databricks-api-token, match: "dapi{-}7e6e0fb98ab0f8499b2a0966130297ca" }
+  - name: vault service token
+    text: "VAULT_TOKEN=s.vj{-}364psog5vqdyppm19encgl"
+    expect:
+      - { variant: vault-service-token, match: "s.vj{-}364psog5vqdyppm19encgl" }
+  - name: path-dependent terraform password still matches without the path (default log)
+    text: 'admi{-}nistrator_login_password = "Xk9v{-}Q2mLp7Rt"'
+    expect:
+      - { variant: hashicorp-tf-password, match: '"Xk9v{-}Q2mLp7Rt"' }
+
+  # --- @scm ---
+  - name: github classic pat
+    text: "GITH{-}UB_TOKEN=ghp_{-}E6kjING0w94etFuwPYI1i6G10KaX8AWFdOkQ"
+    expect:
+      - { variant: github-pat, match: "ghp_{-}E6kjING0w94etFuwPYI1i6G10KaX8AWFdOkQ" }
+  - name: github fine-grained pat
+    text: "token: gith{-}ub_pat_B9fU78c6u1OTlCFJo28JLS5Nj03TdVD9mr9JNDBhWjjMwvsDTtYmfqnrBmGhZJx29jRaUUgr5Gpdb1UFso"
+    expect:
+      - { variant: github-fine-grained-pat, match: "gith{-}ub_pat_B9fU78c6u1OTlCFJo28JLS5Nj03TdVD9mr9JNDBhWjjMwvsDTtYmfqnrBmGhZJx29jRaUUgr5Gpdb1UFso" }
+  - name: gitlab pat
+    text: "git clone https://oauth2:glpa{-}t-vi9MjziDUoLasDnl02UY@gitl{-}ab.example.com/group/repo.git"
+    expect:
+      - { variant: gitlab-pat, match: "glpa{-}t-vi9MjziDUoLasDnl02UY" }
+  - name: sonar token uses secretGroup 2
+    text: "sonar.token=squ_{-}0fab32hncqwyu59xa7btjt9upd7rzkkkhhmy2akf"
+    expect:
+      - { variant: sonar-api-token, match: "squ_{-}0fab32hncqwyu59xa7btjt9upd7rzkkkhhmy2akf" }
+
+  # --- @registry ---
+  - name: npm access token
+    text: "//re{-}gistry.npmjs.org/:_authToken=npm_{-}t0zb00ruqbhr1flx7lbxv182qk1nqe4uvq38"
+    expect:
+      - { variant: npm-access-token, match: "npm_{-}t0zb00ruqbhr1flx7lbxv182qk1nqe4uvq38" }
+  - name: pypi upload token
+    text: "password = pypi{-}-AgEIcHlwaS5vcmc49McW2fGuB6voBlpT8UQJ9PO8DzldfaZd-S9k2bXstzKpmtdYdLDURNdvIL4"
+    expect:
+      - { variant: pypi-upload-token, match: "pypi{-}-AgEIcHlwaS5vcmc49McW2fGuB6voBlpT8UQJ9PO8DzldfaZd-S9k2bXstzKpmtdYdLDURNdvIL4" }
+  - name: path-dependent nuget password still matches without the path (default log)
+    text: '<add key="Clea{-}rTextPassword" value="9xQm{-}P2vLr7wZ" />'
+    expect:
+      - { variant: nuget-config-password, match: "9xQm{-}P2vLr7wZ" }
+
+  # --- @payments ---
+  - name: stripe test secret key
+    text: "STRIPE_KEY=sk_t{-}est_o1Lb38xz3uaHPuF1rlkbq8orMVC5VM"
+    expect:
+      - { variant: stripe-access-token, match: "sk_t{-}est_o1Lb38xz3uaHPuF1rlkbq8orMVC5VM" }
+  - name: stripe key in a tool result at output
+    kind: tool_result
+    direction: output
+    text: '{"key": "rk_p{-}rod_o1Lb38xz3uaHPuF1rlkbq8orMVC5VM"}'
+    expect:
+      - { variant: stripe-access-token, match: "rk_p{-}rod_o1Lb38xz3uaHPuF1rlkbq8orMVC5VM" }
+
+  # --- @ai ---
+  - name: openai project key (Gitleaks sample)
+    text: "OPEN{-}AI_API_KEY=sk-p{-}roj-SevzWEV_NmNnMndQ5gn6PjFcX_9ay5SEKse8AL0EuYAB0cIgFW7Equ3vCbUbYShvii6L3rBw3WT3BlbkFJdD9FqO9Z3BoBu9F-KFR6YJtvW6fUfqg2o2Lfel3diT3OCRmBB24hjcd_uLEjgr9tCqnnerVw8A"
+    expect:
+      - { variant: openai-api-key, match: "sk-p{-}roj-SevzWEV_NmNnMndQ5gn6PjFcX_9ay5SEKse8AL0EuYAB0cIgFW7Equ3vCbUbYShvii6L3rBw3WT3BlbkFJdD9FqO9Z3BoBu9F-KFR6YJtvW6fUfqg2o2Lfel3diT3OCRmBB24hjcd_uLEjgr9tCqnnerVw8A" }
+  - name: anthropic api key (Gitleaks sample)
+    text: "client = Anthropic(api_key='sk-a{-}nt-api03-abc123xyz-456def789ghij-klmnopqrstuvwx-3456yza789bcde-1234fghijklmnopby56aaaogaopaaaabc123xyzAA')"
+    expect:
+      - { variant: anthropic-api-key, match: "sk-a{-}nt-api03-abc123xyz-456def789ghij-klmnopqrstuvwx-3456yza789bcde-1234fghijklmnopby56aaaogaopaaaabc123xyzAA" }
+  - name: huggingface token
+    text: "HF_TOKEN=hf_G{-}cssSQQhMRTEzcoeyLOoHGZDPauzWJqazb"
+    expect:
+      - { variant: huggingface-access-token, match: "hf_G{-}cssSQQhMRTEzcoeyLOoHGZDPauzWJqazb" }
+
+  # --- @comms ---
+  - name: slack bot token
+    text: "SLACK_BOT=xoxb{-}-733983007250-1110702032219-hn4NTmkiVRRvYxzk8QYs1xO7"
+    expect:
+      - { variant: slack-bot-token, match: "xoxb{-}-733983007250-1110702032219-hn4NTmkiVRRvYxzk8QYs1xO7" }
+  - name: slack webhook url
+    text: "post to https://ho{-}oks.slack.com/services/JO5XE1FIQ/81R4TVRCQI7/pIfn2yfUOCw83mSYuqEJYw9n"
+    expect:
+      - { variant: slack-webhook-url, match: "https://ho{-}oks.slack.com/services/JO5XE1FIQ/81R4TVRCQI7/pIfn2yfUOCw83mSYuqEJYw9n" }
+  - name: teams webhook reports the whole url
+    text: "url: https://ac{-}me.webhook.office.com/webhookb2/1kpko3gn-9nsd-t213-ptk8-n3io4xtgn3mu@7c2f{-}1e9a-4b3d-4e8f-9a1b-2c3d4e5f6a7b/IncomingWebhook/joaglzvt4ezzhgekhf30xen3uywizz1h/0d9e8f7a-6b5c-4d3e-2f1a-0b9c8d7e6f5a"
+    expect:
+      - { variant: microsoft-teams-webhook, match: "https://ac{-}me.webhook.office.com/webhookb2/1kpko3gn-9nsd-t213-ptk8-n3io4xtgn3mu@7c2f{-}1e9a-4b3d-4e8f-9a1b-2c3d4e5f6a7b/IncomingWebhook/joaglzvt4ezzhgekhf30xen3uywizz1h/0d9e8f7a-6b5c-4d3e-2f1a-0b9c8d7e6f5a" }
+  - name: sendgrid api key
+    text: "SEND{-}GRID_API_KEY=SG.a{-}Hh_QPS80RNKVoJ6bwV4Lf.7-nWa6jHlno3Us6XjxjH8eD4OObYVfTHlBZTSeH2PFs"
+    expect:
+      - { variant: sendgrid-api-token, match: "SG.a{-}Hh_QPS80RNKVoJ6bwV4Lf.7-nWa6jHlno3Us6XjxjH8eD4OObYVfTHlBZTSeH2PFs" }
+  - name: twilio api key
+    text: "TWIL{-}IO_API_KEY=SK7e{-}dabdfae2efc6834d75c062af3ef503"
+    expect:
+      - { variant: twilio-api-key, match: "SK7e{-}dabdfae2efc6834d75c062af3ef503" }
+  - name: telegram bot token
+    text: "TELE{-}GRAM_BOT_TOKEN=7624051341:AQMs{-}am5CALLPcW0yvCO0pyiiOkNi24QkiTp"
+    expect:
+      - { variant: telegram-bot-api-token, match: "7624051341:AQMs{-}am5CALLPcW0yvCO0pyiiOkNi24QkiTp" }
+
+  # --- @saas ---
+  - name: shopify access token
+    text: "X-Sh{-}opify-Access-Token: shpa{-}t_613f2eb110f29e7f5a95a055ba525940"
+    expect:
+      - { variant: shopify-access-token, match: "shpa{-}t_613f2eb110f29e7f5a95a055ba525940" }
+
+  # --- @other ---
+  - name: jwt (jwt.io example)
+    text: "Auth{-}orization: Bearer eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" }
+  - name: pem private key (whole block)
+    text: "-----BEGIN RSA PRIVATE KEY-----\nMII{-}EyecmK6El+zaIPI8Xt8t0MWelhad4uI08KXQktCLXpq9H+eF/V4qIdzmeMGhHWwVL\n65/{-}m+usEKUrP4ruYo1+3Cx3qEHiK4idmmxAfjirOSIwP1L4zMs497N6e051YJHLJ\n-----END RSA PRIVATE KEY-----"
+    expect:
+      - { variant: private-key, match: "-----BEGIN RSA PRIVATE KEY-----\nMII{-}EyecmK6El+zaIPI8Xt8t0MWelhad4uI08KXQktCLXpq9H+eF/V4qIdzmeMGhHWwVL\n65/{-}m+usEKUrP4ruYo1+3Cx3qEHiK4idmmxAfjirOSIwP1L4zMs497N6e051YJHLJ\n-----END RSA PRIVATE KEY-----" }
+  - name: curl authorization header reports the whole command (no single secret group)
+    text: 'curl -s -H "Auth{-}orization: Bearer F2BN{-}dMiZVsi1LQmOySceY952BuV9w2rwLf5WjyPF" https://ap{-}i.example.com/v1/items'
+    expect:
+      - { variant: curl-auth-header, match: 'curl -s -H "Auth{-}orization: Bearer F2BN{-}dMiZVsi1LQmOySceY952BuV9w2rwLf5WjyPF"' }
+  - name: two secrets in one span
+    text: "export AWS_{-}ACCESS_KEY_ID=AKIA{-}LALEMEL33243OLIB GITH{-}UB_TOKEN=ghp_{-}E6kjING0w94etFuwPYI1i6G10KaX8AWFdOkQ"
+    expect:
+      - { variant: aws-access-token, match: "AKIA{-}LALEMEL33243OLIB" }
+      - { variant: github-pat, match: "ghp_{-}E6kjING0w94etFuwPYI1i6G10KaX8AWFdOkQ" }
+
+  # --- negatives ---
+  - name: aws documentation example key is allowlisted
+    text: "aws_{-}access_key: AKIA{-}IOSFODNN7EXAMPLE"
+    expect: []
+  - name: aws placeholder below entropy
+    text: "key = AKIA{-}XXXXXXXXXXXXXXXX"
+    expect: []
+  - name: aws prefix inside a longer word (Gitleaks fp)
+    text: "TODA{-}YINASIAASACKOFRICEFELLOVER"
+    expect: []
+  - name: anthropic key with the wrong suffix (Gitleaks fp)
+    text: "sk-a{-}nt-api03-abc123xyz-456def789ghij-klmnopqrstuvwx-3456yza789bcde-1234fghijklmnopby56aaaogaopaaaabc123xyzBB"
+    expect: []
+  - name: gcp key published in documentation is allowlisted
+    text: "apiKey: AIza{-}SyAnLA7NfeLquW1tJFpx_eQCxoX-oo6YyIs"
+    expect: []
+  - name: github pat too short
+    text: "GITH{-}UB_TOKEN=ghp_{-}E6kjING0w94etFuwPYI1"
+    expect: []
+  - name: global stopword (alphabet filler) is allowlisted
+    text: "GITH{-}UB_TOKEN=ghp_{-}abcdefghijklmnopqrstuvwxyz0123456789"
+    expect: []
+  - name: stripe prefix inside a word (Gitleaks fp)
+    text: 'nonM{-}atchingToken := "task{-}_test_o1Lb38xz3uaHPuF1rlkbq8orMVC5VM"'
+    expect: []
+  - name: letters-only vault token is allowlisted
+    text: "VAULT_TOKEN=s.Ab{-}CdEfGhIjKlMnOpQrStUvWx"
+    expect: []
+  - name: curl user with a placeholder password is allowlisted
+    text: "curl -u admin:changeme https://ex{-}ample.com/api"
+    expect: []
+  - name: nuget password that is an environment variable is allowlisted
+    text: '<add key="Clea{-}rTextPassword" value="%NUGE{-}T_PASSWORD%" />'
+    expect: []
+  - name: private key header without a body
+    text: "-----BEGIN OPENSSH PRIVATE KEY----- (redacted)"
+    expect: []
+  - name: terraform password too short
+    text: 'password = "abc"'
+    expect: []
+  - name: slack webhook placeholder path too short
+    text: "https://ho{-}oks.slack.com/services/T000/B000/XXXX"
+    expect: []
+  - name: jwt-shaped but segments too short
+    text: "token eyJh{-}bGciOi.eyJzdWIi.abc"
+    expect: []
+  - name: lowercase sk is not a twilio key
+    text: "twilio sk7e{-}dabdfae2efc6834d75c062af3ef503"
+    expect: []
+  - name: prose about credentials
+    text: "Rotate your GitHub tokens and cloud access keys every 90 days."
+    expect: []
+  - name: sonar token wrong length
+    text: "sonar.login=squ_{-}0fab32hncq"
+    expect: []

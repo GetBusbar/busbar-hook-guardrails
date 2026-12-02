@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: US E.164 compact
+    text: "reach me on +14155552671 today"
+    expect:
+      - { variant: e164, match: "+14155552671" }
+  - name: US E.164 with parentheses and dashes
+    text: "call +1 (415) 555-2671 please"
+    expect:
+      - { variant: e164, match: "+1 (415) 555-2671" }
+  - name: GB E.164 with spaces
+    text: "London office +44 20 7946 0958."
+    expect:
+      - { variant: e164, match: "+44 20 7946 0958" }
+  - name: GB E.164 with the (0) trunk marker
+    text: "tel +44 (0)20 7946 0958 thanks"
+    expect:
+      - { variant: e164, match: "+44 (0)20 7946 0958" }
+  - name: DE E.164 with a dash extension
+    text: "Büro +49 30 123456-0 erreichbar"
+    expect:
+      - { variant: e164, match: "+49 30 123456-0" }
+  - name: FR E.164 mobile
+    text: "mon numéro +33 6 12 34 56 78"
+    expect:
+      - { variant: e164, match: "+33 6 12 34 56 78" }
+  - name: IN E.164 mobile
+    text: "WhatsApp +91 98765 43210"
+    expect:
+      - { variant: e164, match: "+91 98765 43210" }
+  - name: dotted separators
+    text: "fax +61.2.9374.4000 only"
+    expect:
+      - { variant: e164, match: "+61.2.9374.4000" }
+  - name: fullwidth digits and plus are normalised
+    text: "call ＋１４１５５５５２６７１ now"
+    expect:
+      - { variant: e164, match: "＋１４１５５５５２６７１" }
+  - name: two numbers in one line
+    text: "+14155552671 or +442079460958"
+    expect:
+      - { variant: e164, match: "+14155552671" }
+      - { variant: e164, match: "+442079460958" }
+  - name: found in model output
+    text: "You can phone them on +81 3 1234 5678."
+    direction: output
+    kind: assistant
+    expect:
+      - { variant: e164, match: "+81 3 1234 5678" }
+  - name: found in tool result
+    text: '{"contact": "+52 55 1234 5678"}'
+    kind: tool_result
+    expect:
+      - { variant: e164, match: "+52 55 1234 5678" }
+  - name: national format without a default region is not found
+    text: "call (415) 555-2671 now"
+    expect: []
+  - name: UK national format without a default region is not found
+    text: "tel 020 7946 0958"
+    expect: []
+  - name: bare ten digits without a default region
+    text: "phone 4155552671"
+    expect: []
+  - name: unassigned country code
+    text: "id +999 123 456 789"
+    expect: []
+  - name: US number with exchange starting 0
+    text: "call +1 415 055 2671"
+    expect: []
+  - name: US number with area code starting 1
+    text: "call +1 155 555 2671"
+    expect: []
+  - name: too short
+    text: "code +1234567"
+    expect: []
+  - name: too long
+    text: "id +1234567890123456"
+    expect: []
+  - name: plus inside a longer number
+    text: "ref 12+14155552671"
+    expect: []
+  - name: embedded in a longer token
+    text: "key abc+14155552671"
+    expect: []
+  - name: followed by more digits
+    text: "serial +141555526719"
+    expect: []
+  - name: card number is not a phone
+    text: "card 4111 1111 1111 1111"
+    expect: []
+  - name: ISO date is not a phone
+    text: "released 2024-01-15 ok"
+    expect: []
+  - name: dotted IP is not a phone
+    text: "host 10.20.30.40 up"
+    expect: []
+  - name: GB number with a wrong leading digit
+    text: "tel +44 40 7946 0958"
+    expect: []
+  - name: FR number with the wrong length
+    text: "tel +33 6 12 34 56"
+    expect: []

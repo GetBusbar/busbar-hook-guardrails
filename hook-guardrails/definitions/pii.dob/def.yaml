@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.dob
+version: 1
+title: Date of birth
+description: >
+  A calendar-valid date written as a date of birth: a date next to a word such as DOB, date of birth, born,
+  birthday, geboren or fecha de nacimiento. A date on its own is never reported, in any pack.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: dob
+    class: context
+    pattern: >-
+      (?-u:\b)(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{4}|[0-9]{1,2}(?:st|nd|rd|th)?(?:[ .-]{1,2}|[ ]{1,2}(?:of|de)[ ]{1,2})(?i:january|januar|janvier|jan|february|februar|février|fevrier|feb|febrero|enero|march|märz|marz|marzo|mars|mar|april|avril|abril|apr|may|mai|mayo|june|juni|juin|junio|jun|july|juli|juillet|julio|jul|august|août|aout|agosto|aug|september|septembre|septiembre|setiembre|sept|sep|october|oktober|octobre|octubre|oct|november|novembre|noviembre|nov|december|dezember|décembre|decembre|diciembre|dec)(?:[ .,-]{1,3}|[ ]{1,2}de[ ]{1,2})[0-9]{4}|(?i:january|januar|janvier|jan|february|februar|février|fevrier|feb|febrero|enero|march|märz|marz|marzo|mars|mar|april|avril|abril|apr|may|mai|mayo|june|juni|juin|junio|jun|july|juli|juillet|julio|jul|august|août|aout|agosto|aug|september|septembre|septiembre|setiembre|sept|sep|october|oktober|octobre|octubre|oct|november|novembre|noviembre|nov|december|dezember|décembre|decembre|diciembre|dec)\.? {1,2}[0-9]{1,2}(?:st|nd|rd|th)?[ ,]{1,3}[0-9]{4})(?-u:\b)
+    validators: [pii_dob_date]
+    context:
+      words:
+        - "dob "
+        - "dob:"
+        - "dob."
+        - "dob,"
+        - "dob)"
+        - "dob-"
+        - "dob="
+        - "(dob"
+        - "d.o.b"
+        - "date of birth"
+        - "birth date"
+        - "birthdate"
+        - "birthday"
+        - "born"
+        - "birth"
+        - "geboren"
+        - "geburtsdatum"
+        - "geburtstag"
+        - "né le"
+        - "née le"
+        - "né en"
+        - "née en"
+        - "date de naissance"
+        - "naissance"
+        - "fecha de nacimiento"
+        - "nacido"
+        - "nacida"
+        - "cumpleaños"
+        - "data di nascita"
+        - "nato il"
+        - "nata il"
+        - "data de nascimento"
+        - "nascimento"
+      window: 48
+    confidence: { base: 0.5, with_context: 0.95 }
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[DOB]'
+guarantee: >
+  Reports only a date that sits within 48 bytes of a birth-related word (that word is always required, packs
+  included) and that is a real Gregorian calendar date (leap years honoured). Formats: ISO y-m-d, numeric d/m/y
+  and m/d/y (either reading may be valid) with a four-digit year and separators - / ., and d Month y or Month d, y
+  in English, French, German and Spanish. Plausible birth years are 1900 to 2030: the upper bound is hard-coded
+  because the scanner never reads a clock, so it must be raised by a release when the present passes it.
+  Two-digit years, compact yyyymmdd, dates split across words or lines, and dates written out in words are not
+  detected. The context list is a plain case-insensitive substring match, so words such as born also match
+  inside longer words (newborn). A date with no nearby birth word is never reported.
+corpus: corpus/pii.dob/

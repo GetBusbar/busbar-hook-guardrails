@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+id: secrets.jwt-bearer
+version: 1
+title: JWTs, bearer tokens and credentials in URLs
+description: >
+  Three variants. jwt: three base64url segments whose first decodes to a JSON object with an "alg" member
+  (checked by a validator). bearer: the token after "Bearer" (as in an Authorization header), which must be at
+  least 20 characters, mix character classes and pass an entropy floor. url-credentials: the password in
+  scheme://user:password@host; only the password is masked.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, tool_description, agent_message, transcript, url]
+variants:
+  - id: jwt
+    class: format
+    pattern: '(?-u:\b)eyJ[A-Za-z0-9_-]{6,512}\.[A-Za-z0-9_-]{2,2048}\.[A-Za-z0-9_-]{1,1024}'
+    keywords: [eyj]
+    validators: [jwt_bearer_header]
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: mask
+  - id: bearer
+    class: format
+    pattern: '(?-u:\b)(?i:bearer)[ \t]{1,8}([A-Za-z0-9._~+/=-]{19,2047}[A-Za-z0-9_~+/=-])'
+    keywords: [bearer]
+    secret_group: 1
+    entropy: 3.5
+    validators: [jwt_bearer_token_shape]
+    stopwords: [example, your, placeholder, redacted, xxxx]
+    context:
+      words: [authorization, header, curl, "-h", token, auth]
+      window: 48
+    confidence: { base: 0.85, with_context: 0.95 }
+    default_action: mask
+  - id: url-credentials
+    class: format
+    pattern: '(?-u:\b)[A-Za-z][A-Za-z0-9+.-]{1,15}://[A-Za-z0-9_.~%!$&*+,;=-]{1,128}:([A-Za-z0-9_.~%!$&*+,;=-]{3,128})@[A-Za-z0-9.-]{1,253}'
+    keywords: ["://"]
+    secret_group: 1
+    stopwords: [password, passwd, changeme, example, xxxx, "****"]
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: mask
+threshold: 0.8
+rank: 85
+mask:
+  placeholder: '[TOKEN]'
+guarantee: >
+  JWTs are found only when the header decodes to JSON with an "alg" member; unsigned tokens with an empty
+  signature segment and tokens split across lines are not detected. Bearer tokens need 20 or more characters,
+  at least two character classes and entropy of 3.5 bits per byte, so short or word-like tokens are missed.
+  URL passwords containing characters outside the RFC 3986 userinfo set (raw "@", "/", "?", "#", "'" or
+  spaces) are not detected; percent-encoded passwords are. A bearer JWT is reported by both the jwt and bearer
+  variants. Masked whole when the value fits the holdback (streamed) or the body (non-streamed).

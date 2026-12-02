@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: simple id
+    text: "badge EMP-123456 here"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect:
+      - { variant: pattern, match: "EMP-123456" }
+  - name: two matches
+    text: "EMP-111111 and EMP-222222"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect:
+      - { variant: pattern, match: "EMP-111111" }
+      - { variant: pattern, match: "EMP-222222" }
+  - name: two patterns
+    text: "EMP-123456 proj-alpha"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }, { id: proj, regex: "proj-[a-z]{1,16}" }] }
+    expect:
+      - { variant: pattern, match: "EMP-123456" }
+      - { variant: pattern, match: "proj-alpha" }
+  - name: case insensitive
+    text: "emp-123456"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}", case_insensitive: true }] }
+    expect:
+      - { variant: pattern, match: "emp-123456" }
+  - name: output direction
+    text: "see EMP-654321"
+    direction: output
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect:
+      - { variant: pattern, match: "EMP-654321" }
+  - name: kind listed
+    text: "EMP-123456"
+    kind: user
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}", kinds: [user] }] }
+    expect:
+      - { variant: pattern, match: "EMP-123456" }
+  - name: tool result kind
+    text: "key EMP-123456"
+    kind: tool_result
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}", kinds: [tool_result] }] }
+    expect:
+      - { variant: pattern, match: "EMP-123456" }
+  - name: alternation
+    text: "internal only: codename NIGHTJAR"
+    params: { patterns: [{ id: cn, regex: "codename (?:NIGHTJAR|HERON)" }] }
+    expect:
+      - { variant: pattern, match: "codename NIGHTJAR" }
+  - name: fullwidth digits are normalised
+    text: "EMP-１２３４５６"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect:
+      - { variant: pattern, match: "EMP-１２３４５６" }
+  - name: case sensitive by default
+    text: "emp-123456"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect: []
+  - name: kind not listed
+    text: "EMP-123456"
+    kind: user
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}", kinds: [system] }] }
+    expect: []
+  - name: near miss too short
+    text: "EMP-12345"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect: []
+  - name: word boundary respected
+    text: "superEMP-123456"
+    params: { patterns: [{ id: emp, regex: '(?-u:\b)EMP-[0-9]{6}' }] }
+    expect: []
+  - name: no match in plain text
+    text: "nothing to see here"
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect: []
+  - name: empty text
+    text: ""
+    params: { patterns: [{ id: emp, regex: "EMP-[0-9]{6}" }] }
+    expect: []
+  - name: wrong case literal
+    text: "project phoenix"
+    params: { patterns: [{ id: p, regex: "PHOENIX" }] }
+    expect: []

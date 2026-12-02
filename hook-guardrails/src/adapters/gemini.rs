@@ -1,0 +1,1021 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Gemini generateContent / streamGenerateContent (JSON and SSE; also JSON-array streams). Vertex AI uses the
+//! same bodies.
+//!
+//! Request: `contents[].parts[]` (role `user` / `model`; "new" is after the last `model` content),
+//! `systemInstruction` (history, GUARDRAILS §11a O12), `tools[].functionDeclarations[].description`, and
+//! `generationConfig.responseLogprobs` / `logprobs` (wants logprobs). Response: `candidates[].content.parts[]`
+//! and grounding snippets. Streams: `alt=sse` events and the JSON-array stream (`[{...},{...}`), each element a
+//! `GenerateContentResponse`; text is joined per candidate index and stays open until `finishReason`.
+//!
+//! Part fields: `text` (by role; `thought: true` → `reasoning`), `functionCall.args` strings → `tool_call`,
+//! `functionResponse.response` strings → `tool_result`, `executableCode.code` → `tool_call`,
+//! `codeExecutionResult.output` → `tool_result`, base64 `inlineData` with a `text/*` `mimeType` → decoded;
+//! other `inlineData` and `fileData` → opaque. Keys are matched in camelCase or snake_case (the REST API takes
+//! both).
+//!
+//! Signed scope (GUARDRAILS §2, §11a O21): thought parts; any part carrying `thoughtSignature` (on a
+//! `functionCall` part this covers its arguments); and, conservatively, all model text of a turn (content or
+//! candidate) that has a thought part or a signature on a non-call part, because in streams the signature can
+//! arrive on a later, empty part. In a continued stream window (`prefix_len > 0`) the thought part may lie
+//! before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window shows no thinking
+//! (`thoughtsTokenCount` absent or 0).
+
+use super::{push_base64, push_json, push_single, sse_events, Adapter, Cx, ParseError, Parsed};
+use crate::json::{self, index_at, End, JStr, PathSeg, Visitor};
+use crate::types::{Direction, SpanKind};
+use crate::view::Stream;
+
+/// The adapter.
+pub struct Gemini;
+
+/// The instance.
+pub static ADAPTER: Gemini = Gemini;
+
+impl Adapter for Gemini {
+    fn name(&self) -> &'static str {
+        "gemini"
+    }
+
+    fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+        match cx.direction {
+            Direction::Send => parse_request(buf, out),
+            Direction::Output if cx.is_sse(buf) => {
+                parse_sse(buf, cx, out);
+                Ok(())
+            }
+            Direction::Output => {
+                let i = skip_ws(buf, 0);
+                match buf.get(i) {
+                    Some(&b'[') => parse_array(buf, i + 1, cx, out),
+                    // A JSON-array stream resynced at an element boundary (GUARDRAILS §11a O22).
+                    Some(&b',') => parse_array(buf, i, cx, out),
+                    _ => parse_response(buf, out),
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Path matching (camelCase or snake_case keys).
+
+/// Whether a raw key equals a camelCase name, also accepting its snake_case spelling.
+fn key_eq(raw: &[u8], camel: &[u8]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < raw.len() && j < camel.len() {
+        if raw[i] == b'_'
+            && i + 1 < raw.len()
+            && raw[i + 1].is_ascii_lowercase()
+            && camel[j] == raw[i + 1].to_ascii_uppercase()
+        {
+            i += 2;
+            j += 1;
+            continue;
+        }
+        if raw[i] != camel[j] {
+            return false;
+        }
+        i += 1;
+        j += 1;
+    }
+    i == raw.len() && j == camel.len()
+}
+
+fn seg_is(s: &PathSeg<'_>, pat: &str) -> bool {
+    pat == "*"
+        || match s {
+            PathSeg::Key(k) => key_eq(k, pat.as_bytes()),
+            PathSeg::Index(_) => false,
+        }
+}
+
+/// `path_is` with snake_case tolerance.
+fn at(p: &[PathSeg<'_>], pat: &[&str]) -> bool {
+    p.len() == pat.len() && p.iter().zip(pat).all(|(s, q)| seg_is(s, q))
+}
+
+/// `path_starts` with snake_case tolerance.
+fn starts(p: &[PathSeg<'_>], pat: &[&str]) -> bool {
+    p.len() >= pat.len() && at(&p[..pat.len()], pat)
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_u64(raw: &[u8]) -> Option<u64> {
+    std::str::from_utf8(raw).ok().and_then(|s| s.parse().ok())
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// One walk over a request body or one response chunk.
+
+/// Who a part belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// `systemInstruction.parts[]`.
+    System,
+    /// `contents[i].parts[]`.
+    Msg(u32),
+    /// `candidates[i].content.parts[]` (array position).
+    Cand(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Text,
+    Args,
+    FnResponse,
+    Code,
+    CodeOutput,
+    Data,
+}
+
+/// A part's strings, held until the part is complete (key order is free: `thought`, `thoughtSignature` and
+/// `mimeType` can follow the text they qualify).
+struct Part {
+    owner: Owner,
+    thought: bool,
+    sig: bool,
+    call: bool,
+    file: bool,
+    nested_opaque: u32,
+    mime: Vec<u8>,
+    texts: Vec<(Field, JStr)>,
+}
+
+impl Part {
+    fn new(owner: Owner) -> Part {
+        Part {
+            owner,
+            thought: false,
+            sig: false,
+            call: false,
+            file: false,
+            nested_opaque: 0,
+            mime: Vec::new(),
+            texts: Vec::new(),
+        }
+    }
+
+    /// Whether this part signs its turn's model text.
+    fn signs_text(&self) -> bool {
+        self.thought || (self.sig && !self.call)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Request,
+    Chunk,
+}
+
+struct Walk<'b> {
+    buf: &'b [u8],
+    mode: Mode,
+    parts: Vec<Part>,
+    cur: Option<Part>,
+    // Request.
+    roles: Vec<(u32, &'b [u8])>,
+    system_plain: Vec<JStr>,
+    tool_desc: Vec<JStr>,
+    logprobs: bool,
+    // Response chunk.
+    cand_index: Vec<(u32, u32)>,
+    finished: Vec<u32>,
+    extra: Vec<JStr>,
+    usage_seen: bool,
+    thoughts: bool,
+}
+
+impl<'b> Walk<'b> {
+    fn new(buf: &'b [u8], mode: Mode) -> Walk<'b> {
+        Walk {
+            buf,
+            mode,
+            parts: Vec::new(),
+            cur: None,
+            roles: Vec::new(),
+            system_plain: Vec::new(),
+            tool_desc: Vec::new(),
+            logprobs: false,
+            cand_index: Vec::new(),
+            finished: Vec::new(),
+            extra: Vec::new(),
+            usage_seen: false,
+            thoughts: false,
+        }
+    }
+
+    /// The part a path is inside, and the depth of the part object.
+    fn part_at(&self, p: &[PathSeg<'_>]) -> Option<(Owner, usize)> {
+        match self.mode {
+            Mode::Request => {
+                if starts(p, &["contents", "*", "parts", "*"]) {
+                    let m = index_at(p, 1)?;
+                    index_at(p, 3)?;
+                    Some((Owner::Msg(m), 4))
+                } else if starts(p, &["systemInstruction", "parts", "*"]) {
+                    index_at(p, 2)?;
+                    Some((Owner::System, 3))
+                } else {
+                    None
+                }
+            }
+            Mode::Chunk => {
+                if starts(p, &["candidates", "*", "content", "parts", "*"]) {
+                    let c = index_at(p, 1)?;
+                    index_at(p, 4)?;
+                    Some((Owner::Cand(c), 5))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Keep a part cut off by the end of the buffer.
+    fn finish(&mut self) {
+        if let Some(part) = self.cur.take() {
+            self.parts.push(part);
+        }
+    }
+
+    /// The candidate index of array position `pos`.
+    fn cand_of(&self, pos: u32) -> u32 {
+        self.cand_index
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .map_or(pos, |(_, i)| *i)
+    }
+}
+
+impl<'a> Visitor<'a> for Walk<'a> {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if !is_obj {
+            return;
+        }
+        if let Some((owner, d)) = self.part_at(p) {
+            if p.len() == d {
+                self.cur = Some(Part::new(owner));
+                return;
+            }
+            let Some(cur) = self.cur.as_mut() else { return };
+            let rest = &p[d..];
+            if at(rest, &["functionCall"]) {
+                cur.call = true;
+            } else if at(rest, &["fileData"]) {
+                cur.file = true;
+            }
+            return;
+        }
+        if self.mode == Mode::Chunk && at(p, &["usageMetadata"]) {
+            self.usage_seen = true;
+        }
+    }
+
+    fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if !is_obj {
+            return;
+        }
+        if let Some((_, d)) = self.part_at(p) {
+            if p.len() == d {
+                if let Some(part) = self.cur.take() {
+                    self.parts.push(part);
+                }
+            }
+        }
+    }
+
+    fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        if let Some((_, d)) = self.part_at(p) {
+            if p.len() <= d {
+                return;
+            }
+            let buf = self.buf;
+            let Some(cur) = self.cur.as_mut() else { return };
+            let rest = &p[d..];
+            if at(rest, &["text"]) {
+                cur.texts.push((Field::Text, s));
+            } else if at(rest, &["thoughtSignature"]) {
+                cur.sig = true;
+            } else if starts(rest, &["functionCall", "args"]) {
+                cur.call = true;
+                cur.texts.push((Field::Args, s));
+            } else if starts(rest, &["functionResponse", "response"]) {
+                cur.texts.push((Field::FnResponse, s));
+            } else if starts(rest, &["functionResponse", "parts"]) {
+                // Multimodal function responses: nested media is opaque.
+                if matches!(rest.last(), Some(PathSeg::Key(k)) if key_eq(k, b"data") || key_eq(k, b"fileUri"))
+                {
+                    cur.nested_opaque += 1;
+                }
+            } else if at(rest, &["inlineData", "mimeType"]) {
+                cur.mime = json::str_value(buf, s).to_vec();
+            } else if at(rest, &["inlineData", "data"]) {
+                cur.texts.push((Field::Data, s));
+            } else if starts(rest, &["fileData"]) {
+                cur.file = true;
+            } else if at(rest, &["executableCode", "code"]) {
+                cur.texts.push((Field::Code, s));
+            } else if at(rest, &["codeExecutionResult", "output"]) {
+                cur.texts.push((Field::CodeOutput, s));
+            }
+            return;
+        }
+        match self.mode {
+            Mode::Request => {
+                if at(p, &["contents", "*", "role"]) {
+                    if let Some(i) = index_at(p, 1) {
+                        self.roles.push((i, json::str_value(self.buf, s)));
+                    }
+                } else if at(p, &["systemInstruction"]) || at(p, &["systemInstruction", "text"]) {
+                    self.system_plain.push(s);
+                } else if at(
+                    p,
+                    &["tools", "*", "functionDeclarations", "*", "description"],
+                ) {
+                    self.tool_desc.push(s);
+                }
+            }
+            Mode::Chunk => {
+                if at(p, &["candidates", "*", "finishReason"]) {
+                    if let Some(i) = index_at(p, 1) {
+                        self.finished.push(i);
+                    }
+                } else if at(
+                    p,
+                    &[
+                        "candidates",
+                        "*",
+                        "groundingMetadata",
+                        "groundingSupports",
+                        "*",
+                        "segment",
+                        "text",
+                    ],
+                ) || at(
+                    p,
+                    &[
+                        "candidates",
+                        "*",
+                        "groundingMetadata",
+                        "groundingChunks",
+                        "*",
+                        "retrievedContext",
+                        "text",
+                    ],
+                ) {
+                    self.extra.push(s);
+                }
+            }
+        }
+    }
+
+    fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        if let Some((_, d)) = self.part_at(p) {
+            if p.len() > d && at(&p[d..], &["thought"]) && raw == b"true" {
+                if let Some(cur) = self.cur.as_mut() {
+                    cur.thought = true;
+                }
+            }
+            return;
+        }
+        match self.mode {
+            Mode::Request => {
+                if (at(p, &["generationConfig", "responseLogprobs"]) && raw == b"true")
+                    || (at(p, &["generationConfig", "logprobs"]) && raw != b"null" && raw != b"0")
+                {
+                    self.logprobs = true;
+                }
+            }
+            Mode::Chunk => {
+                if at(p, &["candidates", "*", "index"]) {
+                    if let (Some(pos), Some(n)) = (index_at(p, 1), parse_u64(raw)) {
+                        self.cand_index.push((pos, n as u32));
+                    }
+                } else if at(p, &["usageMetadata", "thoughtsTokenCount"])
+                    && parse_u64(raw).is_some_and(|n| n > 0)
+                {
+                    self.thoughts = true;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Whole bodies: request and non-streamed response.
+
+/// Push one base64 `inlineData` part (`text/*` decoded, anything else opaque).
+fn push_data(out: &mut Parsed, buf: &[u8], part: &Part, s: JStr, kind: SpanKind, new: bool) {
+    if !part.mime.starts_with(b"text/") {
+        out.opaque_parts += 1;
+        return;
+    }
+    let mut st = Stream::new(kind, new, part.sig);
+    if push_base64(&mut st, buf, s) {
+        out.streams.push(st);
+    } else {
+        out.opaque_parts += 1;
+    }
+}
+
+/// Emit a complete part as one stream per string. `text_signed`: its turn's model text is signed.
+fn emit_part(
+    out: &mut Parsed,
+    buf: &[u8],
+    part: &Part,
+    kind: SpanKind,
+    new: bool,
+    text_signed: bool,
+) {
+    for &(f, s) in &part.texts {
+        match f {
+            Field::Text if part.thought => push_single(out, buf, s, SpanKind::Reasoning, new, true),
+            Field::Text => push_single(out, buf, s, kind, new, part.sig || text_signed),
+            Field::Args | Field::Code => push_single(
+                out,
+                buf,
+                s,
+                SpanKind::ToolCall,
+                new,
+                part.sig || part.thought,
+            ),
+            Field::FnResponse | Field::CodeOutput => {
+                push_single(out, buf, s, SpanKind::ToolResult, new, part.sig)
+            }
+            Field::Data => push_data(out, buf, part, s, kind, new),
+        }
+    }
+    if part.file {
+        out.opaque_parts += 1;
+    }
+    out.opaque_parts += part.nested_opaque;
+}
+
+fn role_kind(role: &[u8]) -> SpanKind {
+    match role {
+        b"model" | b"assistant" => SpanKind::Assistant,
+        b"function" | b"tool" => SpanKind::ToolResult,
+        _ => SpanKind::User,
+    }
+}
+
+fn role_of<'b>(roles: &[(u32, &'b [u8])], m: u32) -> &'b [u8] {
+    roles
+        .iter()
+        .find(|(i, _)| *i == m)
+        .map_or(b"user".as_slice(), |(_, r)| *r)
+}
+
+fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walk::new(buf, Mode::Request);
+    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))?;
+    w.finish();
+    let is_model = |m: u32| matches!(role_of(&w.roles, m), b"model" | b"assistant");
+    let last_model = w
+        .roles
+        .iter()
+        .filter(|(_, r)| matches!(*r, b"model" | b"assistant"))
+        .map(|(m, _)| *m)
+        .max();
+    let signed_msgs: Vec<u32> = w
+        .parts
+        .iter()
+        .filter(|p| p.signs_text())
+        .filter_map(|p| match p.owner {
+            Owner::Msg(m) if is_model(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    for &s in &w.system_plain {
+        push_single(out, buf, s, SpanKind::System, false, false);
+    }
+    for part in &w.parts {
+        match part.owner {
+            Owner::System => emit_part(out, buf, part, SpanKind::System, false, false),
+            Owner::Msg(m) => {
+                let new = last_model.is_none_or(|a| m > a);
+                emit_part(
+                    out,
+                    buf,
+                    part,
+                    role_kind(role_of(&w.roles, m)),
+                    new,
+                    signed_msgs.contains(&m),
+                );
+            }
+            Owner::Cand(_) => {}
+        }
+    }
+    for &s in &w.tool_desc {
+        push_single(out, buf, s, SpanKind::ToolDescription, true, false);
+    }
+    out.wants_logprobs |= w.logprobs;
+    Ok(())
+}
+
+fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walk::new(buf, Mode::Chunk);
+    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))?;
+    w.finish();
+    let signed_cands: Vec<u32> = w
+        .parts
+        .iter()
+        .filter(|p| p.signs_text())
+        .filter_map(|p| match p.owner {
+            Owner::Cand(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    for part in &w.parts {
+        if let Owner::Cand(c) = part.owner {
+            emit_part(
+                out,
+                buf,
+                part,
+                SpanKind::Assistant,
+                true,
+                signed_cands.contains(&c),
+            );
+        }
+    }
+    for &s in &w.extra {
+        push_single(out, buf, s, SpanKind::Assistant, true, false);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Streams: SSE events or JSON-array elements, each a GenerateContentResponse.
+
+/// State across the chunks of one stream buffer.
+#[derive(Default)]
+struct Joined {
+    /// `(candidate index, is thought, stream index)`.
+    streams: Vec<(u32, bool, usize)>,
+    /// Candidates whose model text is signed by a part seen in this buffer.
+    signed: Vec<u32>,
+    usage_seen: bool,
+    thoughts: bool,
+}
+
+impl Joined {
+    fn get(&mut self, out: &mut Parsed, cand: u32, thought: bool) -> usize {
+        if let Some(&(_, _, i)) = self
+            .streams
+            .iter()
+            .find(|(c, t, _)| *c == cand && *t == thought)
+        {
+            return i;
+        }
+        let kind = if thought {
+            SpanKind::Reasoning
+        } else {
+            SpanKind::Assistant
+        };
+        out.streams.push(Stream::new(kind, true, thought));
+        let i = out.streams.len() - 1;
+        self.streams.push((cand, thought, i));
+        i
+    }
+
+    /// Fold one walked chunk into the output.
+    fn chunk(&mut self, out: &mut Parsed, buf: &[u8], w: &Walk<'_>) {
+        for part in &w.parts {
+            let Owner::Cand(pos) = part.owner else {
+                continue;
+            };
+            let cand = w.cand_of(pos);
+            if part.signs_text() && !self.signed.contains(&cand) {
+                self.signed.push(cand);
+            }
+            for &(f, s) in &part.texts {
+                match f {
+                    Field::Text => {
+                        if s.complete && s.raw_start == s.raw_end {
+                            continue;
+                        }
+                        let i = self.get(out, cand, part.thought);
+                        let st = &mut out.streams[i];
+                        push_json(st, buf, s);
+                        st.open = true;
+                    }
+                    Field::Args | Field::Code => push_single(
+                        out,
+                        buf,
+                        s,
+                        SpanKind::ToolCall,
+                        true,
+                        part.sig || part.thought,
+                    ),
+                    Field::FnResponse | Field::CodeOutput => {
+                        push_single(out, buf, s, SpanKind::ToolResult, true, part.sig)
+                    }
+                    Field::Data => push_data(out, buf, part, s, SpanKind::Assistant, true),
+                }
+            }
+            if part.file {
+                out.opaque_parts += 1;
+            }
+            out.opaque_parts += part.nested_opaque;
+        }
+        for &s in &w.extra {
+            push_single(out, buf, s, SpanKind::Assistant, true, false);
+        }
+        for &pos in &w.finished {
+            let cand = w.cand_of(pos);
+            for &(c, _, i) in &self.streams {
+                if c == cand {
+                    out.streams[i].open = false;
+                }
+            }
+        }
+        self.usage_seen |= w.usage_seen;
+        self.thoughts |= w.thoughts;
+    }
+
+    /// Settle the signed flag of each joined text stream (GUARDRAILS §2, §11a O21).
+    fn settle(&self, out: &mut Parsed, cx: &Cx<'_>) {
+        // A continued window may have its thought part before PRIOR_TAIL: signed unless the window's usage
+        // metadata shows no thinking.
+        let unseen_thinking =
+            (cx.continued || cx.prefix_len > 0) && (self.thoughts || !self.usage_seen);
+        for &(c, thought, i) in &self.streams {
+            if !thought && (unseen_thinking || self.signed.contains(&c)) {
+                out.streams[i].signed = true;
+            }
+        }
+    }
+}
+
+fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) {
+    let mut j = Joined::default();
+    for ev in sse_events(buf, 0) {
+        let data = &buf[ev.data_start..ev.data_end];
+        if data.starts_with(b"[DONE]") {
+            continue;
+        }
+        let mut w = Walk::new(buf, Mode::Chunk);
+        // Walk within the full buffer so offsets are absolute; a malformed event is skipped.
+        if json::walk(&buf[..ev.data_end], ev.data_start, &mut w).is_err() {
+            continue;
+        }
+        w.finish();
+        j.chunk(out, buf, &w);
+    }
+    j.settle(out, cx);
+}
+
+/// The JSON-array stream (`streamGenerateContent` without `alt=sse`): `[{...},\r\n{...}` growing until `]`.
+/// Parsed element by element from `from` (after the `[`, or at the `,` before an element when resynced); a
+/// cut-off last element is read as far as it goes.
+fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+    let mut j = Joined::default();
+    let mut i = from;
+    let mut any = false;
+    loop {
+        while i < buf.len() && matches!(buf[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
+            i += 1;
+        }
+        if i >= buf.len() || buf[i] == b']' {
+            break;
+        }
+        if buf[i] != b'{' {
+            if !any {
+                return Err(ParseError::Malformed("gemini stream"));
+            }
+            break;
+        }
+        let mut w = Walk::new(buf, Mode::Chunk);
+        match json::walk(buf, i, &mut w) {
+            Ok(End::Complete(end)) => {
+                w.finish();
+                j.chunk(out, buf, &w);
+                any = true;
+                i = end;
+            }
+            Ok(End::Truncated) => {
+                w.finish();
+                j.chunk(out, buf, &w);
+                break;
+            }
+            Err(_) if !any => return Err(ParseError::Malformed("gemini stream")),
+            Err(_) => break,
+        }
+    }
+    j.settle(out, cx);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cx(direction: Direction, content_type: &str, prefix_len: usize) -> Cx<'_> {
+        Cx {
+            direction,
+            path: "/v1beta/models/gemini-2.5-pro:generateContent",
+            content_type,
+            prefix_len,
+            continued: prefix_len > 0,
+            is_final: true,
+        }
+    }
+
+    fn parse_at(buf: &[u8], direction: Direction, ct: &str, prefix_len: usize) -> Parsed {
+        let mut out = Parsed::default();
+        ADAPTER
+            .parse(buf, &cx(direction, ct, prefix_len), &mut out)
+            .expect("parse");
+        out
+    }
+
+    fn parse(buf: &[u8], direction: Direction, ct: &str) -> Parsed {
+        parse_at(buf, direction, ct, 0)
+    }
+
+    /// `(kind, new, signed, open, text)`.
+    type Row = (SpanKind, bool, bool, bool, String);
+
+    fn texts(out: &Parsed) -> Vec<Row> {
+        out.streams
+            .iter()
+            .map(|s| {
+                (
+                    s.kind,
+                    s.new,
+                    s.signed,
+                    s.open,
+                    String::from_utf8_lossy(&s.text).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn find<'t>(t: &'t [Row], s: &str) -> &'t Row {
+        t.iter()
+            .find(|x| x.4 == s)
+            .unwrap_or_else(|| panic!("no stream {s:?} in {t:?}"))
+    }
+
+    #[test]
+    fn snake_case_keys_match() {
+        assert!(key_eq(b"inline_data", b"inlineData"));
+        assert!(key_eq(b"inlineData", b"inlineData"));
+        assert!(key_eq(b"function_declarations", b"functionDeclarations"));
+        assert!(!key_eq(b"inline", b"inlineData"));
+        assert!(!key_eq(b"inlinedata", b"inlineData"));
+    }
+
+    #[test]
+    fn request_kinds_history_signed_and_logprobs() {
+        // "aGVsbG8gZG9j" = "hello doc"
+        let body = br#"{
+          "systemInstruction":{"parts":[{"text":"be terse"}]},
+          "contents":[
+            {"role":"user","parts":[{"text":"old q"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},
+            {"role":"model","parts":[
+              {"text":"plan","thought":true},
+              {"text":"old answer"},
+              {"functionCall":{"name":"f","args":{"q":"lookup","n":{"deep":"x1"}}},"thoughtSignature":"c2ln"}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"f","response":{"out":"tool out"}}}]},
+            {"role":"user","parts":[{"text":"new q"},
+              {"inline_data":{"mime_type":"text/plain","data":"aGVsbG8gZG9j"}},
+              {"file_data":{"mime_type":"application/pdf","file_uri":"gs://b/x.pdf"}}]}],
+          "tools":[{"functionDeclarations":[{"name":"f","description":"does f","parameters":{}}]}],
+          "generationConfig":{"responseLogprobs":true,"logprobs":3}}"#;
+        let out = parse(body, Direction::Send, "application/json");
+        assert!(out.wants_logprobs);
+        assert_eq!(out.opaque_parts, 2);
+        let t = texts(&out);
+        let row = |s: &str| {
+            let r = find(&t, s);
+            (r.0, r.1, r.2)
+        };
+        assert_eq!(row("be terse"), (SpanKind::System, false, false));
+        assert_eq!(row("old q"), (SpanKind::User, false, false));
+        assert_eq!(row("plan"), (SpanKind::Reasoning, false, true));
+        // Model text in a turn with a thought part is signed.
+        assert_eq!(row("old answer"), (SpanKind::Assistant, false, true));
+        assert_eq!(row("lookup"), (SpanKind::ToolCall, false, true));
+        assert_eq!(row("x1"), (SpanKind::ToolCall, false, true));
+        assert_eq!(row("tool out"), (SpanKind::ToolResult, true, false));
+        assert_eq!(row("new q"), (SpanKind::User, true, false));
+        assert_eq!(row("hello doc"), (SpanKind::User, true, false));
+        assert_eq!(row("does f"), (SpanKind::ToolDescription, true, false));
+        assert!(!t
+            .iter()
+            .any(|x| x.4 == "f" || x.4 == "c2ln" || x.4 == "AAAA"));
+    }
+
+    #[test]
+    fn request_without_logprobs_or_thoughts() {
+        let body =
+            br#"{"contents":[{"role":"model","parts":[{"text":"a"}]},{"parts":[{"text":"b"}]}],
+          "generationConfig":{"responseLogprobs":false,"temperature":0.2}}"#;
+        let out = parse(body, Direction::Send, "application/json");
+        assert!(!out.wants_logprobs);
+        let t = texts(&out);
+        assert_eq!(
+            (find(&t, "a").0, find(&t, "a").1, find(&t, "a").2),
+            (SpanKind::Assistant, false, false)
+        );
+        assert_eq!((find(&t, "b").0, find(&t, "b").1), (SpanKind::User, true));
+    }
+
+    #[test]
+    fn response_kinds_and_signed_scope() {
+        let body = br#"{"candidates":[
+            {"content":{"role":"model","parts":[
+              {"text":"thinking hard","thought":true},
+              {"text":"answer one"},
+              {"functionCall":{"name":"f","args":{"q":"arg"}},"thoughtSignature":"c2ln"}]},
+             "finishReason":"STOP","index":0,
+             "groundingMetadata":{"groundingSupports":[{"segment":{"startIndex":0,"endIndex":3,"text":"snippet"}}]}},
+            {"content":{"role":"model","parts":[{"text":"answer two"},
+              {"functionCall":{"name":"g","args":{"q":"plain arg"}}}]},"finishReason":"STOP","index":1}],
+          "usageMetadata":{"promptTokenCount":3,"thoughtsTokenCount":12},
+          "logprobsResult":{"chosenCandidates":[{"token":"ans","logProbability":-0.1}]}}"#;
+        let out = parse(body, Direction::Output, "application/json");
+        let t = texts(&out);
+        let row = |s: &str| {
+            let r = find(&t, s);
+            (r.0, r.2, r.3)
+        };
+        assert_eq!(row("thinking hard"), (SpanKind::Reasoning, true, false));
+        assert_eq!(row("answer one"), (SpanKind::Assistant, true, false));
+        assert_eq!(row("arg"), (SpanKind::ToolCall, true, false));
+        assert_eq!(row("snippet"), (SpanKind::Assistant, false, false));
+        assert_eq!(row("answer two"), (SpanKind::Assistant, false, false));
+        assert_eq!(row("plain arg"), (SpanKind::ToolCall, false, false));
+        assert!(!t.iter().any(|x| x.4 == "ans"));
+        assert!(t.iter().all(|x| x.1));
+    }
+
+    #[test]
+    fn sse_joins_per_candidate_and_closes_on_finish() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"card 4111 1111\"}],\"role\":\"model\"},\"index\":0}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2}}\r\n\r\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" 1111 1111\"}],\"role\":\"model\"},\"index\":0},",
+            "{\"content\":{\"parts\":[{\"text\":\"other\"}],\"role\":\"model\"},\"index\":1}]}\r\n\r\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" ok\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}]}\r\n\r\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let t = texts(&out);
+        let a = find(&t, "card 4111 1111 1111 1111 ok");
+        assert_eq!((a.0, a.2, a.3), (SpanKind::Assistant, false, false));
+        let b = find(&t, "other");
+        assert_eq!((b.0, b.2, b.3), (SpanKind::Assistant, false, true));
+        assert_eq!(out.streams[0].segs.len(), 3);
+    }
+
+    #[test]
+    fn sse_thought_then_text_is_signed() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"pondering\",\"thought\":true}],\"role\":\"model\"}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"the answer\"}],\"role\":\"model\"}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"c2ln\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let t = texts(&out);
+        assert_eq!(t.len(), 2);
+        let r = find(&t, "pondering");
+        assert_eq!((r.0, r.2, r.3), (SpanKind::Reasoning, true, false));
+        let a = find(&t, "the answer");
+        assert_eq!((a.0, a.2, a.3), (SpanKind::Assistant, true, false));
+    }
+
+    #[test]
+    fn sse_signature_on_later_part_signs_earlier_text() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"plain words\"}],\"role\":\"model\"}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"c2ln\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(out.streams.iter().all(|s| s.signed));
+    }
+
+    #[test]
+    fn continued_window_signed_unless_usage_shows_no_thinking() {
+        // A window continued past a long thought part (O21): the thought is not in the buffer.
+        let thinking = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"later text\"}],\"role\":\"model\"}}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2,\"thoughtsTokenCount\":900}}\n\n",
+        );
+        let out = parse_at(
+            thinking.as_bytes(),
+            Direction::Output,
+            "text/event-stream",
+            1,
+        );
+        assert!(out.streams[0].signed);
+
+        let no_usage =
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"later text\"}]}}]}\n\n";
+        let out = parse_at(
+            no_usage.as_bytes(),
+            Direction::Output,
+            "text/event-stream",
+            1,
+        );
+        assert!(out.streams[0].signed);
+
+        let no_thinking = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"later text\"}]}}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2,\"thoughtsTokenCount\":0}}\n\n",
+        );
+        let out = parse_at(
+            no_thinking.as_bytes(),
+            Direction::Output,
+            "text/event-stream",
+            1,
+        );
+        assert!(!out.streams[0].signed);
+
+        // The first window sees everything: no thought part, not signed.
+        let out = parse(no_usage.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(!out.streams[0].signed);
+    }
+
+    #[test]
+    fn sse_function_call_signed_per_part() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[",
+            "{\"functionCall\":{\"name\":\"a\",\"args\":{\"x\":\"first\"}},\"thoughtSignature\":\"c2ln\"},",
+            "{\"functionCall\":{\"name\":\"b\",\"args\":{\"x\":\"second\"}}}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let t = texts(&out);
+        assert_eq!(find(&t, "first").0, SpanKind::ToolCall);
+        assert!(find(&t, "first").2);
+        assert!(!find(&t, "second").2);
+    }
+
+    #[test]
+    fn json_array_stream_with_cut_off_last_element() {
+        let body = concat!(
+            "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}],\"role\":\"model\"},\"index\":0}]}\r\n",
+            ",\r\n{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"wor",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "application/json");
+        let t = texts(&out);
+        assert_eq!(t.len(), 1);
+        let a = find(&t, "hello wor");
+        assert_eq!((a.0, a.2, a.3), (SpanKind::Assistant, false, true));
+    }
+
+    #[test]
+    fn json_array_stream_complete() {
+        let body = concat!(
+            "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one \"}],\"role\":\"model\"}}]},\n",
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],",
+            "\"usageMetadata\":{\"candidatesTokenCount\":2}}\n]",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "application/json");
+        let t = texts(&out);
+        assert_eq!(t.len(), 1);
+        let a = find(&t, "one two");
+        assert_eq!((a.2, a.3), (false, false));
+    }
+
+    #[test]
+    fn json_array_stream_resynced_at_element_boundary() {
+        let body = concat!(
+            ",\r\n{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"tail text\"}],\"role\":\"model\"},",
+            "\"finishReason\":\"STOP\"}]}\r\n]",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "application/json");
+        let t = texts(&out);
+        assert_eq!(t.len(), 1);
+        assert!(!find(&t, "tail text").3);
+    }
+
+    #[test]
+    fn malformed_is_an_error() {
+        let mut out = Parsed::default();
+        assert!(ADAPTER
+            .parse(
+                b"{nope",
+                &cx(Direction::Send, "application/json", 0),
+                &mut out
+            )
+            .is_err());
+        let mut out = Parsed::default();
+        assert!(ADAPTER
+            .parse(
+                b"[nope",
+                &cx(Direction::Output, "application/json", 0),
+                &mut out
+            )
+            .is_err());
+    }
+}

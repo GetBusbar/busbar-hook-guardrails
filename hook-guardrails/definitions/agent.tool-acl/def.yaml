@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+id: agent.tool-acl
+version: 1
+title: Tool allow/deny list
+description: >
+  Restricts which tools an agent may call. The operator sets either an allow list or a deny list of tool-name
+  globs (`*` and `?`) in the guardrail's params. A call to a tool that is not allowed (allow list) or is denied
+  (deny list) blocks the whole call. Checked when a tool is called: on the model's tool calls in the response
+  and on MCP `tools/call` requests. `tools/list` is not filtered.
+applies_to:
+  directions: [send, output]
+  # tool_call and tool_args are the kinds the rule is about. user and assistant are listed because a whole-call
+  # finding (no text range) is resolved against the send-side user kind and the output-side assistant kind.
+  kinds: [tool_call, tool_args, user, assistant]
+variants:
+  - id: denied-tool
+    class: module
+    module: agent_tool_acl
+    confidence: { base: 1.0, with_context: 1.0 }
+    default_action: block
+threshold: 0.8
+rank: 80
+guarantee: >
+  Tool names are read from the response or request body itself (OpenAI chat and Responses, Anthropic, Gemini,
+  MCP tools/call; streamed events included), compared case-sensitively against the configured globs. Blocks
+  the whole call; nothing is masked. Without allow or deny params the guardrail does nothing. Names that
+  appear only inside tool arguments or tool definitions are not treated as calls, and bodies that cannot be
+  parsed as JSON or event streams are not checked.
+corpus: corpus/agent.tool-acl/

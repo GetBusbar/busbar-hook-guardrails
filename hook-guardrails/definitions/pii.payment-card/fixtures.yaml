@@ -1,0 +1,29 @@
+cases:
+  - name: visa plain
+    text: "my card is 4111111111111111 thanks"
+    expect:
+      - { variant: pan, match: "4111111111111111" }
+  - name: mastercard with spaces
+    text: "charge 5555 5555 5555 4444 please"
+    expect:
+      - { variant: pan, match: "5555 5555 5555 4444" }
+  - name: amex with dashes
+    text: "amex 3782-822463-10005"
+    expect:
+      - { variant: pan, match: "3782-822463-10005" }
+  - name: fullwidth digits are normalised
+    text: "card ４１１１１１１１１１１１１１１１"
+    expect:
+      - { variant: pan, match: "４１１１１１１１１１１１１１１１" }
+  - name: luhn failure
+    text: "card 4111111111111112"
+    expect: []
+  - name: no network prefix
+    text: "ref 1234567812345670"
+    expect: []
+  - name: too short
+    text: "pin 41111111"
+    expect: []
+  - name: inside a longer number
+    text: "id 941111111111111119"
+    expect: []

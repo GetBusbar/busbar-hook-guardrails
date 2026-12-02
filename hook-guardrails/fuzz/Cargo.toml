@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# cargo-fuzz targets (nightly): `cargo +nightly fuzz run <target>` from hook-guardrails/. Not a workspace
+# member, so stable builds and the release graph never see libfuzzer.
+[package]
+name = "busbar-hook-guardrails-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+busbar-hook-guardrails = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "json_walk"
+path = "fuzz_targets/json_walk.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "adapters"
+path = "fuzz_targets/adapters.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "screen"
+path = "fuzz_targets/screen.rs"
+test = false
+doc = false

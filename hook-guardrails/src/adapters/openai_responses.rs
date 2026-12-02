@@ -1,0 +1,596 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! OpenAI Responses API: request, response and SSE stream.
+//!
+//! Request: `instructions` is `system`; `input` is a string (`user`) or a list of items. Message items take
+//! their kind from `role`; `function_call` / `custom_tool_call` arguments are `tool_call`; `*_output` items
+//! are `tool_result`; reasoning items (`summary[].text`, `content[].text`) are `reasoning`. New spans are the
+//! input items after the last model-output item (GUARDRAILS §2). `input_image` parts and non-text files are
+//! opaque; an `input_file` whose `file_data` is a `data:text/*;base64,` URL is decoded and screened.
+//!
+//! Signed scope: reasoning items carrying `encrypted_content`. In a stream the encrypted content arrives
+//! last (on `response.output_item.done`), so every streamed reasoning text is signed (the item type decides).
+//!
+//! Logprobs: `top_logprobs` and `include: ["message.output_text.logprobs"]` (GUARDRAILS §2, §11a O17).
+//! Annotation text (citation titles, URLs, file names) is `assistant` text.
+//!
+//! Streams: deltas are joined per `(output_index, content_index)` (per `summary_index` for reasoning
+//! summaries) and closed by their `.done` event or `response.output_item.done`. The full text repeated on
+//! `.done` events, `content_part` events, `output_item` events and the final `response.completed` is screened
+//! as its own span, so a masked value is masked in every copy.
+
+use super::{
+    key, push_base64, push_json, push_single, sse_events, Adapter, Cx, Joiner, ParseError, Parsed,
+};
+use crate::json::{self, index_at, path_is, JStr, PathSeg, Visitor};
+use crate::types::{Direction, SpanKind};
+use crate::view::Stream;
+
+/// The adapter.
+pub struct OpenaiResponses;
+
+/// The instance.
+pub static ADAPTER: OpenaiResponses = OpenaiResponses;
+
+impl Adapter for OpenaiResponses {
+    fn name(&self) -> &'static str {
+        "openai_responses"
+    }
+
+    fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+        match cx.direction {
+            Direction::Send => parse_request(buf, out),
+            Direction::Output if cx.is_sse(buf) => {
+                parse_stream(buf, out);
+                Ok(())
+            }
+            Direction::Output => parse_response(buf, out),
+        }
+    }
+}
+
+/// Where items live in the document being walked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A request body: items at `input[i]`.
+    Request,
+    /// A response body: items at `output[i]`.
+    Response,
+    /// One SSE event: an item at `item`, or at `response.output[i]`.
+    Event,
+}
+
+/// A string inside an item, held until the item's `type` and `role` are known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    /// Message content, refusal, reasoning text, tool output.
+    Text,
+    /// Annotation text (citation title, URL, file name).
+    Annot,
+    /// Tool-call arguments or custom tool input.
+    Args,
+    /// A `data:text/*;base64,` file body (the JStr covers the base64 only).
+    FileData,
+}
+
+/// An input or output item.
+#[derive(Default)]
+struct Item {
+    idx: u32,
+    ty: Vec<u8>,
+    role: Vec<u8>,
+    encrypted: bool,
+    texts: Vec<(Field, JStr)>,
+}
+
+/// A content part inside an item (`content[j]` or `output[j]`), for opaque and file accounting.
+#[derive(Default)]
+struct Part {
+    file: bool,
+    file_text: Option<JStr>,
+}
+
+/// A string outside items.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Top {
+    Instructions,
+    InputString,
+    ToolDesc,
+    Delta,
+    Text,
+    Arguments,
+    Refusal,
+    Input,
+    PartText,
+    Annotation,
+}
+
+struct Walker<'b> {
+    buf: &'b [u8],
+    mode: Mode,
+    items: Vec<Item>,
+    cur: Option<Item>,
+    part: Option<Part>,
+    opaque: u32,
+    top: Vec<(Top, JStr)>,
+    logprobs: bool,
+    ty: Option<JStr>,
+    part_ty: Option<JStr>,
+    output_index: u32,
+    content_index: u32,
+    summary_index: u32,
+}
+
+impl<'b> Walker<'b> {
+    fn new(buf: &'b [u8], mode: Mode) -> Walker<'b> {
+        Walker {
+            buf,
+            mode,
+            items: Vec::new(),
+            cur: None,
+            part: None,
+            opaque: 0,
+            top: Vec::new(),
+            logprobs: false,
+            ty: None,
+            part_ty: None,
+            output_index: 0,
+            content_index: 0,
+            summary_index: 0,
+        }
+    }
+
+    /// The path length of the item object a path is inside, if any.
+    fn item_depth(&self, p: &[PathSeg<'_>]) -> Option<usize> {
+        match self.mode {
+            Mode::Request => match p {
+                [PathSeg::Key(b"input"), PathSeg::Index(_), ..] => Some(2),
+                _ => None,
+            },
+            Mode::Response => match p {
+                [PathSeg::Key(b"output"), PathSeg::Index(_), ..] => Some(2),
+                _ => None,
+            },
+            Mode::Event => match p {
+                [PathSeg::Key(b"item"), ..] => Some(1),
+                [PathSeg::Key(b"response"), PathSeg::Key(b"output"), PathSeg::Index(_), ..] => {
+                    Some(3)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Close the current part: a file part with no decodable text body is opaque.
+    fn finish_part(&mut self) {
+        let Some(part) = self.part.take() else { return };
+        if !part.file {
+            return;
+        }
+        match (part.file_text, self.cur.as_mut()) {
+            (Some(s), Some(it)) => it.texts.push((Field::FileData, s)),
+            _ => self.opaque += 1,
+        }
+    }
+
+    /// Close the current item (also used when the document is cut off inside one).
+    fn finish_item(&mut self) {
+        self.finish_part();
+        if let Some(it) = self.cur.take() {
+            self.items.push(it);
+        }
+    }
+}
+
+/// A content-part path relative to its item: `content[j]` or `output[j]`.
+fn is_part(rest: &[PathSeg<'_>]) -> bool {
+    matches!(
+        rest,
+        [
+            PathSeg::Key(b"content") | PathSeg::Key(b"output"),
+            PathSeg::Index(_)
+        ]
+    )
+}
+
+impl<'a> Visitor<'a> for Walker<'_> {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if !is_obj {
+            return;
+        }
+        let Some(d) = self.item_depth(p) else { return };
+        if p.len() == d {
+            self.finish_item();
+            self.cur = Some(Item {
+                idx: index_at(p, d - 1).unwrap_or(0),
+                ..Item::default()
+            });
+        } else if is_part(&p[d..]) {
+            self.finish_part();
+            self.part = Some(Part::default());
+        }
+    }
+
+    fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if !is_obj {
+            return;
+        }
+        let Some(d) = self.item_depth(p) else { return };
+        if p.len() == d {
+            self.finish_item();
+        } else if is_part(&p[d..]) {
+            self.finish_part();
+        }
+    }
+
+    fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        let buf = self.buf;
+        if let Some(d) = self.item_depth(p) {
+            if p.len() <= d {
+                return;
+            }
+            let rest = &p[d..];
+            let Some(it) = self.cur.as_mut() else { return };
+            match rest {
+                [PathSeg::Key(b"type")] => it.ty = json::str_value(buf, s).to_vec(),
+                [PathSeg::Key(b"role")] => it.role = json::str_value(buf, s).to_vec(),
+                [PathSeg::Key(b"encrypted_content")] => it.encrypted = s.raw_end > s.raw_start,
+                [PathSeg::Key(b"content") | PathSeg::Key(b"output")] => {
+                    it.texts.push((Field::Text, s))
+                }
+                [PathSeg::Key(b"arguments") | PathSeg::Key(b"input")] => {
+                    it.texts.push((Field::Args, s))
+                }
+                [PathSeg::Key(b"summary"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
+                    it.texts.push((Field::Text, s))
+                }
+                [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"text") | PathSeg::Key(b"refusal")] => {
+                    it.texts.push((Field::Text, s))
+                }
+                [PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"annotations"), PathSeg::Index(_), PathSeg::Key(b"title")
+                | PathSeg::Key(b"url")
+                | PathSeg::Key(b"filename")
+                | PathSeg::Key(b"text")] => it.texts.push((Field::Annot, s)),
+                [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"type")] => {
+                    match json::str_value(buf, s) {
+                        b"input_image" | b"input_audio" => self.opaque += 1,
+                        b"input_file" => {
+                            if let Some(part) = self.part.as_mut() {
+                                part.file = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"file_data")] => {
+                    if let Some(part) = self.part.as_mut() {
+                        part.file = true;
+                        part.file_text = text_data_url(buf, s);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match self.mode {
+            Mode::Request => {
+                if path_is(p, &["instructions"]) {
+                    self.top.push((Top::Instructions, s));
+                } else if path_is(p, &["input"]) {
+                    self.top.push((Top::InputString, s));
+                } else if path_is(p, &["tools", "*", "description"]) {
+                    self.top.push((Top::ToolDesc, s));
+                } else if path_is(p, &["include", "*"])
+                    && json::str_value(buf, s) == b"message.output_text.logprobs"
+                {
+                    self.logprobs = true;
+                }
+            }
+            Mode::Response => {}
+            Mode::Event => match p {
+                [PathSeg::Key(b"type")] => self.ty = Some(s),
+                [PathSeg::Key(b"delta")] => self.top.push((Top::Delta, s)),
+                [PathSeg::Key(b"text")] => self.top.push((Top::Text, s)),
+                [PathSeg::Key(b"arguments")] => self.top.push((Top::Arguments, s)),
+                [PathSeg::Key(b"refusal")] => self.top.push((Top::Refusal, s)),
+                [PathSeg::Key(b"input")] => self.top.push((Top::Input, s)),
+                [PathSeg::Key(b"part"), PathSeg::Key(b"type")] => self.part_ty = Some(s),
+                [PathSeg::Key(b"part"), PathSeg::Key(b"text") | PathSeg::Key(b"refusal")] => {
+                    self.top.push((Top::PartText, s))
+                }
+                [PathSeg::Key(b"part"), PathSeg::Key(b"annotations"), PathSeg::Index(_), PathSeg::Key(b"title")
+                | PathSeg::Key(b"url")
+                | PathSeg::Key(b"filename")
+                | PathSeg::Key(b"text")]
+                | [PathSeg::Key(b"annotation"), PathSeg::Key(b"title")
+                | PathSeg::Key(b"url")
+                | PathSeg::Key(b"filename")
+                | PathSeg::Key(b"text")] => self.top.push((Top::Annotation, s)),
+                _ => {}
+            },
+        }
+    }
+
+    fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        match self.mode {
+            Mode::Request => {
+                if path_is(p, &["top_logprobs"]) && raw != b"null" && raw != b"0" {
+                    self.logprobs = true;
+                }
+            }
+            Mode::Response => {}
+            Mode::Event => {
+                let n = || {
+                    std::str::from_utf8(raw)
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                };
+                let slot = match p {
+                    [PathSeg::Key(b"output_index")] => &mut self.output_index,
+                    [PathSeg::Key(b"content_index")] => &mut self.content_index,
+                    [PathSeg::Key(b"summary_index")] => &mut self.summary_index,
+                    _ => return,
+                };
+                if let Some(v) = n() {
+                    *slot = v;
+                }
+            }
+        }
+    }
+}
+
+/// The base64 body of a `data:text/*;base64,` URL inside a JSON string.
+fn text_data_url(buf: &[u8], s: JStr) -> Option<JStr> {
+    let raw = &buf[s.raw_start..s.raw_end];
+    let rest = raw.strip_prefix(b"data:")?;
+    let comma = memchr::memchr(b',', rest)?;
+    let header = &rest[..comma];
+    let text = header.starts_with(b"text/") || header.starts_with(b"text\\/");
+    if !text || !header.ends_with(b";base64") {
+        return None;
+    }
+    Some(JStr {
+        raw_start: s.raw_start + 5 + comma + 1,
+        raw_end: s.raw_end,
+        complete: s.complete,
+        escaped: s.escaped,
+    })
+}
+
+/// Which side an item was read on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Request,
+    Response,
+    Stream,
+}
+
+fn role_kind(role: &[u8], side: Side) -> SpanKind {
+    match role {
+        b"system" | b"developer" => SpanKind::System,
+        b"assistant" => SpanKind::Assistant,
+        b"" if side != Side::Request => SpanKind::Assistant,
+        _ => SpanKind::User,
+    }
+}
+
+/// Items the model produced: everything after the last one is new (GUARDRAILS §2).
+fn is_output_item(it: &Item) -> bool {
+    it.role == b"assistant"
+        || matches!(
+            it.ty.as_slice(),
+            b"function_call"
+                | b"custom_tool_call"
+                | b"reasoning"
+                | b"web_search_call"
+                | b"file_search_call"
+                | b"computer_call"
+                | b"code_interpreter_call"
+                | b"image_generation_call"
+                | b"local_shell_call"
+                | b"shell_call"
+                | b"apply_patch_call"
+                | b"mcp_call"
+                | b"mcp_list_tools"
+                | b"mcp_approval_request"
+        )
+}
+
+fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
+    let ty = it.ty.as_slice();
+    let text: Option<(SpanKind, bool)> = match ty {
+        b"message" | b"" => Some((role_kind(&it.role, side), false)),
+        b"reasoning" => Some((SpanKind::Reasoning, it.encrypted || side == Side::Stream)),
+        b"mcp_call" => Some((SpanKind::ToolResult, false)),
+        t if t.ends_with(b"_output") => Some((SpanKind::ToolResult, false)),
+        _ => None,
+    };
+    for &(f, s) in &it.texts {
+        match f {
+            Field::Args => push_single(out, buf, s, SpanKind::ToolCall, new, false),
+            Field::Text | Field::Annot => {
+                if let Some((kind, signed)) = text {
+                    push_single(out, buf, s, kind, new, signed);
+                }
+            }
+            Field::FileData => {
+                let kind = text.map_or(SpanKind::User, |(k, _)| k);
+                let mut st = Stream::new(kind, new, false);
+                if push_base64(&mut st, buf, s) {
+                    if !st.text.is_empty() {
+                        out.streams.push(st);
+                    }
+                } else {
+                    out.opaque_parts += 1;
+                }
+            }
+        }
+    }
+}
+
+fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walker::new(buf, Mode::Request);
+    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))?;
+    w.finish_item();
+    let last_out = w
+        .items
+        .iter()
+        .filter(|it| is_output_item(it))
+        .map(|it| it.idx)
+        .max();
+    for &(top, s) in &w.top {
+        match top {
+            Top::Instructions => {
+                push_single(out, buf, s, SpanKind::System, last_out.is_none(), false)
+            }
+            Top::InputString => push_single(out, buf, s, SpanKind::User, true, false),
+            Top::ToolDesc => push_single(out, buf, s, SpanKind::ToolDescription, true, false),
+            _ => {}
+        }
+    }
+    for it in &w.items {
+        let new = last_out.is_none_or(|a| it.idx > a);
+        emit_item(out, buf, it, Side::Request, new);
+    }
+    out.wants_logprobs |= w.logprobs;
+    out.opaque_parts += w.opaque;
+    Ok(())
+}
+
+fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walker::new(buf, Mode::Response);
+    json::walk(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))?;
+    w.finish_item();
+    for it in &w.items {
+        emit_item(out, buf, it, Side::Response, true);
+    }
+    out.opaque_parts += w.opaque;
+    Ok(())
+}
+
+/// Delta stream families (the first part of a joiner key).
+const K_TEXT: u32 = 0;
+const K_REFUSAL: u32 = 1;
+const K_ARGS: u32 = 2;
+const K_SUMMARY: u32 = 3;
+const K_REASONING: u32 = 4;
+
+/// The most content/summary indexes closed per item on `response.output_item.done`.
+const MAX_SUB: u32 = 64;
+
+fn parse_stream(buf: &[u8], out: &mut Parsed) {
+    let mut joiner = Joiner::default();
+    for ev in sse_events(buf, 0) {
+        let data = &buf[ev.data_start..ev.data_end];
+        if data.starts_with(b"[DONE]") {
+            continue;
+        }
+        let mut w = Walker::new(buf, Mode::Event);
+        // Walk within the full buffer so offsets are absolute; a malformed event is skipped.
+        let _ = json::walk(&buf[..ev.data_end], ev.data_start, &mut w);
+        w.finish_item();
+        let ty: &[u8] = match w.ty {
+            Some(s) => json::str_value(buf, s),
+            None => ev.event.unwrap_or(b"".as_slice()),
+        };
+        let (oi, ci, si) = (w.output_index, w.content_index, w.summary_index);
+        // A part is reasoning by its event (`reasoning_summary_part.*`) or its type (`reasoning_text`).
+        let part_ty = w
+            .part_ty
+            .map_or(b"".as_slice(), |s| json::str_value(buf, s));
+        let reasoning_ev = memchr::memmem::find(ty, b"reasoning").is_some()
+            || matches!(part_ty, b"summary_text" | b"reasoning_text");
+
+        for it in &w.items {
+            emit_item(out, buf, it, Side::Stream, true);
+        }
+        out.opaque_parts += w.opaque;
+
+        for &(top, s) in &w.top {
+            let delta = match (top, ty) {
+                (Top::Delta, b"response.output_text.delta") => {
+                    Some((key(K_TEXT, oi, ci), SpanKind::Assistant, false))
+                }
+                (Top::Delta, b"response.refusal.delta") => {
+                    Some((key(K_REFUSAL, oi, ci), SpanKind::Assistant, false))
+                }
+                (
+                    Top::Delta,
+                    b"response.function_call_arguments.delta"
+                    | b"response.custom_tool_call_input.delta"
+                    | b"response.mcp_call_arguments.delta",
+                ) => Some((key(K_ARGS, oi, 0), SpanKind::ToolCall, false)),
+                (Top::Delta, b"response.reasoning_summary_text.delta") => {
+                    Some((key(K_SUMMARY, oi, si), SpanKind::Reasoning, true))
+                }
+                (Top::Delta, b"response.reasoning_text.delta") => {
+                    Some((key(K_REASONING, oi, ci), SpanKind::Reasoning, true))
+                }
+                _ => None,
+            };
+            if let Some((k, kind, signed)) = delta {
+                let i = joiner.get(out, k, kind, true, signed);
+                let st: &mut Stream = &mut out.streams[i];
+                push_json(st, buf, s);
+                st.open = true;
+                continue;
+            }
+            // Whole-text copies on `.done`, part and annotation events.
+            let single = match (top, ty) {
+                (Top::Text, b"response.output_text.done")
+                | (Top::Refusal, b"response.refusal.done") => Some((SpanKind::Assistant, false)),
+                (
+                    Top::Arguments,
+                    b"response.function_call_arguments.done" | b"response.mcp_call_arguments.done",
+                )
+                | (Top::Input, b"response.custom_tool_call_input.done") => {
+                    Some((SpanKind::ToolCall, false))
+                }
+                (
+                    Top::Text,
+                    b"response.reasoning_summary_text.done" | b"response.reasoning_text.done",
+                ) => Some((SpanKind::Reasoning, true)),
+                (Top::PartText | Top::Annotation, _) if reasoning_ev => {
+                    Some((SpanKind::Reasoning, true))
+                }
+                (Top::PartText | Top::Annotation, _) => Some((SpanKind::Assistant, false)),
+                _ => None,
+            };
+            if let Some((kind, signed)) = single {
+                push_single(out, buf, s, kind, true, signed);
+            }
+        }
+
+        // Close finished delta streams.
+        match ty {
+            b"response.output_text.done" => joiner.close(out, key(K_TEXT, oi, ci)),
+            b"response.refusal.done" => joiner.close(out, key(K_REFUSAL, oi, ci)),
+            b"response.content_part.done" => {
+                joiner.close(out, key(K_TEXT, oi, ci));
+                joiner.close(out, key(K_REFUSAL, oi, ci));
+            }
+            b"response.function_call_arguments.done"
+            | b"response.custom_tool_call_input.done"
+            | b"response.mcp_call_arguments.done" => joiner.close(out, key(K_ARGS, oi, 0)),
+            b"response.reasoning_summary_text.done" | b"response.reasoning_summary_part.done" => {
+                joiner.close(out, key(K_SUMMARY, oi, si))
+            }
+            b"response.reasoning_text.done" => joiner.close(out, key(K_REASONING, oi, ci)),
+            b"response.output_item.done" => {
+                joiner.close(out, key(K_ARGS, oi, 0));
+                for j in 0..MAX_SUB {
+                    for fam in [K_TEXT, K_REFUSAL, K_SUMMARY, K_REASONING] {
+                        joiner.close(out, key(fam, oi, j));
+                    }
+                }
+            }
+            b"response.completed" | b"response.incomplete" | b"response.failed" => {
+                for st in out.streams.iter_mut() {
+                    st.open = false;
+                }
+            }
+            _ => {}
+        }
+    }
+}

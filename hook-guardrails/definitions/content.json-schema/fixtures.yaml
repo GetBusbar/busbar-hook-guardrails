@@ -1,0 +1,92 @@
+cases:
+  - name: valid object
+    text: '{"name": "a", "age": 3}'
+    kind: assistant
+    params: &p
+      schemas:
+        "/": { type: object, required: [name, age], properties: { name: { type: string }, age: { type: integer } } }
+    expect: []
+  - name: valid in json fence
+    text: "```json\n{\"name\": \"a\", \"age\": 3}\n```"
+    kind: assistant
+    params: *p
+    expect: []
+  - name: valid with surrounding whitespace
+    text: "  \n{\"name\": \"a\", \"age\": 3}\n "
+    kind: assistant
+    params: *p
+    expect: []
+  - name: valid via default schema
+    text: '[1, 2, 3]'
+    kind: assistant
+    params: { default: { type: array, items: { type: integer } } }
+    expect: []
+  - name: no schema for path and no default
+    text: 'free text'
+    kind: assistant
+    params: { schemas: { "/other": { type: object } } }
+    expect: []
+  - name: user span is not checked
+    text: 'not json'
+    kind: user
+    params: *p
+    expect: []
+  - name: empty text is skipped
+    text: ''
+    kind: assistant
+    params: *p
+    expect: []
+  - name: tool_call span is not checked
+    text: 'not json'
+    kind: tool_call
+    params: *p
+    expect: []
+  - name: missing required key
+    text: '{"name": "a"}'
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: '{"name": "a"}' }
+  - name: wrong type
+    text: '{"name": "a", "age": "three"}'
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: '{"name": "a", "age": "three"}' }
+  - name: plain prose is not json
+    text: 'Sure, here is your answer.'
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: 'Sure, here is your answer.' }
+  - name: truncated json
+    text: '{"name": "a", "age": '
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: '{"name": "a", "age": ' }
+  - name: invalid json in fence
+    text: "```json\n{name: 1}\n```"
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: "```json\n{name: 1}\n```" }
+  - name: default schema applied to other path text
+    text: '{"a": 1}'
+    kind: assistant
+    params: { default: { type: array } }
+    expect:
+      - { variant: schema-mismatch, match: '{"a": 1}' }
+  - name: path schema wins over default
+    text: '{"name": "a", "age": 3}'
+    kind: assistant
+    params:
+      schemas: { "/": { type: object } }
+      default: { type: array }
+    expect: []
+  - name: json followed by prose
+    text: '{"name": "a", "age": 3} hope that helps'
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: '{"name": "a", "age": 3} hope that helps' }

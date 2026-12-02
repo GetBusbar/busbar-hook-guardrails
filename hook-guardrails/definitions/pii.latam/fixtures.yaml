@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: cpf plain
+    text: "meu cpf é 529.982.247-25 obrigado"
+    expect:
+      - { variant: br-cpf, match: "529.982.247-25" }
+  - name: cpf second vector
+    text: "111.444.777-35"
+    expect:
+      - { variant: br-cpf, match: "111.444.777-35" }
+  - name: cpf with zero check digit
+    text: "CPF: 123.456.789-09."
+    expect:
+      - { variant: br-cpf, match: "123.456.789-09" }
+  - name: cpf fullwidth digits are normalised
+    text: "cpf ５２９.９８２.２４７-２５ ok"
+    expect:
+      - { variant: br-cpf, match: "５２９.９８２.２４７-２５" }
+  - name: cpf in output direction
+    direction: output
+    text: "O titular tem CPF 111.444.777-35."
+    expect:
+      - { variant: br-cpf, match: "111.444.777-35" }
+  - name: cpf in tool result
+    kind: tool_result
+    text: "{cliente: 'x', doc: '529.982.247-25'}"
+    expect:
+      - { variant: br-cpf, match: "529.982.247-25" }
+  - name: two cpfs
+    text: "529.982.247-25 e 111.444.777-35"
+    expect:
+      - { variant: br-cpf, match: "529.982.247-25" }
+      - { variant: br-cpf, match: "111.444.777-35" }
+  - name: cpf bad check digit
+    text: "cpf 123.456.789-10"
+    expect: []
+  - name: cpf bad second digit
+    text: "cpf 529.982.247-26"
+    expect: []
+  - name: cpf all same digit
+    text: "cpf 111.111.111-11"
+    expect: []
+  - name: cpf bare digits are not matched
+    text: "cpf 52998224725"
+    expect: []
+  - name: cpf embedded in a longer token
+    text: "id 9529.982.247-25"
+    expect: []
+  - name: cpf with a longer tail
+    text: "ref 529.982.247-255"
+    expect: []
+  - name: cnpj numeric
+    text: "cnpj 11.222.333/0001-81 ativo"
+    expect:
+      - { variant: br-cnpj, match: "11.222.333/0001-81" }
+  - name: cnpj all zero root
+    text: "00.000.000/0001-91"
+    expect:
+      - { variant: br-cnpj, match: "00.000.000/0001-91" }
+  - name: cnpj alphanumeric 2026 format
+    text: "CNPJ 12.ABC.345/01DE-35"
+    expect:
+      - { variant: br-cnpj, match: "12.ABC.345/01DE-35" }
+  - name: cnpj in output direction
+    direction: output
+    text: "A empresa 11.222.333/0001-81 foi encontrada."
+    expect:
+      - { variant: br-cnpj, match: "11.222.333/0001-81" }
+  - name: cnpj bad check digit
+    text: "cnpj 11.222.333/0001-82"
+    expect: []
+  - name: cnpj alphanumeric bad check digit
+    text: "12.ABC.345/01DE-36"
+    expect: []
+  - name: cnpj all zeros
+    text: "00.000.000/0000-00"
+    expect: []
+  - name: cnpj lowercase letters are not cnpj
+    text: "12.abc.345/01de-35"
+    expect: []
+  - name: cnpj embedded in a longer token
+    text: "x11.222.333/0001-81"
+    expect: []
+  - name: curp plain
+    text: "mi curp es HEGG560427MVZRRL04 gracias"
+    expect:
+      - { variant: mx-curp, match: "HEGG560427MVZRRL04" }
+  - name: curp born 2000 or later with letter homoclave
+    text: "BADD110313HCMLNSA6"
+    expect:
+      - { variant: mx-curp, match: "BADD110313HCMLNSA6" }
+  - name: curp lowercase
+    text: "curp badd110313hcmlns06"
+    expect:
+      - { variant: mx-curp, match: "badd110313hcmlns06" }
+  - name: curp in output direction
+    direction: output
+    text: "CURP: HEGG560427MVZRRL04."
+    expect:
+      - { variant: mx-curp, match: "HEGG560427MVZRRL04" }
+  - name: curp in tool result
+    kind: tool_result
+    text: "{\"curp\": \"BADD110313HCMLNS06\"}"
+    expect:
+      - { variant: mx-curp, match: "BADD110313HCMLNS06" }
+  - name: curp bad check digit
+    text: "BADD110313HCMLNS09"
+    expect: []
+  - name: curp impossible month
+    text: "HEGG561327MVZRRL04"
+    expect: []
+  - name: curp impossible day
+    text: "HEGG560231MVZRRL04"
+    expect: []
+  - name: curp unknown state code
+    text: "HEGG560427MXXRRL04"
+    expect: []
+  - name: curp too short
+    text: "HEGG560427MVZRRL0"
+    expect: []
+  - name: curp embedded in a longer token
+    text: "XHEGG560427MVZRRL04"
+    expect: []
+  - name: rfc persona fisica with context
+    text: "mi RFC es GODE561231GR8 gracias"
+    expect:
+      - { variant: mx-rfc, match: "GODE561231GR8" }
+  - name: rfc persona moral with context
+    text: "RFC: SAT970701NN3"
+    expect:
+      - { variant: mx-rfc, match: "SAT970701NN3" }
+  - name: rfc persona moral second vector
+    text: "contribuyente ABC010101AB1"
+    expect:
+      - { variant: mx-rfc, match: "ABC010101AB1" }
+  - name: rfc lowercase
+    text: "rfc gode561231gr8"
+    expect:
+      - { variant: mx-rfc, match: "gode561231gr8" }
+  - name: rfc in output direction
+    direction: output
+    text: "Su registro federal de contribuyentes es GODE561231GR8."
+    expect:
+      - { variant: mx-rfc, match: "GODE561231GR8" }
+  - name: rfc without context is not reported
+    text: "GODE561231GR8"
+    expect: []
+  - name: rfc bad check digit
+    text: "RFC GODE561231GR9"
+    expect: []
+  - name: rfc impossible date
+    text: "RFC GODE561331GR8"
+    expect: []
+  - name: rfc generic foreign placeholder has no valid check digit
+    text: "RFC XAXX010101000"
+    expect: []
+  - name: rfc too short
+    text: "RFC GODE561231G"
+    expect: []
+  - name: rfc embedded in a longer token
+    text: "RFC 9GODE561231GR8"
+    expect: []

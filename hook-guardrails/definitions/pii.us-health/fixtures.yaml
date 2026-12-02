@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: npi with context
+    text: "Provider NPI: 1234567893 for the claim"
+    expect:
+      - { variant: npi, match: "1234567893" }
+  - name: second valid npi
+    text: "billing provider 1245319599"
+    expect:
+      - { variant: npi, match: "1245319599" }
+  - name: npi fullwidth digits
+    text: "npi １２３４５６７８９３"
+    expect:
+      - { variant: npi, match: "１２３４５６７８９３" }
+  - name: npi in output direction
+    direction: output
+    text: "The prescriber NPI is 1245319599."
+    expect:
+      - { variant: npi, match: "1245319599" }
+  - name: npi in tool result
+    kind: tool_result
+    text: "{npi: '1234567893', name: 'x'}"
+    expect:
+      - { variant: npi, match: "1234567893" }
+  - name: dea with context
+    text: "DEA number AB1234563 on file"
+    expect:
+      - { variant: dea, match: "AB1234563" }
+  - name: dea lowercase
+    text: "dea: ab1234563"
+    expect:
+      - { variant: dea, match: "ab1234563" }
+  - name: dea second valid
+    text: "prescriber DEA BX7654329"
+    expect:
+      - { variant: dea, match: "BX7654329" }
+  - name: dea business with nine as second character
+    text: "DEA registration M91234563"
+    expect:
+      - { variant: dea, match: "M91234563" }
+  - name: mbi dashes
+    text: "Medicare card 1EG4-TE5-MK73"
+    expect:
+      - { variant: mbi, match: "1EG4-TE5-MK73" }
+  - name: mbi plain
+    text: "mbi 1EG4TE5MK73 verified"
+    expect:
+      - { variant: mbi, match: "1EG4TE5MK73" }
+  - name: mbi lowercase
+    text: "id 1eg4te5mk73"
+    expect:
+      - { variant: mbi, match: "1eg4te5mk73" }
+  - name: mbi fullwidth digits
+    text: "mbi １EG４TE５MK７3"
+    expect:
+      - { variant: mbi, match: "１EG４TE５MK７3" }
+  - name: mbi in output direction
+    direction: output
+    text: "Your MBI is 1EG4TE5MK73."
+    expect:
+      - { variant: mbi, match: "1EG4TE5MK73" }
+  - name: npi luhn failure
+    text: "NPI 1234567890"
+    expect: []
+  - name: npi no context
+    text: "ref 1234567893"
+    expect: []
+  - name: npi wrong first digit
+    text: "NPI 3234567893"
+    expect: []
+  - name: npi too short
+    text: "NPI 123456789"
+    expect: []
+  - name: npi inside a longer number
+    text: "NPI 12345678931"
+    expect: []
+  - name: dea checksum failure
+    text: "DEA AB1234567"
+    expect: []
+  - name: dea no context
+    text: "code AB1234563"
+    expect: []
+  - name: dea invalid registrant letter
+    text: "DEA ZB1234563"
+    expect: []
+  - name: dea too many digits
+    text: "DEA AB12345630"
+    expect: []
+  - name: dea embedded in a longer token
+    text: "DEA xAB1234563"
+    expect: []
+  - name: mbi contains an excluded letter
+    text: "mbi 1SG4TE5MK73"
+    expect: []
+  - name: mbi starts with zero
+    text: "mbi 0EG4TE5MK73"
+    expect: []
+  - name: mbi position four is a letter
+    text: "mbi 1EGATE5MK73"
+    expect: []
+  - name: mbi too short
+    text: "mbi 1EG4TE5MK7"
+    expect: []
+  - name: mbi embedded in a longer token
+    text: "mbi 1EG4TE5MK739"
+    expect: []

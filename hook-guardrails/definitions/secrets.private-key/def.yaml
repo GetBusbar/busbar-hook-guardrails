@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+id: secrets.private-key
+version: 1
+title: Private keys (PEM, OpenSSH, PGP)
+description: >
+  Private key material: a complete PEM, OpenSSH or PGP private key block (BEGIN line, body, END line), and a
+  streaming-safe header variant that matches the BEGIN line alone. PUBLIC KEY, CERTIFICATE and similar blocks
+  are not matched. JSON-escaped newlines are decoded before scanning.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: full
+    class: format
+    keywords: ["PRIVATE KEY"]
+    pattern: '-----BEGIN (?:(?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\x20-\x7E\t\r\n]{16,16384}?-----END (?:(?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----'
+    confidence: { base: 0.98, with_context: 0.99 }
+    default_action: block
+  - id: header
+    class: format
+    keywords: ["PRIVATE KEY"]
+    pattern: '-----BEGIN (?:(?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----'
+    confidence: { base: 0.95, with_context: 0.99 }
+    default_action: block
+    default_action_by_direction: { send: log, output: block }
+    protected: true
+threshold: 0.8
+rank: 100
+mask:
+  placeholder: '[PRIVATE KEY]'
+guarantee: >
+  The full variant blocks a complete key block in either direction. The header variant matches the BEGIN line
+  alone, so it works on streamed output: it blocks at output (part of the key may already be released) and
+  only logs at send, where documentation and fixtures often contain headers. It is protected: broader keys may
+  only strengthen it. Keys without a BEGIN line, keys with altered or split-up headers, and keys in
+  non-text encodings are not detected. A key longer than 16 KiB is caught by the header variant only.

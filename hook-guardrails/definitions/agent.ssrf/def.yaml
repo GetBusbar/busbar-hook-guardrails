@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+id: agent.ssrf
+version: 1
+title: Server-side request forgery in tool arguments
+description: >
+  Finds URLs and bare host[:port] values in tool-call arguments that point at internal targets: loopback,
+  private (RFC 1918, 6598, 4193) and link-local addresses including the cloud metadata endpoints
+  (169.254.169.254, fd00:ec2::254), 0.0.0.0, localhost and *.localhost, well-known metadata hostnames
+  (metadata.google.internal, metadata.azure.com and similar), and obfuscated forms of the same IPv4
+  addresses (decimal, hex, octal, short, IPv4-mapped IPv6). The file, gopher and dict schemes are reported
+  whatever the host. Optional params: {"allow_hosts": ["host", "*.suffix", "10.1.2.3"]}.
+applies_to:
+  directions: [output, send]
+  kinds: [tool_call, tool_args]
+variants:
+  - id: scheme
+    class: module
+    module: agent_ssrf
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: block
+  - id: url
+    class: module
+    module: agent_ssrf
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: block
+  - id: host
+    class: module
+    module: agent_ssrf
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: block
+threshold: 0.8
+rank: 80
+mask:
+  placeholder: '[BLOCKED URL]'
+guarantee: >
+  Literal targets only. Hosts are parsed the way a WHATWG client parses them, so decimal (2130706433), hex
+  (0x7f000001), octal (0177.0.0.1) and short (127.1) IPv4 forms, percent-encoded and fullwidth characters,
+  trailing dots, userinfo tricks (http://good@127.0.0.1/) and IPv4-mapped, NAT64, 6to4 and IPv4-compatible
+  IPv6 forms are resolved before the check. Bare values are reported only when unambiguous: a dotted quad,
+  any IPv4 with a port, a 0x-prefixed integer, localhost, a metadata hostname, or an IPv6 literal; a bare
+  decimal integer or short form without a port ("2130706433", "127.1") is not, so numbers in prose are left
+  alone. Names are never resolved: DNS rebinding, and any public hostname that resolves to an internal
+  address, are not covered. Redirects, URLs assembled from several arguments, encoded (base64, double
+  percent-encoded) URLs and addresses split by spaces are not detected. The file, gopher and dict schemes
+  are reported even when the host is in allow_hosts. Ranges not listed (for example 198.18.0.0/15) are not
+  reported. Default action is block.
+corpus: corpus/agent.ssrf/

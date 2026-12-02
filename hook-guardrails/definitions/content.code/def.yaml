@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.code
+version: 1
+title: Source code in text
+description: >
+  Detects source code in prompts and answers, for example to keep a support bot from emitting code or to
+  flag code pasted into a prompt. Two variants: `fenced` finds markdown code fences (the finding is the
+  whole block, fences included) and `inline-heuristic` scores each line (keyword use, bracket and semicolon
+  density, operators, calls, assignments, indentation) and reports a run of consecutive code-like lines.
+  Code arguments of tool calls are not scanned.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, tool_result, agent_message]
+variants:
+  - id: fenced
+    class: module
+    module: content_code
+    confidence: { base: 1.0, with_context: 1.0 }
+    default_action: log
+  - id: inline-heuristic
+    class: module
+    module: content_code
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[CODE]'
+guarantee: >
+  Approximate, per window. `fenced` reports every markdown fence (three or more backticks or tildes, up to
+  three spaces of indent) that holds at least one non-blank line, through its closing fence or, when the
+  window ends first, to the end of the text; fences labelled text, txt or plaintext are skipped. A window
+  that starts inside a block can pair fences the wrong way round. `inline-heuristic` is a deterministic
+  line score, not a parser: it needs at least three clearly code-like lines in a run (blank lines and up
+  to two weaker lines may sit between them), so one-line snippets, short code and unusual languages are
+  missed, and prose that happens to look like code can be flagged. Lines inside fences are left to
+  `fenced`. Optional `params.content.code.min_code_lines` (3 to 100) raises the inline minimum.
+corpus: corpus/content.code/

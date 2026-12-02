@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: german iban compact
+    text: "please pay DE89370400440532013000 by friday"
+    expect:
+      - { variant: iban, match: "DE89370400440532013000" }
+  - name: uk iban in groups
+    text: "IBAN GB82 WEST 1234 5698 7654 32 for the invoice"
+    expect:
+      - { variant: iban, match: "GB82 WEST 1234 5698 7654 32" }
+  - name: french iban in groups with letter
+    text: "iban: FR14 2004 1010 0505 0001 3M02 606"
+    expect:
+      - { variant: iban, match: "FR14 2004 1010 0505 0001 3M02 606" }
+  - name: dutch iban lowercase compact
+    text: "account nl91abna0417164300 is ours"
+    expect:
+      - { variant: iban, match: "nl91abna0417164300" }
+  - name: swiss iban at output
+    text: "The beneficiary account is CH93 0076 2011 6238 5295 7."
+    direction: output
+    kind: assistant
+    expect:
+      - { variant: iban, match: "CH93 0076 2011 6238 5295 7" }
+  - name: spanish iban in a tool result
+    text: '{"iban":"ES9121000418450200051332"}'
+    kind: tool_result
+    expect:
+      - { variant: iban, match: "ES9121000418450200051332" }
+  - name: italian iban in groups
+    text: "send to IT60 X054 2811 1010 0000 0123 456 today"
+    expect:
+      - { variant: iban, match: "IT60 X054 2811 1010 0000 0123 456" }
+  - name: iban bad checksum
+    text: "iban DE89370400440532013001"
+    expect: []
+  - name: iban wrong length for country
+    text: "iban DE8937040044053201300"
+    expect: []
+  - name: iban unknown country
+    text: "iban ZZ89370400440532013000"
+    expect: []
+  - name: iban embedded in a longer token
+    text: "token XDE89370400440532013000X"
+    expect: []
+  - name: iban with spaces bad checksum
+    text: "iban GB82 WEST 1234 5698 7654 33"
+    expect: []
+  - name: aba with routing context
+    text: "routing number 021000021 for the account"
+    expect:
+      - { variant: aba, match: "021000021" }
+  - name: aba with aba number context
+    text: "ABA number: 121000248"
+    expect:
+      - { variant: aba, match: "121000248" }
+  - name: aba fullwidth digits
+    text: "routing ０２６００９５９３"
+    expect:
+      - { variant: aba, match: "０２６００９５９３" }
+  - name: aba without context is not enough
+    text: "reference 021000021 was filed"
+    expect: []
+  - name: aba bad checksum with context
+    text: "routing number 021000022"
+    expect: []
+  - name: aba invalid federal reserve prefix
+    text: "routing number 991234560"
+    expect: []
+  - name: aba in a longer number
+    text: "routing number 0210000211"
+    expect: []
+  - name: aba too short
+    text: "routing number 02100002"
+    expect: []
+  - name: bic with swift context
+    text: "swift code DEUTDEFF"
+    expect:
+      - { variant: swift, match: "DEUTDEFF" }
+  - name: bic with branch
+    text: "SWIFT: DEUTDEFF500 please"
+    expect:
+      - { variant: swift, match: "DEUTDEFF500" }
+  - name: bic with bic keyword at output
+    text: "The BIC is CHASUS33."
+    direction: output
+    kind: assistant
+    expect:
+      - { variant: swift, match: "CHASUS33" }
+  - name: bic without context
+    text: "bank DEUTDEFF"
+    expect: []
+  - name: bic lowercase is not detected
+    text: "swift code deutdeff"
+    expect: []
+  - name: bic with invalid country
+    text: "swift CONSULTS"
+    expect: []
+  - name: bic wrong length
+    text: "swift DEUTDEFF5000"
+    expect: []

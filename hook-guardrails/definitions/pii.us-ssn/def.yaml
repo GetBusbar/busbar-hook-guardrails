@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.us-ssn
+version: 1
+title: US Social Security numbers and ITINs
+description: >
+  US Social Security numbers (SSN) and Individual Taxpayer Identification Numbers (ITIN) written in the
+  grouped form NNN-NN-NNNN (dashes or spaces). Format-only: SSA structural exclusions for SSNs and the
+  published group ranges for ITINs. There is no checksum, so both variants default to log.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: ssn
+    class: format
+    pattern: '(?-u:\b)[0-9]{3}[- ][0-9]{2}[- ][0-9]{4}(?-u:\b)'
+    validators: [ssn_ranges]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+  - id: ssn-bare
+    class: context
+    pattern: '(?-u:\b)[0-9]{9}(?-u:\b)'
+    validators: [ssn_ranges]
+    context:
+      words: [ssn, "social security", "soc sec", "ss#", "ss #"]
+      window: 40
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: itin
+    class: format
+    pattern: '(?-u:\b)9[0-9]{2}[- ][0-9]{2}[- ][0-9]{4}(?-u:\b)'
+    validators: [itin_ranges]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+threshold: 0.8
+rank: 80
+mask:
+  placeholder: '[SSN]'
+  partial: { keep_last: 4, fill: '*' }
+guarantee: >
+  Format and structure only: the grouped form NNN-NN-NNNN is matched and SSA exclusions (area 000, 666, 900-999;
+  group 00; serial 0000; the published advertising numbers 078-05-1120, 219-09-9999, 457-55-5462) or the ITIN
+  group ranges are applied. Numbers written without separators, as words, or with other separators are not
+  detected, and any valid-looking nine-digit group may be a non-SSN identifier. Both variants default to log.
+corpus: corpus/pii.us-ssn/

@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.latam
+version: 1
+title: Latin American tax and population IDs (BR CPF, BR CNPJ, MX CURP, MX RFC)
+description: >
+  Brazilian CPF and CNPJ (including the alphanumeric CNPJ in force from July 2026) in their formatted
+  written form, Mexican CURP and Mexican RFC (persona fisica and persona moral). Each is validated by its
+  official check digits; CURP also by state code and calendar date, RFC also by calendar date.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: br-cpf
+    class: checksum
+    pattern: '(?-u:\b)[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}(?-u:\b)'
+    validators: [latam_cpf]
+    context:
+      words: [cpf, "pessoa fisica", "pessoa física", contribuinte, "receita federal"]
+      window: 48
+    confidence: { base: 0.9, with_context: 0.98 }
+    default_action: mask
+  - id: br-cnpj
+    class: checksum
+    pattern: '(?-u:\b)[0-9A-Z]{2}\.[0-9A-Z]{3}\.[0-9A-Z]{3}/[0-9A-Z]{4}-[0-9]{2}(?-u:\b)'
+    validators: [latam_cnpj]
+    context:
+      words: [cnpj, "pessoa juridica", "pessoa jurídica", "razao social", "razão social", "receita federal"]
+      window: 48
+    confidence: { base: 0.9, with_context: 0.98 }
+    default_action: mask
+  - id: mx-curp
+    class: checksum
+    pattern: '(?-u:\b)(?i-u:[A-Z]{4}[0-9]{6}[HMX][A-Z]{2}[B-DF-HJ-NP-TV-Z]{3}[0-9A-Z][0-9])(?-u:\b)'
+    validators: [latam_curp]
+    context:
+      words: [curp, renapo, "clave unica", "clave única"]
+      window: 48
+    confidence: { base: 0.92, with_context: 0.99 }
+    default_action: mask
+  - id: mx-rfc
+    class: checksum
+    pattern: '(?-u:\b)(?i:[A-Z][A-ZÑ&]{2,3}[0-9]{6}[0-9A-Z]{2}[0-9A])(?-u:\b)'
+    validators: [latam_rfc]
+    context:
+      words: [rfc, "registro federal", contribuyente, cfdi, homoclave, factura]
+      window: 48
+    confidence: { base: 0.7, with_context: 0.97 }
+    default_action: mask
+threshold: 0.8
+rank: 80
+mask:
+  placeholder: '[LATAM-ID]'
+  partial: { keep_last: 2, fill: '*' }
+guarantee: >
+  CPF and CNPJ are matched only in the formatted written form (NNN.NNN.NNN-NN and NN.NNN.NNN/NNNN-NN, the
+  latter also with the uppercase alphanumeric 2026 form) and both check digits must verify; all-same-digit
+  numbers are rejected. Bare 11 or 14 digit runs are not detected, because two mod-11 digits alone would
+  match about one in a hundred arbitrary numbers. CURP is 18 characters with a valid state code, calendar
+  date, sex marker and check digit. RFC (12 or 13 characters) has a single check digit, so it is detected only
+  with a context word such as RFC or contribuyente nearby; the generic RFCs (XAXX010101000, XEXX010101000) are
+  not valid under the check digit and are not reported. Identifiers written with other separators, as words,
+  or with a leading non-ASCII N-tilde are not detected.
+corpus: corpus/pii.latam/

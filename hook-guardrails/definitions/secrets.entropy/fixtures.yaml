@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: quoted api_key assignment
+    text: 'api_key = "Xk9m{-}P2vLq8Zt4RwY7nB3cD5e"'
+    expect:
+      - { variant: generic-api-key, match: "Xk9m{-}P2vLq8Zt4RwY7nB3cD5e" }
+  - name: colon assignment without quotes
+    text: "token: 9fK2{-}mQx7LpV4sRt8WzYb"
+    expect:
+      - { variant: generic-api-key, match: "9fK2{-}mQx7LpV4sRt8WzYb" }
+  - name: json client_secret
+    text: '{"clie{-}nt_secret":"q8Wz{-}3Kp7Lm2Xv9Rt5Yb1"}'
+    expect:
+      - { variant: generic-api-key, match: "q8Wz{-}3Kp7Lm2Xv9Rt5Yb1" }
+  - name: base64 value with plus and slash
+    text: 'auth_token: "Zm9v{-}YmFy+/xYq7Kp"'
+    expect:
+      - { variant: generic-api-key, match: "Zm9v{-}YmFy+/xYq7Kp" }
+  - name: env file line in a tool result at output
+    text: "DB_USER=admin\nDB_{-}PASSWORD=Hq4Z{-}r8Vt2Nw6Kp9L\nDB_HOST=db1"
+    kind: tool_result
+    direction: output
+    expect:
+      - { variant: generic-api-key, match: "Hq4Z{-}r8Vt2Nw6Kp9L" }
+  - name: tool arguments at send
+    text: "secret=Hq4Z{-}r8Vt2Nw6Kp9L"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: generic-api-key, match: "Hq4Z{-}r8Vt2Nw6Kp9L" }
+  - name: assistant text at output
+    text: 'Sure, set secr{-}et_key_base: "Ab3C{-}d5Ef7Gh9Ij1Kl" in config.'
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: generic-api-key, match: "Ab3C{-}d5Ef7Gh9Ij1Kl" }
+  - name: token at the end of a url
+    text: "https://ap{-}i.example.test/v1/items?acce{-}ss_token=Xk9m{-}P2vLq8Zt4RwY7nB3"
+    kind: url
+    expect:
+      - { variant: generic-api-key, match: "Xk9m{-}P2vLq8Zt4RwY7nB3" }
+  - name: fullwidth value is normalised
+    text: "api_key = Ｘｋ９ｍＰ２ｖＬｑ８Ｚｔ４Ｒｗ"
+    expect:
+      - { variant: generic-api-key, match: "Ｘｋ９ｍＰ２ｖＬｑ８Ｚｔ４Ｒｗ" }
+  - name: long random key fires both variants
+    text: "api_key = Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga"
+    expect:
+      - { variant: generic-api-key, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga" }
+      - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga" }
+  - name: bearer header with a random token
+    text: "Auth{-}orization: Bearer Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga"
+    kind: tool_result
+    direction: output
+    expect:
+      - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga" }
+  - name: random token near the words private key
+    text: "private key material Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga here"
+    expect:
+      - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga" }
+  - name: context word after the token
+    text: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga is the bearer value"
+    expect:
+      - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga" }
+  - name: base64url token with dash and underscore
+    text: "Auth{-}orization: Bearer Vq7Z{-}k2Lm9Xp4Rt8Ws3_Yb6Nc1Hd5-Jf0Ga"
+    expect:
+      - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3_Yb6Nc1Hd5-Jf0Ga" }
+
+  - name: short password
+    text: "password: hunter2"
+    expect: []
+  - name: value shorter than ten characters
+    text: "secret = short9"
+    expect: []
+  - name: low entropy value
+    text: "api_key = abab{-}abababababab1212"
+    expect: []
+  - name: no credential keyword
+    text: "value = Xk9m{-}P2vLq8Zt4RwY7nB3"
+    expect: []
+  - name: letters only value is allowlisted
+    text: "secret = this{-}IsJustAWordyValue"
+    expect: []
+  - name: api_id is allowlisted
+    text: "api_id = Xk9m{-}P2vLq8Zt4RwY7nB3cD5e"
+    expect: []
+  - name: keyboard is allowlisted
+    text: "keyboard = Xk9m{-}P2vLq8Zt4RwY7nB3cD5e"
+    expect: []
+  - name: monkey is allowlisted
+    text: "monkey = Xk9m{-}P2vLq8Zt4RwY7nB3cD5e"
+    expect: []
+  - name: token url is allowlisted
+    text: "acce{-}ss_token_url = Xk9m{-}P2vLq8Zt4RwY7nB3cD5e"
+    expect: []
+  - name: stopword inside the value
+    text: "api_key = Xk9m{-}P2example4RwY7nB3"
+    expect: []
+  - name: global allowlist false inside the value
+    text: "api_key = Xk9f{-}alse2mP7Lq4ZtRwY"
+    expect: []
+  - name: filler value
+    text: "api_key = aaaa{-}aaaaaaaaaaaaaaaa"
+    expect: []
+  - name: url query followed by another parameter is not matched
+    text: "https://x.test/v1?api_key=Xk9m{-}P2vLq8Zt4RwY7nB3&page=2"
+    kind: url
+    expect: []
+  - name: random token without a context word
+    text: "checksum Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga"
+    expect: []
+  - name: token one character short of the minimum
+    text: "Auth{-}orization: Bearer Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0G"
+    expect: []
+  - name: hex digest stays under the entropy floor
+    text: "Auth{-}orization: Bearer 3a7b{-}d3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b"
+    expect: []
+  - name: token longer than 128 characters
+    text: "Auth{-}orization: Bearer ABCD{-}EFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQR"
+    expect: []

@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: nhs with spaces and context
+    text: "NHS number 943 476 5919 for the patient"
+    expect:
+      - { variant: nhs, match: "943 476 5919" }
+  - name: nhs plain digits
+    text: "patient NHS no: 4010232137"
+    expect:
+      - { variant: nhs, match: "4010232137" }
+  - name: nhs with dashes
+    text: "nhs number 401-023-2137"
+    expect:
+      - { variant: nhs, match: "401-023-2137" }
+  - name: nhs check digit zero
+    text: "NHS number 3000000070"
+    expect:
+      - { variant: nhs, match: "3000000070" }
+  - name: nhs fullwidth digits
+    text: "NHS number ９４３４７６５９１９"
+    expect:
+      - { variant: nhs, match: "９４３４７６５９１９" }
+  - name: nhs in model output
+    text: "The patient's NHS number is 500 000 0013."
+    direction: output
+    kind: assistant
+    expect:
+      - { variant: nhs, match: "500 000 0013" }
+  - name: nhs in tool result
+    text: '{"nhs": "6000000006"}'
+    kind: tool_result
+    expect:
+      - { variant: nhs, match: "6000000006" }
+  - name: nino compact
+    text: "NI number AB123456C"
+    expect:
+      - { variant: nino, match: "AB123456C" }
+  - name: nino spaced
+    text: "National Insurance number: JG 10 20 30 D"
+    expect:
+      - { variant: nino, match: "JG 10 20 30 D" }
+  - name: nino without context
+    text: "ref CE123456A filed"
+    expect:
+      - { variant: nino, match: "CE123456A" }
+  - name: nino lowercase
+    text: "nino ab123456b"
+    expect:
+      - { variant: nino, match: "ab123456b" }
+  - name: nino fullwidth digits
+    text: "NINO AB１２３４５６C"
+    expect:
+      - { variant: nino, match: "AB１２３４５６C" }
+  - name: nhs without context is not matched
+    text: "ref 943 476 5919"
+    expect: []
+  - name: nhs bad check digit
+    text: "NHS number 943 476 5918"
+    expect: []
+  - name: nhs check digit ten is invalid
+    text: "NHS number 3000000022"
+    expect: []
+  - name: nhs first digit too low
+    text: "NHS number 2000000008"
+    expect: []
+  - name: nhs too short
+    text: "NHS number 943 476 591"
+    expect: []
+  - name: nhs eleven digits
+    text: "NHS number 94347659190"
+    expect: []
+  - name: nhs inside a longer number
+    text: "NHS number 19434765919"
+    expect: []
+  - name: nino disallowed prefix BG
+    text: "NINO BG123456C"
+    expect: []
+  - name: nino disallowed prefix ZZ
+    text: "NINO ZZ123456C"
+    expect: []
+  - name: nino first letter D
+    text: "NINO DA123456C"
+    expect: []
+  - name: nino second letter O
+    text: "NINO AO123456C"
+    expect: []
+  - name: nino suffix out of range
+    text: "NINO AB123456E"
+    expect: []
+  - name: nino embedded in a longer token
+    text: "NINO XAB123456C"
+    expect: []
+  - name: nino too many digits
+    text: "NINO AB1234567C"
+    expect: []

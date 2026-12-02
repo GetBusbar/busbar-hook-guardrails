@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.tool-args-schema
+version: 1
+title: Tool-call arguments match a schema
+description: >
+  Validates the arguments of each tool call against an operator-supplied JSON Schema for that tool. At output
+  it checks the model's tool calls (OpenAI chat, OpenAI Responses, Anthropic tool_use, Gemini functionCall);
+  at send it checks MCP `tools/call` requests. Configure `params.content.tool-args-schema` as
+  `{"tools": {"<tool name>": <JSON Schema>}, "unknown_tools": "allow"|"block"}`. At output this guardrail
+  needs enforce mode and `whole`, because a call is only checkable once its arguments are complete.
+applies_to:
+  directions: [send, output]
+  kinds: [tool_call, tool_args]
+variants:
+  - id: args-invalid
+    class: module
+    module: content_tool_args_schema
+    confidence: { base: 1.0, with_context: 1.0 }
+    default_action: block
+  - id: unknown-tool
+    class: module
+    module: content_tool_args_schema
+    confidence: { base: 1.0, with_context: 1.0 }
+    default_action: block
+threshold: 0.8
+rank: 60
+mask:
+  placeholder: '[BLOCKED]'
+guarantee: >
+  Every tool call found in the whole content is checked against the schema configured for its name: invalid
+  or unparseable arguments are reported as args-invalid, and with unknown_tools set to block, a call to a
+  tool with no schema is reported as unknown-tool. Schemas use JSON Schema with automatic draft detection;
+  remote or file references are refused when the guardrail opens. Findings are whole-call findings with no
+  position, so the action is block (masking is not meaningful). At output the check needs `whole`; when the
+  content is not seen whole (windowed streaming) it is not run. Streamed SSE is checked only for events that
+  carry a complete call; calls assembled from argument deltas (Anthropic input_json_delta, OpenAI chat
+  deltas) are not reassembled. At send only MCP tools/call is checked; model tool calls in conversation
+  history are not. Without configured tools the guardrail refuses to open.
+corpus: corpus/content.tool-args-schema/

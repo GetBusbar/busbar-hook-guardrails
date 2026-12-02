@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# The variants are generated at build time from third_party/gitleaks/gitleaks.toml (Gitleaks v8.30.1, MIT) by
+# build/gitleaks.rs and appended by the registry: one variant per Gitleaks rule, named by its rule id
+# (secrets.gitleaks/aws-access-token), in one curated family each (@cloud, @scm, @registry, @ai, @saas,
+# @payments, @comms, @other). Parity differences are listed in third_party/gitleaks/README.md.
+id: secrets.gitleaks
+version: 1
+title: Secrets (Gitleaks rules)
+description: >
+  API keys, access tokens, webhooks and credentials of cloud, source-control, registry, AI, payment, messaging and SaaS providers, from the 222 default rules of
+  Gitleaks v8.30.1: 220 run here, generic-api-key runs in secrets.entropy and the path-only pkcs12-file rule is
+  dropped. Rules keep Gitleaks' keywords, secret groups, entropy minimums and allowlists (documentation example
+  keys, placeholders, global stopwords). The four rules Gitleaks also restricts by file path
+  (freemius-secret-key, hashicorp-tf-password, kubernetes-secret-yaml, nuget-config-password) run regex-only
+  and default to log.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, tool_description, agent_message, transcript, url]
+variants: []
+threshold: 0.8
+rank: 85
+mask:
+  placeholder: '[SECRET]'
+guarantee: >
+  Every Gitleaks v8.30.1 default rule except generic-api-key (secrets.entropy) and pkcs12-file (path only) runs
+  on decoded text with Gitleaks' keywords, entropy minimums and allowlists. Unbounded repeats are capped
+  (whitespace 64 characters, token bodies 4096, any-character runs 256, key bodies with a minimum of 64 or more
+  8192), so a value longer than its cap is not matched. Four rules that Gitleaks also limits by file path match
+  anywhere and default to log. Rules whose secret is not one fixed capture group (curl-auth-header,
+  atlassian-api-token, kubernetes-secret-yaml, jwt-base64, microsoft-teams-webhook) report and mask the whole
+  match. Masked whole when the value fits the holdback (streamed) or the body (non-streamed). Secrets split
+  across messages, encoded (base64, hex) or written with separators are not detected.
+corpus: corpus/secrets.gitleaks/

@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  # ---- Aadhaar ----
+  - name: aadhaar plain with context
+    text: "my aadhaar is 234567890124 please update"
+    expect:
+      - { variant: aadhaar, match: "234567890124" }
+  - name: aadhaar spaced
+    text: "Aadhaar number: 3123 4567 8909"
+    expect:
+      - { variant: aadhaar, match: "3123 4567 8909" }
+  - name: aadhaar dashed
+    text: "Aadhar No 4999-9999-9993 on file"
+    expect:
+      - { variant: aadhaar, match: "4999-9999-9993" }
+  - name: aadhaar uidai context after the number
+    text: "5678 9012 3458 (issued by UIDAI)"
+    expect:
+      - { variant: aadhaar, match: "5678 9012 3458" }
+  - name: aadhaar fullwidth digits
+    text: "aadhaar ６５４３２１０９８７６３"
+    expect:
+      - { variant: aadhaar, match: "６５４３２１０９８７６３" }
+  - name: aadhaar in tool result at output
+    text: "{\"uidai\": \"9876 5432 1012\"}"
+    kind: tool_result
+    direction: output
+    expect:
+      - { variant: aadhaar, match: "9876 5432 1012" }
+  - name: aadhaar without context is not reported
+    text: "reference 234567890124 for the order"
+    expect: []
+  - name: aadhaar bad check digit
+    text: "aadhaar 234567890125"
+    expect: []
+  - name: aadhaar transposed digits
+    text: "aadhaar 567890123485"
+    expect: []
+  - name: aadhaar first digit 1
+    text: "aadhaar 123456789010"
+    expect: []
+  - name: aadhaar first digit 0
+    text: "aadhaar 023456789014"
+    expect: []
+  - name: aadhaar eleven digits
+    text: "aadhaar 23456789019"
+    expect: []
+  - name: aadhaar thirteen digits
+    text: "aadhaar 2345678901232"
+    expect: []
+  - name: aadhaar inside a longer number
+    text: "aadhaar 9234567890124"
+    expect: []
+  - name: guid is not an aadhaar context word
+    text: "guid 234567890124"
+    expect: []
+  # ---- GSTIN ----
+  - name: gstin plain
+    text: "GSTIN 27AAPFU0939F1ZV registered"
+    expect:
+      - { variant: gstin, match: "27AAPFU0939F1ZV" }
+  - name: gstin without context
+    text: "supplier 07AABCU9603R1ZP invoice"
+    expect:
+      - { variant: gstin, match: "07AABCU9603R1ZP" }
+  - name: gstin lowercase
+    text: "gst no 29abcde1234f1zw"
+    expect:
+      - { variant: gstin, match: "29abcde1234f1zw" }
+  - name: gstin in tool args
+    text: "{\"gstin\":\"33AAACR5055K1ZE\"}"
+    kind: tool_args
+    expect:
+      - { variant: gstin, match: "33AAACR5055K1ZE" }
+  - name: gstin inside a sentence with punctuation
+    text: "Bill to (27AAPFU0939F1ZV), thanks."
+    expect:
+      - { variant: gstin, match: "27AAPFU0939F1ZV" }
+  - name: gstin wrong check character
+    text: "GSTIN 27AAPFU0939F1ZW"
+    expect: []
+  - name: gstin state code 39
+    text: "GSTIN 39AAACR5055K1Z2"
+    expect: []
+  - name: gstin state code 00
+    text: "GSTIN 00AAACR5055K1ZN"
+    expect: []
+  - name: gstin too short
+    text: "GSTIN 27AAPFU0939F1Z"
+    expect: []
+  - name: gstin inside a longer token
+    text: "GSTIN X27AAPFU0939F1ZV"
+    expect: []
+  - name: gstin followed by extra characters
+    text: "GSTIN 27AAPFU0939F1ZVA"
+    expect: []
+  - name: gstin with malformed embedded pan
+    text: "GSTIN 27AAPF10939F1ZV"
+    expect: []
+  # ---- PAN ----
+  - name: pan with context
+    text: "PAN: ABCPD1234E"
+    expect:
+      - { variant: pan, match: "ABCPD1234E" }
+  - name: pan company with number context
+    text: "the PAN number is AAACR5055K for the firm"
+    expect:
+      - { variant: pan, match: "AAACR5055K" }
+  - name: pan lowercase with permanent account number
+    text: "Permanent Account Number bnzpm2501f"
+    expect:
+      - { variant: pan, match: "bnzpm2501f" }
+  - name: pan income tax context after the value
+    text: "AAACR5055K is quoted on the income tax return"
+    expect:
+      - { variant: pan, match: "AAACR5055K" }
+  - name: pan in tool result at output
+    text: "{\"pan_card\": \"ABCHD1234E\"}"
+    kind: tool_result
+    direction: output
+    expect:
+      - { variant: pan, match: "ABCHD1234E" }
+  - name: two pans with context
+    text: "PAN no ABCPD1234E and PAN no AAACR5055K"
+    expect:
+      - { variant: pan, match: "ABCPD1234E" }
+      - { variant: pan, match: "AAACR5055K" }
+  - name: pan without context
+    text: "code ABCPD1234E here"
+    expect: []
+  - name: pan invalid holder type
+    text: "PAN: ABCXD1234E"
+    expect: []
+  - name: pan too long
+    text: "PAN: ABCPD1234EX"
+    expect: []
+  - name: pan inside a longer token
+    text: "PAN: xABCPD1234E"
+    expect: []
+  - name: pan too few digits
+    text: "PAN: ABCPD123E"
+    expect: []
+  - name: pan digit in letter position
+    text: "PAN: AB1PD1234E"
+    expect: []
+  - name: pan inside a gstin is only the gstin
+    text: "PAN no of firm, GSTIN 27AAPFU0939F1ZV"
+    expect:
+      - { variant: gstin, match: "27AAPFU0939F1ZV" }

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.ca-sin
+version: 1
+title: Canadian Social Insurance Numbers (SIN)
+description: >
+  Canadian Social Insurance Numbers: nine digits, optionally grouped as NNN NNN NNN or NNN-NNN-NNN, validated by
+  Luhn and by the first digit (0 is unissued and 8 is not used). A single check digit over nine digits passes
+  about one random number in ten, so a context word (SIN, social insurance, assurance sociale) near the number is
+  required before it is reported.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: sin
+    class: checksum
+    pattern: '(?-u:\b)[1-79][0-9]{2}[- ]?[0-9]{3}[- ]?[0-9]{3}(?-u:\b)'
+    validators: [luhn]
+    context:
+      words:
+        - "sin:"
+        - "sin #"
+        - "sin#"
+        - "sin number"
+        - "sin no"
+        - "sin is"
+        - "social insurance"
+        - "assurance sociale"
+        - "service canada"
+        - "insurance number"
+        - "sin/nas"
+      window: 40
+    confidence: { base: 0.5, with_context: 0.95 }
+    default_action: mask
+threshold: 0.8
+rank: 85
+mask:
+  placeholder: '[SIN]'
+  partial: { keep_last: 3, fill: '*' }
+guarantee: >
+  Luhn and first-digit checked (first digit not 0 or 8), and reported only when a context word such as SIN,
+  social insurance number or assurance sociale appears within 40 characters, because a nine-digit Luhn match alone
+  is too weak. Masked whole when the number fits the holdback (streamed) or the body (non-streamed). SINs
+  written without a context word, as words, or with other separators are not detected.

@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: classic HS256 jwt
+    text: "token eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c end"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" }
+  - name: jwt in a cookie header
+    text: "Cookie: session=eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c; Path=/"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" }
+  - name: RS256 jwt with kid
+    text: "jwt=eyJh{-}bGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVzLWhlcmU"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVzLWhlcmU" }
+  - name: alg none jwt
+    text: "got eyJh{-}bGciOiJub25lIn0.eyJzdWIiOiIxIn0.AbCdEf back"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJub25lIn0.eyJzdWIiOiIxIn0.AbCdEf" }
+  - name: jwt in a tool result at output
+    kind: tool_result
+    direction: output
+    text: "{token: eyJh{-}bGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVzLWhlcmU}"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVzLWhlcmU" }
+  - name: jwt in a url query
+    kind: url
+    text: "https://ap{-}p.example.com/cb?acce{-}ss_token=eyJh{-}bGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVzLWhlcmU&state=1"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJSUzI1NiIsImtpZCI6ImFiYyJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVzLWhlcmU" }
+  - name: bearer jwt is both a jwt and a bearer token
+    text: "Auth{-}orization: Bearer eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    expect:
+      - { variant: jwt, match: "eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" }
+      - { variant: bearer, match: "eyJh{-}bGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" }
+  - name: bearer hex token
+    text: "Auth{-}orization: Bearer 9f8e{-}7d6c5b4a39281706f5e4d3c2b1a0"
+    expect:
+      - { variant: bearer, match: "9f8e{-}7d6c5b4a39281706f5e4d3c2b1a0" }
+  - name: bearer with underscores in a curl command
+    kind: tool_call
+    text: "curl -H 'Auth{-}orization: Bearer sk_l{-}ive_4eC39HqLyjWDarjtT1zdp7dc' https://ap{-}i.test/v1"
+    expect:
+      - { variant: bearer, match: "sk_l{-}ive_4eC39HqLyjWDarjtT1zdp7dc" }
+  - name: bearer upper case keyword without a header name
+    text: "use BEARER AbCd{-}1234EfGh5678IjKl9012 for access"
+    expect:
+      - { variant: bearer, match: "AbCd{-}1234EfGh5678IjKl9012" }
+  - name: bearer trailing full stop is not part of the token
+    text: "Send Bearer 9f8e{-}7d6c5b4a39281706f5e4d3c2b1a0."
+    expect:
+      - { variant: bearer, match: "9f8e{-}7d6c5b4a39281706f5e4d3c2b1a0" }
+  - name: url credentials with a database scheme
+    text: "DATA{-}BASE_URL=postgres://admin:s3cr3tPass@db.internal:5432/app"
+    expect:
+      - { variant: url-credentials, match: "s3cr3tPass" }
+  - name: url credentials over https
+    text: "git clone https://deploy:gh_A{-}bC123xyz@git.{-}example.org/team/repo.git"
+    expect:
+      - { variant: url-credentials, match: "gh_A{-}bC123xyz" }
+  - name: url credentials percent-encoded password in a url span
+    kind: url
+    text: "ftp://backup:p%40ssw0rd%21@file{-}s.corp.test/"
+    expect:
+      - { variant: url-credentials, match: "p%40ssw0rd%21" }
+  - name: url credentials at output
+    kind: tool_result
+    direction: output
+    text: "remote origin: https://bot:Zx9-Qw7_Lm@code{-}.test/o/r"
+    expect:
+      - { variant: url-credentials, match: "Zx9-Qw7_Lm" }
+  - name: jwt header without alg
+    text: "eyJ0{-}eXAiOiJKV1QifQ.eyJzdWIiOiIxIn0.AbCdEf"
+    expect: []
+  - name: jwt header that is not json
+    text: "eyJh{-}YmNkZWZnaGlq.eyJzdWIiOiIxIn0.AbCdEf"
+    expect: []
+  - name: jwt with only two segments
+    text: "eyJh{-}bGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0"
+    expect: []
+  - name: jwt embedded in a longer word
+    text: "ZZey{-}JhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.AbCdEf"
+    expect: []
+  - name: jwt with empty signature is not detected
+    text: "eyJh{-}bGciOiJub25lIn0.eyJzdWIiOiIxIn0."
+    expect: []
+  - name: bearer word in prose
+    text: "Bearer auth{-}entication is required for this endpoint"
+    expect: []
+  - name: bearer word-like long token has one character class
+    text: "Bearer toke{-}nauthenticationscheme"
+    expect: []
+  - name: bearer low entropy filler
+    text: "Auth{-}orization: Bearer aaaa{-}aaaaaaaaaaaaaaaaaaaaA1"
+    expect: []
+  - name: bearer placeholder example
+    text: "Auth{-}orization: Bearer exam{-}ple_token_value_12345"
+    expect: []
+  - name: bearer your-token placeholder
+    text: "Auth{-}orization: Bearer YOUR{-}_API_TOKEN_HERE_1234"
+    expect: []
+  - name: bearer angle-bracket placeholder
+    text: "Auth{-}orization: Bearer <token>"
+    expect: []
+  - name: bearer embedded in a longer word
+    text: "xbearer 9f8e{-}7d6c5b4a39281706f5e4d3c2b1a0"
+    expect: []
+  - name: url with port and no credentials
+    text: "https://ex{-}ample.com:8080/path?x=1"
+    expect: []
+  - name: url with a user and no password
+    text: "ssh://git@gith{-}ub.com/org/repo.git"
+    expect: []
+  - name: url with an empty password
+    text: "https://user:@host.test/"
+    expect: []
+  - name: url with a placeholder password
+    text: "postgres://user:password@loca{-}lhost/db"
+    expect: []
+  - name: url with a masked password
+    text: "https://user:****@host.test/"
+    expect: []
+  - name: credentials without a scheme
+    text: "login as admin:s3cr3tPass@db.internal"
+    expect: []
+  - name: at sign after the path is not userinfo
+    text: "http://ho{-}st.test/path:abc@def"
+    expect: []

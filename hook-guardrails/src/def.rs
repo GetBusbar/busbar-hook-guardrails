@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The definition schema (GUARDRAILS §3). One `definitions/<id>/def.yaml` per guardrail.
+
+use serde::Deserialize;
+
+use crate::types::{Action, Direction, SpanKind};
+
+/// One guardrail.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Definition {
+    /// `<category>.<name>`, at most 64 bytes.
+    pub id: String,
+    /// Bumped whenever detection changes.
+    pub version: u32,
+    /// Console title.
+    pub title: String,
+    /// Console description.
+    #[serde(default)]
+    pub description: String,
+    /// Where it runs.
+    pub applies_to: AppliesTo,
+    /// The detection variants.
+    pub variants: Vec<VariantDef>,
+    /// Findings below this confidence are dropped.
+    #[serde(default = "default_threshold")]
+    pub threshold: f32,
+    /// Breaks confidence ties between overlapping findings.
+    #[serde(default)]
+    pub rank: i32,
+    /// How masking looks.
+    #[serde(default)]
+    pub mask: MaskDef,
+    /// The stated guarantee (Console text).
+    #[serde(default)]
+    pub guarantee: String,
+    /// Corpus directory for the false-positive budget.
+    #[serde(default)]
+    pub corpus: String,
+}
+
+fn default_threshold() -> f32 {
+    0.8
+}
+
+/// Directions and span kinds a guardrail applies to.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliesTo {
+    /// `send`, `output` or both.
+    pub directions: Vec<Direction>,
+    /// The span kinds scanned.
+    pub kinds: Vec<SpanKind>,
+}
+
+/// How strong a variant's check is (GUARDRAILS §3, confidence grading).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    /// A checksum validator decides.
+    Checksum,
+    /// A format only.
+    Format,
+    /// Needs a context word.
+    Context,
+    /// An operator or curated list.
+    List,
+    /// Code in `src/modules`.
+    Module,
+}
+
+/// One detection variant.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariantDef {
+    /// Variant id, unique within the guardrail.
+    pub id: String,
+    /// Check strength.
+    pub class: Class,
+    /// The regex (regex-automata syntax). Required unless `module` is set.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// A module in `src/modules` that finds this variant instead of (or as well as) the pattern.
+    #[serde(default)]
+    pub module: Option<String>,
+    /// Validators run on the secret bytes; all must pass.
+    #[serde(default)]
+    pub validators: Vec<String>,
+    /// Prefilter keywords (case-insensitive). With keywords, the pattern only runs on spans that contain one.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// A finding whose secret contains one of these (case-insensitive) is dropped.
+    #[serde(default)]
+    pub stopwords: Vec<String>,
+    /// Gitleaks-style allowlists.
+    #[serde(default)]
+    pub allowlist: Vec<AllowlistDef>,
+    /// The capture group holding the secret (0 = the whole match).
+    #[serde(default)]
+    pub secret_group: usize,
+    /// Minimum Shannon entropy (bits per byte) of the secret.
+    #[serde(default)]
+    pub entropy: Option<f32>,
+    /// Context words near the match.
+    #[serde(default)]
+    pub context: Option<ContextDef>,
+    /// Confidence with and without context.
+    #[serde(default)]
+    pub confidence: ConfidenceDef,
+    /// The default action.
+    pub default_action: Action,
+    /// A per-direction default, overriding `default_action` (e.g. the private-key header).
+    #[serde(default)]
+    pub default_action_by_direction: Option<ByDirection>,
+    /// Narrows the guardrail's directions for this variant.
+    #[serde(default)]
+    pub directions: Option<Vec<Direction>>,
+    /// Narrows the guardrail's kinds for this variant.
+    #[serde(default)]
+    pub kinds: Option<Vec<SpanKind>>,
+    /// Families this variant belongs to (`@cloud`, `@payment`…).
+    #[serde(default)]
+    pub families: Vec<String>,
+    /// Broader keys may only strengthen this variant (GUARDRAILS §3, the private-key header).
+    #[serde(default)]
+    pub protected: bool,
+}
+
+/// A per-direction action.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByDirection {
+    /// Action at send.
+    pub send: Action,
+    /// Action at output.
+    pub output: Action,
+}
+
+/// A Gitleaks-style allowlist.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistDef {
+    /// Regexes; a hit allows the finding.
+    #[serde(default)]
+    pub regexes: Vec<String>,
+    /// Stopwords; a hit allows the finding.
+    #[serde(default)]
+    pub stopwords: Vec<String>,
+    /// What the regexes are matched against.
+    #[serde(default)]
+    pub regex_target: RegexTarget,
+    /// `or` (any check allows) or `and` (all must).
+    #[serde(default)]
+    pub condition: Condition,
+}
+
+/// What an allowlist regex is matched against.
+#[derive(Clone, Copy, Debug, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegexTarget {
+    /// The secret group.
+    #[default]
+    Secret,
+    /// The whole match.
+    Match,
+    /// The line containing the match.
+    Line,
+}
+
+/// How an allowlist's checks combine.
+#[derive(Clone, Copy, Debug, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Condition {
+    /// Any check allows.
+    #[default]
+    Or,
+    /// All checks must allow.
+    And,
+}
+
+/// Context words.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextDef {
+    /// Words (case-insensitive).
+    pub words: Vec<String>,
+    /// Bytes searched before and after the match.
+    #[serde(default = "default_window")]
+    pub window: usize,
+}
+
+fn default_window() -> usize {
+    48
+}
+
+/// Confidence with and without context.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfidenceDef {
+    /// Without a context word.
+    pub base: f32,
+    /// With a context word.
+    pub with_context: f32,
+}
+
+impl Default for ConfidenceDef {
+    fn default() -> Self {
+        ConfidenceDef {
+            base: 0.9,
+            with_context: 0.95,
+        }
+    }
+}
+
+/// How masking looks.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskDef {
+    /// ASCII placeholder; must not contain `"` or `\`.
+    #[serde(default = "default_placeholder")]
+    pub placeholder: String,
+    /// Keep the last N characters and fill the rest.
+    #[serde(default)]
+    pub partial: Option<PartialMask>,
+}
+
+fn default_placeholder() -> String {
+    "[REDACTED]".to_owned()
+}
+
+impl Default for MaskDef {
+    fn default() -> Self {
+        MaskDef {
+            placeholder: default_placeholder(),
+            partial: None,
+        }
+    }
+}
+
+/// Partial masking.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialMask {
+    /// Characters kept at the end.
+    pub keep_last: usize,
+    /// The ASCII fill character.
+    #[serde(default = "default_fill")]
+    pub fill: char,
+}
+
+fn default_fill() -> char {
+    '*'
+}
+
+/// A pack (GUARDRAILS §8): a preset of rule settings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackDef {
+    /// Pack id.
+    pub id: String,
+    /// Console title (outcome name, GUARDRAILS §11b).
+    pub title: String,
+    /// One-sentence summary for Console and the website.
+    #[serde(default)]
+    pub summary: String,
+    /// Regulations or frameworks this pack helps with (never a compliance claim).
+    #[serde(default)]
+    pub helps_with: Vec<String>,
+    /// What it doesn't cover (always shown).
+    #[serde(default)]
+    pub does_not_cover: Vec<String>,
+    /// The pack's default mode.
+    #[serde(default)]
+    pub default_mode: crate::types::Mode,
+    /// Rules by key.
+    #[serde(default)]
+    pub rules: std::collections::BTreeMap<String, crate::settings::RuleSettings>,
+    /// Scope settings the pack sets.
+    #[serde(default)]
+    pub settings: crate::settings::ScopeSettings,
+}
+
+/// Parse a definition (not yet validated: the registry may add generated variants first).
+pub fn parse_definition(id_hint: &str, yaml: &str) -> Result<Definition, String> {
+    serde_saphyr::from_str(yaml).map_err(|e| format!("definition {id_hint}: {e}"))
+}
+
+/// Parse a pack.
+pub fn parse_pack(id_hint: &str, yaml: &str) -> Result<PackDef, String> {
+    serde_saphyr::from_str(yaml).map_err(|e| format!("pack {id_hint}: {e}"))
+}
+
+/// Check a definition.
+pub fn validate(d: &Definition) -> Result<(), String> {
+    if d.id.len() > 64 || d.id.is_empty() {
+        return Err(format!("definition {}: id must be 1..=64 bytes", d.id));
+    }
+    if d.variants.is_empty() {
+        return Err(format!("definition {}: no variants", d.id));
+    }
+    let ph = &d.mask.placeholder;
+    if !ph.is_ascii() || ph.contains('"') || ph.contains('\\') || ph.bytes().any(|b| b < 0x20) {
+        return Err(format!(
+            "definition {}: placeholder must be printable ASCII without quote or backslash",
+            d.id
+        ));
+    }
+    if let Some(p) = d.mask.partial {
+        if !p.fill.is_ascii() || p.fill == '"' || p.fill == '\\' {
+            return Err(format!("definition {}: fill must be safe ASCII", d.id));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for v in &d.variants {
+        if !seen.insert(v.id.as_str()) {
+            return Err(format!("definition {}: duplicate variant {}", d.id, v.id));
+        }
+        if v.pattern.is_none() && v.module.is_none() {
+            return Err(format!(
+                "definition {}/{}: needs a pattern or a module",
+                d.id, v.id
+            ));
+        }
+    }
+    Ok(())
+}

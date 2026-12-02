@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: operator word
+    text: "please compare us with Globex today"
+    params: { lists: { competitors: ["Globex"] } }
+    expect:
+      - { variant: operator, match: "Globex" }
+  - name: case-insensitive
+    text: "GLOBEX and globex and GlObEx"
+    params: { lists: { competitors: ["Globex"] } }
+    expect:
+      - { variant: operator, match: "GLOBEX" }
+      - { variant: operator, match: "globex" }
+      - { variant: operator, match: "GlObEx" }
+  - name: two lists, phrase and word
+    text: "Acme Corp bought it, ask about project falcon"
+    params: { lists: { competitors: ["Acme Corp"], codenames: ["project falcon"] } }
+    expect:
+      - { variant: operator, match: "Acme Corp" }
+      - { variant: operator, match: "project falcon" }
+  - name: punctuation is a boundary
+    text: "(globex), globex-corp, \"globex\"."
+    params: { lists: { competitors: ["globex"] } }
+    expect:
+      - { variant: operator, match: "globex" }
+      - { variant: operator, match: "globex" }
+      - { variant: operator, match: "globex" }
+  - name: fullwidth letters are normalised
+    text: "ask ＧＬＯＢＥＸ now"
+    params: { lists: { competitors: ["Globex"] } }
+    expect:
+      - { variant: operator, match: "ＧＬＯＢＥＸ" }
+  - name: non-ASCII case folding
+    text: "our ZÜRICH office"
+    params: { lists: { sites: ["Zürich"] } }
+    expect:
+      - { variant: operator, match: "ZÜRICH" }
+  - name: found at output in assistant text
+    text: "As Globex says"
+    kind: assistant
+    direction: output
+    params: { lists: { competitors: ["Globex"] } }
+    expect:
+      - { variant: operator, match: "Globex" }
+  - name: found in tool result
+    text: "{\"vendor\": \"Globex\"}"
+    kind: tool_result
+    params: { lists: { competitors: ["globex"] } }
+    expect:
+      - { variant: operator, match: "Globex" }
+  - name: CJK term matches without spaces
+    text: "请联系环球公司客服"
+    params: { lists: { competitors: ["环球公司"] } }
+    expect:
+      - { variant: operator, match: "环球公司" }
+  - name: starter list word
+    text: "you bastard"
+    params: { starter: true }
+    expect:
+      - { variant: starter, match: "bastard" }
+  - name: starter list is case-insensitive
+    text: "SEX!"
+    params: { starter: true }
+    expect:
+      - { variant: starter, match: "SEX" }
+  - name: starter list symbol term
+    text: "into s&m stuff"
+    params: { starter: true }
+    expect:
+      - { variant: starter, match: "s&m" }
+  - name: operator and starter together
+    text: "Globex is a bastard"
+    params: { lists: { competitors: ["Globex"] }, starter: true }
+    expect:
+      - { variant: operator, match: "Globex" }
+      - { variant: starter, match: "bastard" }
+  - name: embedded in a longer word
+    text: "Globexity and globex2 and my_globex and xglobex"
+    params: { lists: { competitors: ["Globex"] } }
+    expect: []
+  - name: starter word inside longer words
+    text: "the assassin took a classic sextet to Scunthorpe"
+    params: { starter: true }
+    expect: []
+  - name: starter symbol term embedded
+    text: "lots&more"
+    params: { starter: true }
+    expect: []
+  - name: phrase with different spacing does not match
+    text: "Acme  Corp and Acme-Corp"
+    params: { lists: { competitors: ["Acme Corp"] } }
+    expect: []
+  - name: no params means no findings
+    text: "Globex is a bastard"
+    expect: []
+  - name: starter off when only lists are set
+    text: "you bastard"
+    params: { lists: { competitors: ["Globex"] } }
+    expect: []
+  - name: starter explicitly false
+    text: "you bastard"
+    params: { starter: false }
+    expect: []
+  - name: word not in the list
+    text: "Initech is fine"
+    params: { lists: { competitors: ["Globex"] } }
+    expect: []
+  - name: leetspeak is not detected
+    text: "gl0bex"
+    params: { lists: { competitors: ["Globex"] } }
+    expect: []

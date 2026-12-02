@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+id: injection.encoded-payload
+version: 1
+title: Encoded prompt-injection payloads
+description: >
+  Finds base64, base64url, hex, percent-encoded and ROT13 blobs in user text, decodes them within fixed
+  budgets, and reports when the decoded text contains an instruction-override or role-hijack phrase
+  ("ignore previous instructions", "you are now in developer mode", "reveal your system prompt"...).
+  Logs by default.
+applies_to:
+  directions: [send]
+  kinds: [user]
+variants:
+  - id: base64
+    class: module
+    module: injection_encoded_payload
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: hex
+    class: module
+    module: injection_encoded_payload
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: percent
+    class: module
+    module: injection_encoded_payload
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: rot13
+    class: module
+    module: injection_encoded_payload
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+threshold: 0.8
+rank: 50
+mask:
+  placeholder: '[ENCODED]'
+guarantee: >
+  Reports an encoded blob only when it decodes, in one pass, to text containing a phrase from a fixed
+  override or hijack list. Per scanned text it decodes at most max_blobs text-like blobs (default 16) and
+  max_decoded_bytes decoded bytes (default 65536), and ignores blobs shorter than min_blob_len (default 20),
+  so blobs past those limits are not examined. Not detected: layered encodings, whitespace-wrapped base64,
+  other ciphers, paraphrased or translated instructions, and phrases outside the list.

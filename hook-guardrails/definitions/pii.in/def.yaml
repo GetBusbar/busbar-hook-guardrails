@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.in
+version: 1
+title: Indian identifiers (Aadhaar, GSTIN, PAN)
+description: >
+  Indian personal and business identifiers. Aadhaar: 12 digits, first digit 2-9, Verhoeff check digit, and a
+  context word is required. GSTIN: state code 01-38, an embedded PAN, and the mod-36 check character.
+  PAN (Permanent Account Number): five letters, four digits, one letter, with the fourth letter a valid
+  holder type; a context word is required. Separators (space, dash) are allowed inside an Aadhaar number.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: aadhaar
+    class: checksum
+    pattern: '(?-u:\b)[2-9][0-9]{3}[ -]?[0-9]{4}[ -]?[0-9]{4}(?-u:\b)'
+    validators: [verhoeff]
+    context:
+      words: [aadhaar, aadhar, adhaar, adhar, uidai, "uid no", "uid number", "unique identification", "enrolment no", "enrollment no"]
+      window: 64
+    confidence: { base: 0.6, with_context: 0.97 }
+    default_action: mask
+  - id: gstin
+    class: checksum
+    pattern: '(?-u:\b)(?i-u:[0-3][0-9][A-Z]{5}[0-9]{4}[A-Z][1-9A-Z][0-9A-Z][0-9A-Z])(?-u:\b)'
+    validators: [mod36_gstin]
+    confidence: { base: 0.95, with_context: 0.99 }
+    context:
+      words: [gstin, "gst no", "gst number", "gst registration", "gst id"]
+      window: 48
+    default_action: mask
+  - id: pan
+    class: context
+    pattern: '(?-u:\b)(?i-u:[A-Z]{3}[PCHFATBLJG][A-Z][0-9]{4}[A-Z])(?-u:\b)'
+    context:
+      words: ["pan:", "pan no", "pan number", "pan card", "pan is", "pan id", "pan#", "pan-", "pan =", "permanent account", "income tax", "income-tax", "form 16", "form16", "26as", "tds"]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+threshold: 0.8
+rank: 80
+mask:
+  placeholder: '[IN-ID]'
+  partial: { keep_last: 4, fill: '*' }
+guarantee: >
+  Aadhaar is checked by structure (12 digits, first digit 2-9) and the Verhoeff check digit, and is reported
+  only next to an Aadhaar context word. GSTIN is checked by state code, embedded PAN shape and the mod-36
+  check character. PAN is checked by shape and holder type only (it has no checksum), so it is reported only
+  next to a context word and defaults to log. Numbers written as words, split over other separators, or in
+  other scripts are not detected. Masked whole when the value fits the holdback (streamed) or the body
+  (non-streamed).
+corpus: corpus/pii.in/

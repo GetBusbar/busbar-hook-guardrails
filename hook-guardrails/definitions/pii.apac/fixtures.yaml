@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: tfn nine digits spaced
+    text: "my TFN is 123 456 782 thanks"
+    expect:
+      - { variant: au-tfn, match: "123 456 782" }
+  - name: tfn nine digits plain
+    text: "tax file number 123456782"
+    expect:
+      - { variant: au-tfn, match: "123456782" }
+  - name: tfn eight digits
+    text: "tfn: 371 186 29"
+    expect:
+      - { variant: au-tfn, match: "371 186 29" }
+  - name: tfn fullwidth digits are normalised
+    text: "tfn １２３４５６７８２"
+    expect:
+      - { variant: au-tfn, match: "１２３４５６７８２" }
+  - name: medicare grouped
+    text: "medicare card 2123 45670 1"
+    expect:
+      - { variant: au-medicare, match: "2123 45670 1" }
+  - name: medicare plain in output
+    direction: output
+    text: "Your Medicare number 2123456701 is on file."
+    expect:
+      - { variant: au-medicare, match: "2123456701" }
+  - name: nric
+    text: "NRIC S1234567D"
+    expect:
+      - { variant: sg-nric, match: "S1234567D" }
+  - name: nric lowercase
+    text: "nric s1234567d"
+    expect:
+      - { variant: sg-nric, match: "s1234567d" }
+  - name: nric T prefix
+    text: "nric T1234567J"
+    expect:
+      - { variant: sg-nric, match: "T1234567J" }
+  - name: fin F prefix in tool result
+    kind: tool_result
+    text: "{fin number: 'F1234567N'}"
+    expect:
+      - { variant: sg-nric, match: "F1234567N" }
+  - name: fin G prefix
+    text: "fin number G1234567X"
+    expect:
+      - { variant: sg-nric, match: "G1234567X" }
+  - name: fin M prefix
+    text: "fin number M1234567K"
+    expect:
+      - { variant: sg-nric, match: "M1234567K" }
+  - name: my number plain
+    text: "my number 123456789018"
+    expect:
+      - { variant: jp-my-number, match: "123456789018" }
+  - name: my number grouped japanese context
+    text: "マイナンバー 1234 5678 9018"
+    expect:
+      - { variant: jp-my-number, match: "1234 5678 9018" }
+  - name: tfn bad checksum
+    text: "tfn 123 456 783"
+    expect: []
+  - name: tfn without context
+    text: "ref 123 456 782"
+    expect: []
+  - name: tfn too long
+    text: "tfn 1234567820"
+    expect: []
+  - name: medicare bad check digit
+    text: "medicare 2123 45671 1"
+    expect: []
+  - name: medicare first digit out of range
+    text: "medicare 1123 45670 1"
+    expect: []
+  - name: medicare without context
+    text: "ref 2123456701"
+    expect: []
+  - name: nric wrong check letter
+    text: "nric S1234567A"
+    expect: []
+  - name: nric embedded in a longer token
+    text: "nric XS1234567D"
+    expect: []
+  - name: nric without context
+    text: "code S1234567D"
+    expect: []
+  - name: my number bad check digit
+    text: "my number 123456789019"
+    expect: []
+  - name: my number without context
+    text: "order 123456789018"
+    expect: []
+  - name: my number too short
+    text: "my number 12345678901"
+    expect: []

@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.card-aux
+version: 1
+title: Card security code, expiry and magnetic-stripe track data
+description: >
+  Card data other than the number: CVV/CVC security codes and card expiry dates (each only next to a label such
+  as "cvv" or "exp"), and magnetic-stripe track 1 and track 2 records (sentinels, field separators, expiry month
+  and a Luhn-checked PAN). Only the code or date is reported for CVV and expiry; a track is reported whole.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: cvv
+    class: context
+    pattern: '(?-u:\b)(?i-u:(?:cvv2?|cvc2?|csc|cvn|security code|card verification (?:code|value|number))(?:[ \t:=#()"''-]|is|code|value|number|no\.?){0,6})([0-9]{3,4})(?-u:\b)'
+    secret_group: 1
+    keywords: [cvv, cvc, csc, cvn, security code, card verification]
+    context:
+      words: [cvv, cvc, csc, cvn, security code, card verification]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: expiry
+    class: context
+    pattern: '(?-u:\b)(?i-u:(?:exp(?:iry|ires|iration|\.)?(?: date)?|valid (?:thru|through|until)|good thru)[ \t:=#()"''-]{0,4})((?:0[1-9]|1[0-2]) ?[/-] ?(?:20[0-9]{2}|[0-9]{2}))(?-u:\b)'
+    secret_group: 1
+    keywords: [exp, valid thru, valid through, valid until, good thru]
+    context:
+      words: [exp, expiry, expires, expiration, valid thru, valid through, valid until, good thru]
+      window: 48
+    confidence: { base: 0.5, with_context: 0.9 }
+    default_action: log
+  - id: track
+    class: checksum
+    pattern: '(?:(?:%|(?-u:\b))B[0-9]{13,19}\^[A-Za-z0-9 /.,''-]{2,26}\^[0-9]{7}[0-9A-Za-z]{0,40}|(?:;|(?-u:\b))[0-9]{13,19}=[0-9]{7,24})(?:\?|(?-u:\b))'
+    validators: [track_data]
+    confidence: { base: 0.95, with_context: 0.99 }
+    default_action: mask
+threshold: 0.8
+rank: 95
+mask:
+  placeholder: '[CARD-TRACK]'
+guarantee: >
+  CVV and expiry are found only when written next to a label (cvv, cvc, csc, cvn, security code, exp, expiry,
+  valid thru and similar) and are logged, not masked, by default. A track record is masked whole when it has
+  the ISO 7813 layout, a month of 01 to 12 and a Luhn-valid PAN; it is detected with or without its start and
+  end sentinels. A code or date written without a label, written as words, or split by other separators is not
+  detected. PIN blocks and cardholder names outside a track are not covered.
+corpus: corpus/pii.card-aux/

@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! `content.json-schema`: the assistant's reply must be JSON that validates against the operator's schema for
+//! the request path. Params: `{"schemas": {"<path>": <schema>}, "default": <schema>?}`.
+
+use std::collections::BTreeMap;
+
+use jsonschema::Validator;
+use serde_json::Value;
+
+use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use crate::types::SpanKind;
+
+/// The module name used by `module:` in the definition.
+pub const NAME: &str = "content_json_schema";
+
+const VARIANT: &str = "schema-mismatch";
+
+struct Instance {
+    schemas: BTreeMap<String, Validator>,
+    default: Option<Validator>,
+}
+
+/// Open the module: compile every operator schema, refusing remote references.
+pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
+    let mut inst = Instance {
+        schemas: BTreeMap::new(),
+        default: None,
+    };
+    match cx.params {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (k, v) in map {
+                match k.as_str() {
+                    "schemas" => {
+                        let Value::Object(schemas) = v else {
+                            return Err(format!(
+                                "{}: params.schemas must be an object",
+                                cx.guardrail
+                            ));
+                        };
+                        for (path, schema) in schemas {
+                            let validator = compile(cx.guardrail, path, schema)?;
+                            inst.schemas.insert(path.clone(), validator);
+                        }
+                    }
+                    "default" => {
+                        inst.default = Some(compile(cx.guardrail, "default", v)?);
+                    }
+                    other => {
+                        return Err(format!("{}: unknown param `{other}`", cx.guardrail));
+                    }
+                }
+            }
+        }
+        _ => return Err(format!("{}: params must be an object", cx.guardrail)),
+    }
+    Ok(Box::new(inst))
+}
+
+fn compile(guardrail: &str, name: &str, schema: &Value) -> Result<Validator, String> {
+    if !schema.is_object() && !schema.is_boolean() {
+        return Err(format!(
+            "{guardrail}: schema `{name}` must be an object or boolean"
+        ));
+    }
+    if has_remote_ref(schema) {
+        return Err(format!(
+            "{guardrail}: schema `{name}` has a $ref to http(s); remote references are not allowed"
+        ));
+    }
+    jsonschema::validator_for(schema)
+        .map_err(|e| format!("{guardrail}: schema `{name}` does not compile: {e}"))
+}
+
+/// True when any `$ref` string in the schema points at an http(s) URL.
+fn has_remote_ref(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.iter().any(|(k, x)| {
+            if k == "$ref" || k == "$dynamicRef" || k == "$recursiveRef" {
+                if let Value::String(s) = x {
+                    let t = s.trim_start().to_ascii_lowercase();
+                    if t.starts_with("http://") || t.starts_with("https://") {
+                        return true;
+                    }
+                }
+            }
+            has_remote_ref(x)
+        }),
+        Value::Array(a) => a.iter().any(has_remote_ref),
+        _ => false,
+    }
+}
+
+/// Strip one surrounding ```json (or bare ```) fence, if present.
+fn strip_fence(s: &str) -> &str {
+    let t = s.trim();
+    let Some(rest) = t.strip_prefix("```") else {
+        return t;
+    };
+    let Some(nl) = rest.find('\n') else {
+        return t;
+    };
+    let lang = rest[..nl].trim();
+    if !(lang.is_empty() || lang.eq_ignore_ascii_case("json")) {
+        return t;
+    }
+    let body = rest[nl + 1..].trim_end();
+    match body.strip_suffix("```") {
+        Some(inner) => inner.trim(),
+        None => t,
+    }
+}
+
+impl ModuleInstance for Instance {
+    fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        if cx.kind != SpanKind::Assistant || cx.history {
+            return;
+        }
+        let Some(validator) = self.schemas.get(cx.path).or(self.default.as_ref()) else {
+            return;
+        };
+        check(validator, text, out);
+    }
+}
+
+fn check(validator: &Validator, text: &[u8], out: &mut Vec<ModFinding>) {
+    let ok = match std::str::from_utf8(text) {
+        Ok(s) if s.trim().is_empty() => return,
+        Ok(s) => match serde_json::from_str::<Value>(strip_fence(s)) {
+            Ok(v) => validator.is_valid(&v),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    if !ok {
+        out.push(ModFinding {
+            variant: VARIANT.to_owned(),
+            start: 0,
+            end: text.len(),
+            confidence: 0.95,
+            decoded: false,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fence_stripping() {
+        assert_eq!(strip_fence("```json\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(strip_fence("```\n[1]\n```"), "[1]");
+        assert_eq!(strip_fence("```rust\nfn\n```"), "```rust\nfn\n```");
+        assert_eq!(strip_fence("  {}  "), "{}");
+    }
+
+    #[test]
+    fn remote_refs_detected() {
+        let v: Value = serde_json::json!({"properties": {"a": {"$ref": "https://x/y.json"}}});
+        assert!(has_remote_ref(&v));
+        let v: Value = serde_json::json!({"$defs": {"a": {"type": "string"}}, "$ref": "#/$defs/a"});
+        assert!(!has_remote_ref(&v));
+    }
+}

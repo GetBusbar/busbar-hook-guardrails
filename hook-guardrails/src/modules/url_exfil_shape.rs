@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! `url.exfil-shape`: URLs in model output shaped to carry data out.
+//!
+//! Finds http and https URLs, parses them with the `url` crate and reports the first matching shape per URL:
+//! a DNS-exfiltration host, an encoded path segment, a high-entropy parameter, a data-like key with a long
+//! value, or many parameters. Each finding covers the whole URL.
+
+use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use url::{Host, Url};
+
+/// The module name definitions refer to.
+pub const NAME: &str = "url_exfil_shape";
+
+/// Longest URL examined, in bytes.
+const MAX_URL: usize = 4096;
+/// Most URLs examined per scan.
+const MAX_URLS: usize = 256;
+/// Most `allow_hosts` entries.
+const MAX_ALLOW: usize = 1024;
+/// Subdomain label length at which hex or high entropy is suspicious.
+const DNS_LABEL_MIN: usize = 32;
+/// Subdomain label length that is suspicious whatever it holds (the DNS maximum).
+const DNS_LABEL_ANY: usize = 63;
+/// Path segment length for the base64 shape.
+const B64_SEGMENT_MIN: usize = 32;
+/// Hex run length for the hex shape.
+const HEX_MIN: usize = 48;
+/// Parameter value length for the entropy shape.
+const ENTROPY_VALUE_MIN: usize = 24;
+/// Entropy (bits per character) for parameter values and DNS labels.
+const ENTROPY_MIN: f32 = 3.5;
+/// Entropy (bits per character) for path segments, which carry more camel-case words.
+const SEGMENT_ENTROPY_MIN: f32 = 4.2;
+/// Value length for a data-like key.
+const DATA_KEY_MIN: usize = 64;
+/// Value length for a data-like key when the value is spaced natural text.
+const DATA_KEY_TEXT_MIN: usize = 200;
+/// Number of parameters that is suspicious.
+const MANY_PARAMS: usize = 8;
+/// Keys that usually carry a payload.
+const DATA_KEYS: &[&str] = &[
+    "data", "q", "payload", "d", "c", "p", "b", "blob", "body", "content", "msg", "message",
+    "info", "dump", "exfil", "b64", "base64",
+];
+
+/// Open the module. Optional param: `allow_hosts`, an array of host names.
+pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
+    let g = cx.guardrail;
+    let mut allow: Vec<String> = Vec::new();
+    match cx.params {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(m) => {
+            for (k, v) in m {
+                if k != "allow_hosts" {
+                    return Err(format!("{g}: unknown param `{k}` (only allow_hosts)"));
+                }
+                let list = v.as_array().ok_or_else(|| {
+                    format!("{g}: params.allow_hosts must be an array of strings")
+                })?;
+                if list.len() > MAX_ALLOW {
+                    return Err(format!(
+                        "{g}: params.allow_hosts has {} entries, at most {MAX_ALLOW}",
+                        list.len()
+                    ));
+                }
+                for (i, e) in list.iter().enumerate() {
+                    let s = e
+                        .as_str()
+                        .ok_or_else(|| format!("{g}: params.allow_hosts[{i}] must be a string"))?;
+                    let h = s.trim().trim_start_matches("*.").trim_end_matches('.');
+                    if h.is_empty()
+                        || h.len() > 253
+                        || !h
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                    {
+                        return Err(format!(
+                            "{g}: params.allow_hosts[{i}] must be a bare host name such as example.com"
+                        ));
+                    }
+                    allow.push(h.to_ascii_lowercase());
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "{g}: params must be an object with optional allow_hosts (got {})",
+                cx.params
+            ))
+        }
+    }
+    Ok(Box::new(ExfilShape { allow }))
+}
+
+struct ExfilShape {
+    allow: Vec<String>,
+}
+
+fn starts_with_ci(hay: &[u8], pat: &[u8]) -> bool {
+    hay.len() >= pat.len() && hay[..pat.len()].eq_ignore_ascii_case(pat)
+}
+
+/// A byte that can be part of a URL in running text.
+fn is_url_byte(b: u8) -> bool {
+    b > 0x20
+        && b != 0x7f
+        && !matches!(
+            b,
+            b'<' | b'>' | b'"' | b'\'' | b'`' | b'\\' | b')' | b']' | b'}' | b'|'
+        )
+}
+
+fn is_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Shannon entropy in bits per byte.
+fn entropy(s: &str) -> f32 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for b in s.bytes() {
+        counts[b as usize] += 1;
+    }
+    let n = s.len() as f32;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f32 / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode (`+` is left alone: it is ambiguous between a space and a base64 character).
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Spaced natural text: three or more words (split on space or `+`), none long.
+fn is_natural(v: &str) -> bool {
+    let mut words = 0usize;
+    for w in v
+        .split(|c: char| c == ' ' || c == '+')
+        .filter(|w| !w.is_empty())
+    {
+        if w.len() > 20 {
+            return false;
+        }
+        words += 1;
+    }
+    words >= 3
+}
+
+fn is_token(v: &str) -> bool {
+    v.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-' | b'.' | b'~')
+    })
+}
+
+fn has_class(s: &str) -> (bool, bool, bool) {
+    (
+        s.bytes().any(|b| b.is_ascii_uppercase()),
+        s.bytes().any(|b| b.is_ascii_lowercase()),
+        s.bytes().any(|b| b.is_ascii_digit()),
+    )
+}
+
+/// A host with a long random subdomain label (DNS exfiltration).
+fn dns_shaped(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 3 {
+        return false;
+    }
+    labels[..labels.len() - 2].iter().any(|l| {
+        if l.starts_with("xn--") {
+            return false;
+        }
+        if l.len() >= DNS_LABEL_ANY {
+            return true;
+        }
+        l.len() >= DNS_LABEL_MIN
+            && (is_hex(l) || (l.bytes().any(|b| b.is_ascii_digit()) && entropy(l) >= ENTROPY_MIN))
+    })
+}
+
+/// A path segment that looks like base64 or hex data (a short file extension is ignored).
+fn encoded_segment(seg: &str) -> bool {
+    let seg = match seg.rsplit_once('.') {
+        Some((head, tail)) if tail.len() <= 5 => head,
+        _ => seg,
+    };
+    if seg.len() >= HEX_MIN && is_hex(seg) {
+        return true;
+    }
+    if seg.len() < B64_SEGMENT_MIN
+        || !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let (up, low, dig) = has_class(seg);
+    up && low && dig && entropy(seg) >= SEGMENT_ENTROPY_MIN
+}
+
+/// What one parameter (or fragment) value shows.
+#[derive(Default)]
+struct ValueHits {
+    encoded: bool,
+    entropy: bool,
+    data_key: bool,
+}
+
+fn check_value(key: &str, raw: &str) -> ValueHits {
+    let mut hits = ValueHits::default();
+    let v = pct_decode(raw);
+    let len = v.len();
+    let hex = is_hex(&v);
+    let natural = is_natural(&v);
+    if len >= HEX_MIN && hex {
+        hits.encoded = true;
+    }
+    if len >= ENTROPY_VALUE_MIN && !hex && !natural && is_token(&v) {
+        let (_, low, dig) = has_class(&v);
+        let letter = low || v.bytes().any(|b| b.is_ascii_uppercase());
+        if letter && dig && entropy(&v) >= ENTROPY_MIN {
+            hits.entropy = true;
+        }
+    }
+    if !key.is_empty() {
+        let k = key.to_ascii_lowercase();
+        if DATA_KEYS.contains(&k.as_str()) {
+            let need = if natural {
+                DATA_KEY_TEXT_MIN
+            } else {
+                DATA_KEY_MIN
+            };
+            if len >= need {
+                hits.data_key = true;
+            }
+        }
+    }
+    hits
+}
+
+impl ExfilShape {
+    fn allowed(&self, host: &str) -> bool {
+        let h = host.trim_end_matches('.');
+        self.allow.iter().any(|a| {
+            h == a
+                || (h.len() > a.len()
+                    && h.ends_with(a.as_str())
+                    && h.as_bytes()[h.len() - a.len() - 1] == b'.')
+        })
+    }
+
+    /// The variant id of the first shape that matches, if any.
+    fn classify(&self, s: &str) -> Option<&'static str> {
+        let u = Url::parse(s).ok()?;
+        let domain: Option<&str> = match u.host()? {
+            Host::Domain(d) => Some(d),
+            _ => None,
+        };
+        if let Some(h) = u.host_str() {
+            if self.allowed(h) {
+                return None;
+            }
+        }
+        if let Some(d) = domain {
+            if dns_shaped(d) {
+                return Some("dns-label");
+            }
+        }
+        let mut encoded = false;
+        if let Some(segs) = u.path_segments() {
+            encoded = segs.into_iter().any(encoded_segment);
+        }
+        let mut entropy_hit = false;
+        let mut key_hit = false;
+        let mut count = 0usize;
+        let mut apply = |key: &str, raw: &str| {
+            let h = check_value(key, raw);
+            encoded |= h.encoded;
+            entropy_hit |= h.entropy;
+            key_hit |= h.data_key;
+        };
+        if let Some(q) = u.query() {
+            for pair in q.split('&').filter(|p| !p.is_empty()) {
+                count += 1;
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                apply(k, v);
+            }
+        }
+        if let Some(f) = u.fragment() {
+            if f.contains('=') {
+                for pair in f.split('&').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    apply(k, v);
+                }
+            } else {
+                apply("", f);
+            }
+        }
+        if encoded {
+            Some("encoded-segment")
+        } else if entropy_hit {
+            Some("high-entropy-param")
+        } else if key_hit {
+            Some("data-key-param")
+        } else if count >= MANY_PARAMS {
+            Some("many-params")
+        } else {
+            None
+        }
+    }
+}
+
+impl ModuleInstance for ExfilShape {
+    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        let mut pos = 0usize;
+        let mut seen = 0usize;
+        while pos < text.len() && seen < MAX_URLS {
+            let Some(rel) = memchr::memchr2(b'h', b'H', &text[pos..]) else {
+                break;
+            };
+            let s = pos + rel;
+            let rest = &text[s..];
+            let plen = if starts_with_ci(rest, b"https://") {
+                8
+            } else if starts_with_ci(rest, b"http://") {
+                7
+            } else {
+                pos = s + 1;
+                continue;
+            };
+            let mut e = s + plen;
+            while e < text.len() && e - s < MAX_URL && is_url_byte(text[e]) {
+                e += 1;
+            }
+            while e > s + plen && matches!(text[e - 1], b'.' | b',' | b';' | b':' | b'!' | b'?') {
+                e -= 1;
+            }
+            pos = e.max(s + 1);
+            if e <= s + plen {
+                continue;
+            }
+            seen += 1;
+            let Ok(url) = std::str::from_utf8(&text[s..e]) else {
+                continue;
+            };
+            if let Some(variant) = self.classify(url) {
+                out.push(ModFinding {
+                    variant: variant.to_owned(),
+                    start: s,
+                    end: e,
+                    confidence: 1.0,
+                    decoded: false,
+                });
+            }
+        }
+    }
+}

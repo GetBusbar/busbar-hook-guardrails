@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Compile the enabled variants for one (role, direction) once, at instance open.
+//!
+//! Hot-path shape (GUARDRAILS §9, perf): every keyworded variant shares one Aho-Corasick automaton (SIMD
+//! literal search) and only runs its own regex on spans where a keyword hit; every keyword-less variant shares
+//! one multi-pattern regex used as a set test (`which_overlapping_matches`), and only the patterns that hit run
+//! `find`. Validators, context words and allowlists run only on candidates.
+
+use std::sync::Arc;
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind as AcKind};
+use regex_automata::meta::Regex;
+use regex_automata::MatchKind;
+
+use crate::def::{Condition, ConfidenceDef, Definition, MaskDef, PackDef, RegexTarget, VariantDef};
+use crate::modules::{self, ModuleInstance, OpenCx};
+use crate::settings::{self, Resolved, Scope, Settings};
+use crate::types::{Direction, Role, SpanKind};
+use crate::validators::{self, ValidatorFn};
+
+/// A compiled allowlist.
+pub struct CAllow {
+    /// Any-of regexes.
+    pub regex: Option<Regex>,
+    /// Lowercased stopwords.
+    pub stopwords: Vec<Vec<u8>>,
+    /// What the regexes match.
+    pub target: RegexTarget,
+    /// How the checks combine.
+    pub condition: Condition,
+}
+
+/// One compiled variant.
+pub struct CVariant {
+    /// Index of its definition.
+    pub def: usize,
+    /// Guardrail id.
+    pub gid: Arc<str>,
+    /// Variant id.
+    pub vid: Arc<str>,
+    /// Its own regex (for `find`), when it has a pattern.
+    pub regex: Option<Regex>,
+    /// Secret group.
+    pub secret_group: usize,
+    /// Validators.
+    pub validators: Vec<ValidatorFn>,
+    /// Context words and window.
+    pub context: Option<(AhoCorasick, usize)>,
+    /// Lowercased stopwords.
+    pub stopwords: Vec<Vec<u8>>,
+    /// Allowlists.
+    pub allow: Vec<CAllow>,
+    /// Minimum entropy.
+    pub entropy: Option<f32>,
+    /// Confidence.
+    pub confidence: ConfidenceDef,
+    /// Threshold.
+    pub threshold: f32,
+    /// Rank.
+    pub rank: i32,
+    /// Mode and action per kind.
+    pub resolved: Resolved,
+    /// Kinds this variant runs on (action not `Off`).
+    pub kinds: u16,
+    /// Masking.
+    pub mask: MaskDef,
+}
+
+/// An opened module and the variants it reports for.
+pub struct CModule {
+    /// The module name.
+    pub name: String,
+    /// The instance.
+    pub instance: Box<dyn ModuleInstance>,
+    /// The guardrail.
+    pub gid: Arc<str>,
+    /// (variant id, compiled variant index).
+    pub variants: Vec<(Arc<str>, u32)>,
+    /// Union of those variants' kinds.
+    pub kinds: u16,
+}
+
+/// Everything one instance runs for one direction.
+pub struct Compiled {
+    /// The variants.
+    pub variants: Vec<CVariant>,
+    /// Keyword automaton (keyworded variants).
+    pub kw: Option<AhoCorasick>,
+    /// Keyword index → variant indices.
+    pub kw_owner: Vec<Vec<u32>>,
+    /// Set test over keyword-less patterns.
+    pub unkeyed: Option<Regex>,
+    /// Pattern index in `unkeyed` → variant index.
+    pub unkeyed_ids: Vec<u32>,
+    /// Modules.
+    pub modules: Vec<CModule>,
+}
+
+impl Compiled {
+    /// Nothing to run.
+    pub fn is_empty(&self) -> bool {
+        self.variants.is_empty()
+    }
+}
+
+fn applies(def: &Definition, v: &VariantDef, dir: Direction) -> bool {
+    v.directions
+        .as_ref()
+        .unwrap_or(&def.applies_to.directions)
+        .contains(&dir)
+}
+
+fn kind_mask(def: &Definition, v: &VariantDef) -> u16 {
+    v.kinds
+        .as_ref()
+        .unwrap_or(&def.applies_to.kinds)
+        .iter()
+        .fold(0u16, |m, k| m | k.bit())
+}
+
+fn lower(v: &[String]) -> Vec<Vec<u8>> {
+    v.iter()
+        .map(|s| s.to_ascii_lowercase().into_bytes())
+        .collect()
+}
+
+/// Compile one (role, direction).
+pub fn compile(
+    defs: &[Definition],
+    settings: &Settings,
+    pack: Option<&PackDef>,
+    scope: &Scope,
+    role: Role,
+    dir: Direction,
+) -> Result<Compiled, String> {
+    let mut variants: Vec<CVariant> = Vec::new();
+    let mut modules_out: Vec<CModule> = Vec::new();
+    let mut kw_list: Vec<String> = Vec::new();
+    let mut kw_owner: Vec<Vec<u32>> = Vec::new();
+    let mut unkeyed_pats: Vec<String> = Vec::new();
+    let mut unkeyed_ids: Vec<u32> = Vec::new();
+
+    for (di, def) in defs.iter().enumerate() {
+        let gid: Arc<str> = Arc::from(def.id.as_str());
+        for v in &def.variants {
+            if !applies(def, v, dir) || !settings::named(&settings.rules, pack, def, v) {
+                continue;
+            }
+            let allowed = kind_mask(def, v);
+            let resolved = settings::resolve(
+                &settings.rules,
+                settings.default_mode,
+                pack,
+                def,
+                v,
+                dir,
+                allowed,
+            );
+            let keep = match role {
+                Role::Gate => resolved.any_enforcing(),
+                Role::Tap => resolved.any_active(),
+            };
+            if !keep {
+                continue;
+            }
+            let kinds = SpanKind::ALL
+                .iter()
+                .filter(|k| resolved.per_kind[k.idx()].1 != crate::types::Action::Off)
+                .fold(0u16, |m, k| m | k.bit());
+            let idx = variants.len() as u32;
+            let regex = match &v.pattern {
+                Some(p) => {
+                    Some(Regex::new(p).map_err(|e| format!("{}/{}: pattern: {e}", def.id, v.id))?)
+                }
+                None => None,
+            };
+            let mut vals = Vec::with_capacity(v.validators.len());
+            for name in &v.validators {
+                vals.push(
+                    validators::get(name)
+                        .ok_or_else(|| format!("{}/{}: unknown validator {name}", def.id, v.id))?,
+                );
+            }
+            let context = match &v.context {
+                Some(c) if !c.words.is_empty() => Some((
+                    AhoCorasickBuilder::new()
+                        .ascii_case_insensitive(true)
+                        .match_kind(AcKind::LeftmostFirst)
+                        .build(&c.words)
+                        .map_err(|e| format!("{}/{}: context: {e}", def.id, v.id))?,
+                    c.window,
+                )),
+                _ => None,
+            };
+            let mut allow = Vec::with_capacity(v.allowlist.len());
+            for a in &v.allowlist {
+                let regex = if a.regexes.is_empty() {
+                    None
+                } else {
+                    Some(
+                        Regex::new_many(&a.regexes)
+                            .map_err(|e| format!("{}/{}: allowlist: {e}", def.id, v.id))?,
+                    )
+                };
+                allow.push(CAllow {
+                    regex,
+                    stopwords: lower(&a.stopwords),
+                    target: a.regex_target,
+                    condition: a.condition,
+                });
+            }
+            let threshold = settings
+                .rules
+                .get(&format!("{}/{}", def.id, v.id))
+                .or_else(|| settings.rules.get(&def.id))
+                .and_then(|r| r.threshold)
+                .unwrap_or(def.threshold);
+
+            if let Some(p) = &v.pattern {
+                if v.keywords.is_empty() {
+                    unkeyed_pats.push(p.clone());
+                    unkeyed_ids.push(idx);
+                } else {
+                    for k in &v.keywords {
+                        kw_list.push(k.to_ascii_lowercase());
+                        kw_owner.push(vec![idx]);
+                    }
+                }
+            }
+            if let Some(m) = &v.module {
+                let vid: Arc<str> = Arc::from(v.id.as_str());
+                match modules_out
+                    .iter_mut()
+                    .find(|cm| *cm.gid == *def.id && cm.name == *m)
+                {
+                    Some(cm) => {
+                        cm.variants.push((vid, idx));
+                        cm.kinds |= kinds;
+                    }
+                    None => {
+                        let open = modules::opener(m)
+                            .ok_or_else(|| format!("{}/{}: unknown module {m}", def.id, v.id))?;
+                        let null = serde_json::Value::Null;
+                        let instance = open(&OpenCx {
+                            guardrail: &def.id,
+                            params: settings.params.get(&def.id).unwrap_or(&null),
+                            scope,
+                        })
+                        .map_err(|e| format!("{}/{}: module {m}: {e}", def.id, v.id))?;
+                        modules_out.push(CModule {
+                            name: m.clone(),
+                            instance,
+                            gid: gid.clone(),
+                            variants: vec![(vid, idx)],
+                            kinds,
+                        });
+                    }
+                }
+            }
+            variants.push(CVariant {
+                def: di,
+                gid: gid.clone(),
+                vid: Arc::from(v.id.as_str()),
+                regex,
+                secret_group: v.secret_group,
+                validators: vals,
+                context,
+                stopwords: lower(&v.stopwords),
+                allow,
+                entropy: v.entropy,
+                confidence: v.confidence,
+                threshold,
+                rank: def.rank,
+                resolved,
+                kinds,
+                mask: def.mask.clone(),
+            });
+        }
+    }
+
+    let kw = if kw_list.is_empty() {
+        None
+    } else {
+        Some(
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .match_kind(AcKind::Standard)
+                .build(&kw_list)
+                .map_err(|e| format!("keywords: {e}"))?,
+        )
+    };
+    let unkeyed = if unkeyed_pats.is_empty() {
+        None
+    } else {
+        Some(
+            Regex::builder()
+                .configure(Regex::config().match_kind(MatchKind::All))
+                .build_many(&unkeyed_pats)
+                .map_err(|e| format!("pattern set: {e}"))?,
+        )
+    };
+    Ok(Compiled {
+        variants,
+        kw,
+        kw_owner,
+        unkeyed,
+        unkeyed_ids,
+        modules: modules_out,
+    })
+}

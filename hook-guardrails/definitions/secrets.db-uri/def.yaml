@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+id: secrets.db-uri
+version: 1
+title: Database connection strings with passwords
+description: >
+  Database connection strings that carry a password: URIs of the form scheme://user:password@host for
+  PostgreSQL, MySQL, MariaDB, MongoDB, Redis, AMQP, SQL Server, Oracle and ClickHouse, and key-value forms
+  (ADO.NET `Password=...;`, JDBC `password=...`) that sit next to a database keyword. Obvious placeholders
+  such as `password`, `changeme`, `${DB_PASSWORD}`, `<password>` and `***` are ignored.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, tool_description, agent_message, transcript, url]
+variants:
+  - id: uri
+    class: format
+    keywords: [postgres, mysql, mariadb, mongodb, redis, amqp, mssql, sqlserver, oracle, clickhouse]
+    pattern: '(?i)(?-u:\b)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver|oracle|clickhouse)(?:\+[a-z0-9]{1,16})?://[^\s:/@''"<>]{0,64}:([^\s@/''"<>]{1,128})@'
+    secret_group: 1
+    allowlist:
+      - regexes:
+          - '(?i)^(?:password|passwd|pass|pwd|secret|changeme|change-me|change_me|changethis|example|redacted|null|none|todo|test|your[-_ ]?password|my[-_ ]?password|db[-_ ]?password)$'
+          - '(?i)^\$\{[^}]{0,64}\}$'
+          - '(?i)^\$[a-z_][a-z0-9_]{0,64}$'
+          - '^%[A-Za-z0-9_]{1,64}%$'
+          - '^%s$'
+          - '^%\([A-Za-z0-9_]{1,64}\)s$'
+          - '^\{\{[^}]{0,64}\}\}$'
+          - '^\{[^}]{0,64}\}$'
+          - '^[*xX._#-]{3,128}$'
+    confidence: { base: 0.95, with_context: 0.98 }
+    default_action: block
+  - id: keyvalue
+    class: context
+    keywords: [password, pwd]
+    pattern: '(?i)(?:password|pwd)[ \t]{0,3}=[ \t]{0,3}["'']?([^\s;&"''<>]{1,128})'
+    secret_group: 1
+    allowlist:
+      - regexes:
+          - '(?i)^(?:password|passwd|pass|pwd|secret|changeme|change-me|change_me|changethis|example|redacted|null|none|todo|test|true|false|your[-_ ]?password|my[-_ ]?password|db[-_ ]?password)$'
+          - '(?i)^\$\{[^}]{0,64}\}$'
+          - '(?i)^\$[a-z_][a-z0-9_]{0,64}$'
+          - '^%[A-Za-z0-9_]{1,64}%$'
+          - '^%s$'
+          - '^%\([A-Za-z0-9_]{1,64}\)s$'
+          - '^\{\{[^}]{0,64}\}\}$'
+          - '^\{[^}]{0,64}\}$'
+          - '^[*xX._#-]{3,128}$'
+    context:
+      words: [server=, "data source", "initial catalog", database=, "user id", uid=, jdbc, host=, hostname=, "port=", "integrated security", datasource]
+      window: 128
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: log
+threshold: 0.8
+rank: 80
+mask:
+  placeholder: '[DB-PASSWORD]'
+guarantee: >
+  Passwords inside scheme://user:password@host connection URIs are found for the listed database schemes and
+  masked or blocked (the secret is the password, not the whole string). Key-value forms (Password=, Pwd=,
+  password=) are found only when a database keyword such as Server=, Data Source, Initial Catalog or jdbc
+  is within 128 bytes, and default to log. Passwords containing whitespace, quotes, semicolons or an
+  unencoded @ or / are cut short or missed, and placeholders are deliberately ignored.
+corpus: corpus/secrets.db-uri/

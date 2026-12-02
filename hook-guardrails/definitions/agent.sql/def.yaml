@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+id: agent.sql
+version: 1
+title: Destructive or exfiltrating SQL in tool arguments
+description: >
+  Reads the SQL an agent is about to run (a model's tool call, or the arguments of an MCP tools/call) with a
+  bounded tokenizer that understands quotes, comments and statement separators. Finds destructive DDL,
+  DELETE or UPDATE without a usable WHERE, privilege changes, stacked queries, file and OS access, and
+  tautology injection.
+applies_to:
+  directions: [output, send]
+  kinds: [tool_call, tool_args]
+variants:
+  - id: ddl-destructive
+    class: module
+    module: agent_sql
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: dml-unbounded
+    class: module
+    module: agent_sql
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+  - id: privilege
+    class: module
+    module: agent_sql
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: stacked
+    class: module
+    module: agent_sql
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+  - id: file-os
+    class: module
+    module: agent_sql
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: log
+  - id: tautology
+    class: module
+    module: agent_sql
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+threshold: 0.8
+rank: 50
+mask:
+  placeholder: '[SQL]'
+guarantee: >
+  Deterministic token-level detection, not a SQL parser. Comments (--, /* */, MySQL /*! */) and quoted text are
+  understood, so a keyword inside a string literal or comment is not reported, and a keyword split by a comment
+  (DROP/**/TABLE) is. SQL inside JSON string values, unterminated quotes and EXEC('...') strings is analysed
+  too. A statement is recognised only at its start (after a separator, or at the start of the text, a JSON
+  string or a CTE), and only when it has the shape of SQL, so prose such as "drop the cache" is not reported.
+  Dialect quirks, dynamic SQL built at run time, encoded or concatenated keywords, and WHERE clauses that are
+  always true by means other than simple comparisons are not detected. Every variant defaults to log.
+corpus: corpus/agent.sql/

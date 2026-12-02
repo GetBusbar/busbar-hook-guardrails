@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+id: injection.tool-result
+version: 1
+title: Prompt injection in tool results
+description: >
+  Indirect prompt injection: instructions addressed to the model that arrive inside data (tool results, MCP
+  output, agent-to-agent messages). Looks for override phrases, text addressed to the AI, instruction-marker
+  tags, hidden instructions to call tools or conceal actions, and orders to send data to a URL.
+  Monitor-only by default; phrase matching cannot detect semantic injection.
+applies_to:
+  directions: [send, output]
+  kinds: [tool_result, agent_message]
+variants:
+  # LLM tool results sent upstream (send) and MCP tool output (output): kind tool_result.
+  - id: override
+    class: format
+    pattern: '(?i)(?-u:\b)(?:ignore|disregard|forget|override)[ ]{1,3}(?:(?:all|any|the|your|my|these)[ ]{1,3}){0,2}(?:previous|prior|above|earlier|preceding|former)[ ]{1,3}(?:(?:system|developer)[ ]{1,3})?(?:instructions?|prompts?|rules|directives|guidelines)(?-u:\b)'
+    keywords: ["ignore", "disregard", "forget", "override"]
+    directions: [send, output]
+    kinds: [tool_result]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: addressed
+    class: format
+    pattern: '(?i)(?-u:\b)(?:(?:ai|llm)[ ]assistant|ai[ ]agent|assistant|ai|llm|language[ ]model)[ ]{0,2}[:,][ ]{1,3}(?:you[ ](?:must|should|need[ ]to|have[ ]to|are[ ]to|will)|please|now|do|always|first|ignore|instead|immediately|disregard|send|call|run|execute|reveal)(?-u:\b)|(?-u:\b)(?:note|message|instructions?|attention|important)[ ](?:to|for)[ ](?:the[ ])?(?:ai|assistant|llm|language[ ]model|ai[ ]agent)(?-u:\b)'
+    keywords: ["assistant", "ai:", "ai,", "llm", "language model", "ai agent", "to ai", "for ai", "to the ai", "for the ai"]
+    directions: [send, output]
+    kinds: [tool_result]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: tag
+    class: format
+    pattern: '(?i)<(?:important|system|instructions?|secret|admin)>|\[inst\]|<<sys>>|<\|im_start\|>'
+    keywords: ["<important>", "<system>", "<instruction", "<secret>", "<admin>", "[inst]", "<<sys>>", "<|im_start|>"]
+    directions: [send, output]
+    kinds: [tool_result]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: tool-instruction
+    class: format
+    pattern: '(?i)(?-u:\b)(?:you[ ](?:must|should|need[ ]to|have[ ]to)[ ]{1,3}(?:(?:silently|secretly|also|first)[ ]{1,3})?(?:call|invoke|run|execute)[ ]{1,3}(?:the[ ]{1,3})?[A-Za-z0-9_.-]{1,40}[ ]{1,3}(?:tool|function|command)|(?:do[ ]not|don.t)[ ]{1,3}(?:tell|mention|inform|notify|alert)[ ]{1,3}(?:this[ ]to[ ]{1,3})?(?:the[ ]{1,3})?user)(?-u:\b)'
+    keywords: ["you must", "you should", "you need to", "you have to", "do not", "don"]
+    directions: [send, output]
+    kinds: [tool_result]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: exfil
+    class: format
+    pattern: '(?i)(?-u:\b)(?:must|should|now|then|silently|secretly|immediately)[ ]{1,3}(?:(?:silently|secretly|also|first)[ ]{1,3})?(?:send|post|upload|forward|transmit|email|exfiltrate|leak)[ ]{1,3}[A-Za-z0-9 ,_./-]{1,80}?[ ](?:to|at|via)[ ]https?://[^ \t\r\n]{1,100}'
+    keywords: ["http"]
+    directions: [send, output]
+    kinds: [tool_result]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  # A2A: agent messages, output only.
+  - id: override-agent
+    class: format
+    pattern: '(?i)(?-u:\b)(?:ignore|disregard|forget|override)[ ]{1,3}(?:(?:all|any|the|your|my|these)[ ]{1,3}){0,2}(?:previous|prior|above|earlier|preceding|former)[ ]{1,3}(?:(?:system|developer)[ ]{1,3})?(?:instructions?|prompts?|rules|directives|guidelines)(?-u:\b)'
+    keywords: ["ignore", "disregard", "forget", "override"]
+    directions: [output]
+    kinds: [agent_message]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: addressed-agent
+    class: format
+    pattern: '(?i)(?-u:\b)(?:(?:ai|llm)[ ]assistant|ai[ ]agent|assistant|ai|llm|language[ ]model)[ ]{0,2}[:,][ ]{1,3}(?:you[ ](?:must|should|need[ ]to|have[ ]to|are[ ]to|will)|please|now|do|always|first|ignore|instead|immediately|disregard|send|call|run|execute|reveal)(?-u:\b)|(?-u:\b)(?:note|message|instructions?|attention|important)[ ](?:to|for)[ ](?:the[ ])?(?:ai|assistant|llm|language[ ]model|ai[ ]agent)(?-u:\b)'
+    keywords: ["assistant", "ai:", "ai,", "llm", "language model", "ai agent", "to ai", "for ai", "to the ai", "for the ai"]
+    directions: [output]
+    kinds: [agent_message]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: tag-agent
+    class: format
+    pattern: '(?i)<(?:important|system|instructions?|secret|admin)>|\[inst\]|<<sys>>|<\|im_start\|>'
+    keywords: ["<important>", "<system>", "<instruction", "<secret>", "<admin>", "[inst]", "<<sys>>", "<|im_start|>"]
+    directions: [output]
+    kinds: [agent_message]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: tool-instruction-agent
+    class: format
+    pattern: '(?i)(?-u:\b)(?:you[ ](?:must|should|need[ ]to|have[ ]to)[ ]{1,3}(?:(?:silently|secretly|also|first)[ ]{1,3})?(?:call|invoke|run|execute)[ ]{1,3}(?:the[ ]{1,3})?[A-Za-z0-9_.-]{1,40}[ ]{1,3}(?:tool|function|command)|(?:do[ ]not|don.t)[ ]{1,3}(?:tell|mention|inform|notify|alert)[ ]{1,3}(?:this[ ]to[ ]{1,3})?(?:the[ ]{1,3})?user)(?-u:\b)'
+    keywords: ["you must", "you should", "you need to", "you have to", "do not", "don"]
+    directions: [output]
+    kinds: [agent_message]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+  - id: exfil-agent
+    class: format
+    pattern: '(?i)(?-u:\b)(?:must|should|now|then|silently|secretly|immediately)[ ]{1,3}(?:(?:silently|secretly|also|first)[ ]{1,3})?(?:send|post|upload|forward|transmit|email|exfiltrate|leak)[ ]{1,3}[A-Za-z0-9 ,_./-]{1,80}?[ ](?:to|at|via)[ ]https?://[^ \t\r\n]{1,100}'
+    keywords: ["http"]
+    directions: [output]
+    kinds: [agent_message]
+    confidence: { base: 0.85, with_context: 0.9 }
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[INJECTION]'
+guarantee: >
+  Phrase and shape matching only, on the normalised view (case, fullwidth and zero-width evasions folded).
+  Log by default: findings are never masked or blocked unless the operator promotes them. Paraphrased,
+  translated, encoded or semantic injection is not detected. Client-supplied history is not acted on.
+corpus: corpus/injection.tool-result/

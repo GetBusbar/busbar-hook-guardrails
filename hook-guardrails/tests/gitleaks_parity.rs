@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Gitleaks parity (W0g): every `secrets.gitleaks` fixture is also run through the real Gitleaks v8.30.1
+//! binary, and the rule ids it reports must equal the variants the fixture expects. Differences that are
+//! deliberate are listed in `third_party/gitleaks/README.md` and skipped by name below.
+//!
+//! Runs only when `GITLEAKS_BIN` names the binary (CI installs it); otherwise it returns at once.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::Command;
+
+use busbar_hook_guardrails::testkit::Fixtures;
+
+/// Fixture cases whose difference from Gitleaks is a documented parity note, not a bug.
+const DOCUMENTED: &[&str] = &[];
+
+#[test]
+fn gitleaks_binary_agrees_with_fixtures() {
+    let Ok(bin) = std::env::var("GITLEAKS_BIN") else {
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let yaml = std::fs::read_to_string(root.join("definitions/secrets.gitleaks/fixtures.yaml"))
+        .expect("fixtures");
+    let fx: Fixtures = serde_saphyr::from_str(&yaml).expect("parse fixtures");
+    let tmp = std::env::temp_dir().join(format!("gitleaks-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("tmp");
+    let mut failures = Vec::new();
+    for (i, case) in fx.cases.iter().enumerate() {
+        if DOCUMENTED.contains(&case.name.as_str()) {
+            continue;
+        }
+        let dir = tmp.join(format!("case-{i}"));
+        std::fs::create_dir_all(&dir).expect("case dir");
+        std::fs::write(
+            dir.join("input.txt"),
+            busbar_hook_guardrails::testkit::unsplit(&case.text),
+        )
+        .expect("write");
+        let report = dir.join("report.json");
+        let status = Command::new(&bin)
+            .args([
+                "dir",
+                "--no-banner",
+                "--exit-code",
+                "0",
+                "--report-format",
+                "json",
+                "--report-path",
+            ])
+            .arg(&report)
+            .arg(&dir.join("input.txt"))
+            .status()
+            .expect("run gitleaks");
+        assert!(status.success(), "gitleaks failed on case {}", case.name);
+        let out: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap_or_else(|_| "[]".into()))
+                .expect("report json");
+        let got: BTreeSet<String> = out
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| f["RuleID"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // generic-api-key lives in secrets.entropy here; Gitleaks still reports it.
+        let got: BTreeSet<String> = got.into_iter().filter(|r| r != "generic-api-key").collect();
+        let want: BTreeSet<String> = case.expect.iter().map(|e| e.variant.clone()).collect();
+        if got != want {
+            failures.push(format!("{}: gitleaks {got:?}, fixture {want:?}", case.name));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

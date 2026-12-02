@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: iso with dob label
+    text: "Patient DOB: 1985-07-23, admitted today"
+    expect:
+      - { variant: dob, match: "1985-07-23" }
+  - name: us month first
+    text: "Date of birth 07/23/1985"
+    expect:
+      - { variant: dob, match: "07/23/1985" }
+  - name: eu day first
+    text: "date of birth: 23/07/1985"
+    expect:
+      - { variant: dob, match: "23/07/1985" }
+  - name: day month name year
+    text: "She was born 23 July 1985 in Leeds"
+    expect:
+      - { variant: dob, match: "23 July 1985" }
+  - name: month name day year
+    text: "Birthday: July 23, 1985"
+    expect:
+      - { variant: dob, match: "July 23, 1985" }
+  - name: ordinal day and abbreviated month
+    text: "my birthday is 5th Mar 1990"
+    expect:
+      - { variant: dob, match: "5th Mar 1990" }
+  - name: dotted d.o.b with ambiguous numbers
+    text: "d.o.b. 3.7.1985"
+    expect:
+      - { variant: dob, match: "3.7.1985" }
+  - name: german
+    text: "geboren am 23.07.1985 in Berlin"
+    expect:
+      - { variant: dob, match: "23.07.1985" }
+  - name: french
+    text: "Il est né le 23 juillet 1985"
+    expect:
+      - { variant: dob, match: "23 juillet 1985" }
+  - name: spanish
+    text: "fecha de nacimiento: 23 de julio de 1985"
+    expect:
+      - { variant: dob, match: "23 de julio de 1985" }
+  - name: context after the date
+    text: "1985-07-23 (DOB)"
+    expect:
+      - { variant: dob, match: "1985-07-23" }
+  - name: context before in parentheses
+    text: "John Smith (DOB 1985-07-23)"
+    expect:
+      - { variant: dob, match: "1985-07-23" }
+  - name: leap day in a leap year
+    text: "DOB: 29 February 1988"
+    expect:
+      - { variant: dob, match: "29 February 1988" }
+  - name: oldest plausible year
+    text: "born 1900-01-01"
+    expect:
+      - { variant: dob, match: "1900-01-01" }
+  - name: fullwidth digits are normalised
+    text: "DOB: １９８５-０７-２３"
+    expect:
+      - { variant: dob, match: "１９８５-０７-２３" }
+  - name: model output restating it
+    text: "Her date of birth is 1985-07-23."
+    direction: output
+    kind: assistant
+    expect:
+      - { variant: dob, match: "1985-07-23" }
+  - name: tool result
+    text: "{name: Jo, birthdate: 23/07/1985}"
+    kind: tool_result
+    expect:
+      - { variant: dob, match: "23/07/1985" }
+  - name: date without a context word
+    text: "The meeting is on 1985-07-23 at noon"
+    expect: []
+  - name: invoice date is not a birth date
+    text: "Invoice date 07/23/2024, due 08/22/2024"
+    expect: []
+  - name: february 30
+    text: "DOB: 1985-02-30"
+    expect: []
+  - name: leap day in a common year
+    text: "DOB: 29 February 1985"
+    expect: []
+  - name: neither reading is a real date
+    text: "date of birth 31/04/1985"
+    expect: []
+  - name: month thirteen
+    text: "born 13/13/1985"
+    expect: []
+  - name: year before 1900
+    text: "birthday 12/31/1899"
+    expect: []
+  - name: year past the upper bound
+    text: "born 2045-01-01"
+    expect: []
+  - name: two digit year
+    text: "DOB 07/23/85"
+    expect: []
+  - name: embedded in a longer number
+    text: "DOB: 1985-07-231"
+    expect: []
+  - name: timestamp is not a bare date
+    text: "DOB: 2020-03-05T10:00:00Z"
+    expect: []
+  - name: unknown month word
+    text: "DOB: 5 Marsh 1985"
+    expect: []
+  - name: context word too far away
+    text: "dob lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor 1985-07-23"
+    expect: []
+  - name: dob inside another word
+    text: "Adobe Acrobat released 1993-06-15"
+    expect: []

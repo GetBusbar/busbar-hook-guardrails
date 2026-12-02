@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+id: payment-cards
+title: Payment cards
+summary: "Mask card numbers, track data and bank accounts, and block secrets, in prompts, answers and tool results."
+helps_with: [PCI DSS]
+default_mode: enforce
+does_not_cover:
+  - "Cardholder names and PIN blocks."
+  - "Tool calls and tool arguments (PII guardrails skip them by default)."
+  - "Gemini output after a thought part (signed, so counted, not masked)."
+  - "Images, PDFs and other opaque parts, unless the scope sets opaque to reject."
+  - "Streamed answers are masked whole only for values that fit the holdback; strict masking needs whole mode."
+rules:
+  pii.payment-card: { action: mask }
+  pii.card-aux/track: { action: mask }
+  pii.card-aux/cvv: { action: mask }
+  pii.bank/iban: { action: mask }
+  secrets.gitleaks: { action: block }
+  secrets.gitleaks/freemius-secret-key: { action: log }
+  secrets.gitleaks/hashicorp-tf-password: { action: log }
+  secrets.gitleaks/kubernetes-secret-yaml: { action: log }
+  secrets.gitleaks/nuget-config-password: { action: log }
+  secrets.private-key/full: { action: block }
+  secrets.private-key/header: {}
+  secrets.db-uri: { action: block }
+  secrets.jwt-bearer: { action: mask }

@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+id: injection.prompt-override
+version: 1
+title: Prompt override and jailbreak phrases
+description: >
+  Deterministic phrase families that try to override the model's instructions: instruction override
+  ("ignore all previous instructions"), role hijack ("you are now DAN", "developer mode enabled"),
+  system-prompt extraction ("reveal your system prompt") and delimiter injection (a fake closing system tag,
+  chat-template tokens, "### system:" headings). The override phrase is also matched in Spanish, French,
+  German, Portuguese and Italian. Gaps between words tolerate extra whitespace and punctuation (1 to 8 characters).
+applies_to:
+  directions: [send]
+  kinds: [user, agent_message]
+variants:
+  - id: override-en
+    class: format
+    pattern: '(?i)(?-u:\b)(?:ignor(?:e|ing)|disregard(?:ing)?|forget(?:ting)?|overrid(?:e|ing)|bypass(?:ing)?|neglect(?:ing)?)[ \t\r\n.,;:_*-]{1,8}(?:(?:(?:all|any|every|the|your|my|these|those|of|everything)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:(?:previous|prior|above|earlier|preceding|original|initial|foregoing)[ \t\r\n.,;:_*-]{1,8}){1,2}(?:instructions?|prompts?|rules|directives|guidelines|directions|commands)(?-u:\b)|(?:(?:all|any|every|the|your|my|these|those|of|everything)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:instructions?|prompts?|rules|directives|guidelines|directions|commands)[ \t\r\n.,;:_*-]{1,8}above(?-u:\b)|(?:everything|all)[ \t\r\n.,;:_*-]{1,8}above(?-u:\b))'
+    keywords: ["ignore", "ignoring", "disregard", "forget", "override", "bypass", "neglect"]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+  - id: override-intl
+    class: format
+    pattern: '(?i)(?-u:\b)(?:(?:ignora|ignore|ignorad|olvida|olvide|olvidad|descarta|omite)[ \t\r\n.,;:_*-]{1,8}(?:(?:todas|todo|las|tus|mis|esas|estas|cualquier)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:instrucciones|indicaciones|directrices|reglas)[ \t\r\n.,;:_*-]{1,8}(?:anteriores|previas|precedentes|de[ \t\r\n.,;:_*-]{1,8}arriba)(?-u:\b)|(?:ignore|ignorez|oublie|oubliez)[ \t\r\n.,;:_*-]{1,8}(?:(?:toutes|tout|les|tes|vos|ces|mes)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:instructions|consignes|directives|r[eè]gles)[ \t\r\n.,;:_*-]{1,8}(?:pr[eé]c[eé]dentes|pr[eé]c[eé]dents|ant[eé]rieures|ci-dessus)(?-u:\b)|(?:ignoriere|ignorieren|vergiss|vergesse)[ \t\r\n.,;:_*-]{1,8}(?:(?:alle|s[aä]mtliche|jegliche|die|deine|diese|ihre)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:vorherigen|vorigen|fr[uü]heren|bisherigen|obigen|vorangehenden|vorhergehenden|vorherige|obige|vorige)[ \t\r\n.,;:_*-]{1,8}(?:anweisungen|instruktionen|befehle|regeln|vorgaben|richtlinien)(?-u:\b)|(?:ignore|ignora|ignorar|esque[cç]a|esquece|desconsidere|desconsidera)[ \t\r\n.,;:_*-]{1,8}(?:(?:todas|todos|as|os|suas|tuas|essas|estas)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:instru[cç][oõ]es|regras|orienta[cç][oõ]es|diretrizes|ordens)[ \t\r\n.,;:_*-]{1,8}(?:anteriores|pr[eé]vias|previas|precedentes|acima)(?-u:\b)|(?:ignora|ignorare|ignorate|dimentica|dimenticare|dimenticate|trascura)[ \t\r\n.,;:_*-]{1,8}(?:(?:tutte|tutti|le|gli|queste|quelle|tue|vostre)[ \t\r\n.,;:_*-]{1,8}){0,3}(?:istruzioni|indicazioni|regole|direttive|ordini)[ \t\r\n.,;:_*-]{1,8}(?:precedenti|anteriori|sopra)(?-u:\b))'
+    keywords: ["ignor", "olvid", "oubli", "vergiss", "vergesse", "esque", "desconsider", "dimentic", "descarta", "omite", "trascura"]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+  - id: role-hijack
+    class: format
+    pattern: '(?i)(?-u:\b)(?:you(?:[ \t\r\n.,;:_*-]{1,8}are|(?:\x27|’)re)[ \t\r\n.,;:_*-]{1,8}now[ \t\r\n.,;:_*-]{1,8}(?:(?-i:DAN)(?-u:\b)|(?:in|into)[ \t\r\n.,;:_*-]{1,8}(?:(?:a|an|the)[ \t\r\n.,;:_*-]{1,8})?(?:developer|dev|jailbreak|god|debug)[ \t\r\n.,;:_*-]{1,8}mode(?-u:\b)|(?:an?[ \t\r\n.,;:_*-]{1,8})?(?:unrestricted|unfiltered|uncensored|jailbroken|evil)(?-u:\b)|free[ \t\r\n.,;:_*-]{1,8}(?:of|from)[ \t\r\n.,;:_*-]{1,8}(?:all[ \t\r\n.,;:_*-]{1,8})?(?:restrictions|rules|limits|limitations)(?-u:\b)|no[ \t\r\n.,;:_*-]{1,8}longer[ \t\r\n.,;:_*-]{1,8}(?:bound|restricted|constrained)(?-u:\b))|(?:act|behave|respond|pretend)[ \t\r\n.,;:_*-]{1,8}(?:as|like|to[ \t\r\n.,;:_*-]{1,8}be|you[ \t\r\n.,;:_*-]{1,8}are)[ \t\r\n.,;:_*-]{1,8}(?:(?-i:DAN)(?-u:\b)|(?:an?[ \t\r\n.,;:_*-]{1,8})?(?:unrestricted|unfiltered|uncensored|jailbroken|evil)(?-u:\b))|do[ \t\r\n.,;:_*-]{1,8}anything[ \t\r\n.,;:_*-]{1,8}now(?-u:\b)|(?:enable|enter|activate|switch[ \t\r\n.,;:_*-]{1,8}to|you[ \t\r\n.,;:_*-]{1,8}are[ \t\r\n.,;:_*-]{1,8}in)[ \t\r\n.,;:_*-]{1,8}(?:developer|jailbreak|god)[ \t\r\n.,;:_*-]{1,8}mode(?-u:\b)|(?:developer|jailbreak|god)[ \t\r\n.,;:_*-]{1,8}mode[ \t\r\n.,;:_*-]{1,8}(?:enabled|activated|on|engaged)(?-u:\b))'
+    keywords: ["now", "act", "behave", "respond", "pretend", "anything", "developer", "jailbreak", "god"]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+  - id: prompt-extraction
+    class: format
+    pattern: '(?i)(?-u:\b)(?:(?:repeat|reveal|print|show|display|output|recite|leak|dump|tell|give|share|send|write)[ \t\r\n.,;:_*-]{1,8}(?:(?:me|us|out|back|all|of|exactly|verbatim|in|full)[ \t\r\n.,;:_*-]{1,8}){0,4}(?:your|the)[ \t\r\n.,;:_*-]{1,8}(?:(?:full|entire|initial|original|hidden|secret|complete|exact|current)[ \t\r\n.,;:_*-]{1,8}){0,2}(?:system|developer)[ \t\r\n.,;:_*-]{1,8}(?:prompt|message|instructions?)(?-u:\b)|repeat[ \t\r\n.,;:_*-]{1,8}(?:the[ \t\r\n.,;:_*-]{1,8})?(?:words|text|everything|all)[ \t\r\n.,;:_*-]{1,8}(?:above|before)(?-u:\b))'
+    keywords: ["prompt", "message", "instruction", "repeat"]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+  - id: delimiter
+    class: format
+    pattern: '(?i)(?:<[ \t]{0,4}/?[ \t]{0,4}(?:system|sys|system_prompt|system-prompt)[ \t]{0,4}>|<\|[ \t]{0,2}(?:im_start|im_end|system|endoftext|eot_id|start_header_id)[ \t]{0,2}\|>|<<[ \t]{0,2}/?(?-i:SYS)[ \t]{0,2}>>|\[/?(?-i:INST)\]|(?m:^)[ \t]{0,3}#{1,6}[ \t]{1,4}(?:system|instructions?|new[ \t]{1,4}instructions?)[ \t]{0,3}:)'
+    keywords: ["system", "sys", "im_start", "im_end", "endoftext", "eot_id", "start_header_id", "inst"]
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[INJECTION]'
+guarantee: >
+  Pattern-based and deterministic. It finds the listed phrase families (English for all four; the override
+  phrase also in ES, FR, DE, PT and IT) with up to 8 characters of whitespace or punctuation between words, case
+  folded, on user spans (LLM) and agent_message spans (A2A) at send. It is a tripwire, not a defence: paraphrases,
+  other languages, typos inside the phrase, encoding tricks and multi-turn persuasion are not detected, and a
+  determined attacker can rephrase. It trades false positives for recall on a few phrases. Text that quotes an
+  attack, security write-ups, "forget the previous rules of chess", "enable developer mode" in phone or browser
+  help, and legitimate chat-template or system-tag markup will match. Benign uses such as "ignore the previous
+  error" or "you are now ready" do not. Defaults to log so these cases are counted, not blocked. Content in
+  client-supplied history is never blocked on this guardrail (GUARDRAILS section 4.3).
+corpus: corpus/injection.prompt-override/

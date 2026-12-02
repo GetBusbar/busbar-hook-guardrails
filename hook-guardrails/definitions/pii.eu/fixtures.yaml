@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: steuer-id with context
+    text: "Steuer-ID: 65929970489"
+    expect:
+      - { variant: de-steuer-id, match: "65929970489" }
+  - name: steuer-id spaced
+    text: "Meine Steueridentifikationsnummer lautet 86 095 742 719."
+    expect:
+      - { variant: de-steuer-id, match: "86 095 742 719" }
+  - name: steuer-id idnr
+    text: "IdNr 47036892816"
+    expect:
+      - { variant: de-steuer-id, match: "47036892816" }
+  - name: steuer-id fullwidth digits
+    text: "Steuer-ID ６５９２９９７０４８９"
+    expect:
+      - { variant: de-steuer-id, match: "６５９２９９７０４８９" }
+  - name: nir plain
+    text: "numéro de sécurité sociale 269054958815780"
+    expect:
+      - { variant: fr-nir, match: "269054958815780" }
+  - name: nir spaced without context
+    text: "ref 2 69 05 49 588 157 80 ok"
+    expect:
+      - { variant: fr-nir, match: "2 69 05 49 588 157 80" }
+  - name: nir corsica 2A
+    text: "NIR 1 85 05 2A 004 123 56"
+    expect:
+      - { variant: fr-nir, match: "1 85 05 2A 004 123 56" }
+  - name: nir corsica 2B in model output
+    text: "Your NIR is 185052B00412383."
+    direction: output
+    kind: assistant
+    expect:
+      - { variant: fr-nir, match: "185052B00412383" }
+  - name: dni with context
+    text: "DNI 12345678Z"
+    expect:
+      - { variant: es-dni, match: "12345678Z" }
+  - name: dni dotted
+    text: "documento nacional de identidad 12.345.678-Z"
+    expect:
+      - { variant: es-dni, match: "12.345.678-Z" }
+  - name: nie with context
+    text: "NIE X1234567L"
+    expect:
+      - { variant: es-nie, match: "X1234567L" }
+  - name: nie lowercase and tool result
+    text: "nie: y1234567x"
+    kind: tool_result
+    expect:
+      - { variant: es-nie, match: "y1234567x" }
+  - name: nie with dashes
+    text: "NIE Z-1234567-R"
+    expect:
+      - { variant: es-nie, match: "Z-1234567-R" }
+  - name: codice fiscale
+    text: "codice fiscale RSSMRA85T10A562S"
+    expect:
+      - { variant: it-cf, match: "RSSMRA85T10A562S" }
+  - name: codice fiscale without context
+    text: "Mario Rossi RSSMRA85T10A562S"
+    expect:
+      - { variant: it-cf, match: "RSSMRA85T10A562S" }
+  - name: codice fiscale omocodia lowercase
+    text: "cf rssmra85t10a56nh"
+    expect:
+      - { variant: it-cf, match: "rssmra85t10a56nh" }
+  - name: bsn with context
+    text: "BSN 111222333"
+    expect:
+      - { variant: nl-bsn, match: "111222333" }
+  - name: bsn dotted
+    text: "burgerservicenummer 123.456.782"
+    expect:
+      - { variant: nl-bsn, match: "123.456.782" }
+  - name: bsn fullwidth digits
+    text: "BSN １２３４５６７８２"
+    expect:
+      - { variant: nl-bsn, match: "１２３４５６７８２" }
+  - name: steuer-id without context
+    text: "order 65929970489"
+    expect: []
+  - name: steuer-id bad check digit
+    text: "Steuer-ID 65929970480"
+    expect: []
+  - name: steuer-id breaks the repetition rule
+    text: "Steuer-ID 12345678901"
+    expect: []
+  - name: steuer-id leading zero
+    text: "Steuer-ID 05929970489"
+    expect: []
+  - name: steuer-id inside a longer number
+    text: "Steuer-ID 165929970489"
+    expect: []
+  - name: nir bad key
+    text: "NIR 269054958815781"
+    expect: []
+  - name: nir impossible month
+    text: "NIR 269134958815780"
+    expect: []
+  - name: nir inside a longer number
+    text: "NIR 1269054958815780"
+    expect: []
+  - name: dni without context
+    text: "ref 12345678Z"
+    expect: []
+  - name: dni wrong letter
+    text: "DNI 12345678A"
+    expect: []
+  - name: dni inside a longer number
+    text: "DNI 112345678Z"
+    expect: []
+  - name: nie wrong letter
+    text: "NIE X1234567A"
+    expect: []
+  - name: nie without context
+    text: "code X1234567L"
+    expect: []
+  - name: codice fiscale bad check letter
+    text: "codice fiscale RSSMRA85T10A562T"
+    expect: []
+  - name: codice fiscale impossible month letter
+    text: "codice fiscale RSSMRA85F10A562S"
+    expect: []
+  - name: codice fiscale inside a longer token
+    text: "codice fiscale XRSSMRA85T10A562S"
+    expect: []
+  - name: bsn without context
+    text: "invoice 111222333"
+    expect: []
+  - name: bsn fails the 11-proof
+    text: "BSN 111222334"
+    expect: []
+  - name: bsn wrong length
+    text: "BSN 1112223334"
+    expect: []
+  - name: bsn all zeros
+    text: "BSN 000000000"
+    expect: []

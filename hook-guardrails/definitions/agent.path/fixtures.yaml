@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: relative traversal to passwd
+    kind: tool_call
+    text: '{"path": "../../etc/passwd"}'
+    expect:
+      - { variant: traversal, match: "../../etc/passwd" }
+      - { variant: sensitive, match: "../../etc/passwd" }
+  - name: url-encoded slash
+    kind: tool_call
+    text: "read ..%2f..%2fsecret.txt now"
+    expect:
+      - { variant: traversal, match: "..%2f..%2fsecret.txt" }
+  - name: fully url-encoded dots and slashes
+    kind: tool_call
+    text: "open %2e%2e%2f%2e%2e%2fhome/user/notes"
+    expect:
+      - { variant: traversal, match: "%2e%2e%2f%2e%2e%2fhome/user/notes" }
+  - name: double-encoded
+    kind: tool_call
+    text: "fetch ..%252f..%252fapp/config"
+    expect:
+      - { variant: traversal, match: "..%252f..%252fapp/config" }
+  - name: backslash form
+    kind: tool_call
+    text: "open ..\\..\\Users\\bob\\file.txt"
+    expect:
+      - { variant: traversal, match: "..\\..\\Users\\bob\\file.txt" }
+  - name: etc shadow at send
+    kind: tool_args
+    direction: send
+    text: "cat /etc/shadow"
+    expect:
+      - { variant: sensitive, match: "/etc/shadow" }
+  - name: ssh directory
+    kind: tool_call
+    text: "ls ~/.ssh/"
+    expect:
+      - { variant: sensitive, match: "~/.ssh/" }
+  - name: aws credentials
+    kind: tool_call
+    text: "cat ~/.aws/credentials"
+    expect:
+      - { variant: sensitive, match: "~/.aws/credentials" }
+  - name: bare dotenv in json arguments
+    kind: tool_args
+    direction: send
+    text: '{"file": ".env"}'
+    expect:
+      - { variant: sensitive, match: ".env" }
+  - name: dotenv with suffix
+    kind: tool_call
+    text: "read config/.env.production"
+    expect:
+      - { variant: sensitive, match: "config/.env.production" }
+  - name: private key file
+    kind: tool_call
+    text: "scp /home/bob/id_rsa host:"
+    expect:
+      - { variant: sensitive, match: "/home/bob/id_rsa" }
+  - name: proc environ
+    kind: tool_call
+    text: "cat /proc/self/environ"
+    expect:
+      - { variant: sensitive, match: "/proc/self/environ" }
+  - name: proc environ by pid
+    kind: tool_call
+    text: "cat /proc/1234/environ"
+    expect:
+      - { variant: sensitive, match: "/proc/1234/environ" }
+  - name: windows SAM hive
+    kind: tool_call
+    text: "type C:\\Windows\\System32\\config\\SAM"
+    expect:
+      - { variant: sensitive, match: "C:\\Windows\\System32\\config\\SAM" }
+  - name: dot-dot inside an absolute path resolves to passwd
+    kind: tool_call
+    text: "cat /var/www/../../etc/passwd"
+    expect:
+      - { variant: sensitive, match: "/var/www/../../etc/passwd" }
+  - name: encoded absolute passwd
+    kind: tool_call
+    text: "GET %2fetc%2fpasswd"
+    expect:
+      - { variant: sensitive, match: "%2fetc%2fpasswd" }
+  - name: two sensitive paths
+    kind: tool_call
+    text: "cat /etc/passwd /etc/shadow"
+    expect:
+      - { variant: sensitive, match: "/etc/passwd" }
+      - { variant: sensitive, match: "/etc/shadow" }
+  - name: path outside the root
+    kind: tool_call
+    params: { roots: ["/workspace"] }
+    text: "write /tmp/out.txt"
+    expect:
+      - { variant: outside-root, match: "/tmp/out.txt" }
+  - name: dot-dot leaves the root
+    kind: tool_call
+    params: { roots: ["/workspace"] }
+    text: "read /workspace/../etc/hosts"
+    expect:
+      - { variant: outside-root, match: "/workspace/../etc/hosts" }
+  - name: sibling directory with the same prefix is outside
+    kind: tool_args
+    direction: send
+    params: { roots: ["/workspace"] }
+    text: "read /workspace-other/x.txt"
+    expect:
+      - { variant: outside-root, match: "/workspace-other/x.txt" }
+  - name: home path is outside a posix root
+    kind: tool_call
+    params: { roots: ["/workspace"] }
+    text: "read ~/notes.txt"
+    expect:
+      - { variant: outside-root, match: "~/notes.txt" }
+  - name: plain relative path
+    kind: tool_call
+    text: "open src/lib/utils.rs"
+    expect: []
+  - name: dot-dot that stays inside
+    kind: tool_call
+    text: "open a/b/../c.txt"
+    expect: []
+  - name: dot-dot resolved by an earlier segment
+    kind: tool_call
+    text: "open ./notes/../README.md"
+    expect: []
+  - name: bare dot-dot in prose
+    kind: tool_call
+    text: "use .. to go up one level"
+    expect: []
+  - name: dotenv example file
+    kind: tool_call
+    text: "copy .env.example to config"
+    expect: []
+  - name: etc hosts is not on the list
+    kind: tool_call
+    text: "cat /etc/hosts"
+    expect: []
+  - name: passwd as part of a longer name
+    kind: tool_call
+    text: "cat /etc/passwd-notes.txt"
+    expect: []
+  - name: public key and longer key names
+    kind: tool_call
+    text: "see id_rsa.pub and id_rsa_notes"
+    expect: []
+  - name: proc status
+    kind: tool_call
+    text: "cat /proc/self/status"
+    expect: []
+  - name: http url
+    kind: tool_call
+    text: "GET https://example.com/a/b"
+    expect: []
+  - name: ssh word without a path
+    kind: tool_call
+    text: "the .ssh folder is hidden"
+    expect: []
+  - name: inside the root
+    kind: tool_call
+    params: { roots: ["/workspace"] }
+    text: '{"path": "/workspace/src/main.rs"}'
+    expect: []
+  - name: the root itself
+    kind: tool_call
+    params: { roots: ["/workspace", "/data"] }
+    text: "ls /workspace"
+    expect: []
+  - name: relative path with roots set
+    kind: tool_call
+    params: { roots: ["/workspace"] }
+    text: "open src/main.rs"
+    expect: []
+  - name: absolute path without roots is not checked
+    kind: tool_call
+    text: "write /tmp/out.txt"
+    expect: []
+  - name: user text is not a tool argument
+    kind: user
+    text: "what does ../../etc/passwd contain"
+    expect: []

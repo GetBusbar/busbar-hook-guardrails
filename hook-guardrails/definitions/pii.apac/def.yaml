@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.apac
+version: 1
+title: APAC national identifiers
+description: >
+  Australian Tax File Numbers (8 or 9 digits) and Medicare card numbers, Singapore NRIC and FIN numbers, and
+  Japanese My Number (12 digits). Each is validated by its published check digit or check letter. These
+  identifiers have a single check digit and are short, so every variant needs a nearby context word.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: au-tfn
+    class: checksum
+    pattern: '(?-u:\b)[0-9]{3}[ -]?[0-9]{3}[ -]?[0-9]{2,3}(?-u:\b)'
+    validators: [apac_au_tfn]
+    context:
+      words: [tfn, "tax file number", "tax file no", ato]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+  - id: au-medicare
+    class: checksum
+    pattern: '(?-u:\b)[2-6][0-9]{3}[ -]?[0-9]{5}[ -]?[1-9](?-u:\b)'
+    validators: [apac_au_medicare]
+    context:
+      words: [medicare, "medicare card", "medicare number", "medicare no"]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+  - id: sg-nric
+    class: checksum
+    pattern: '(?i)(?-u:\b)[STFGM][0-9]{7}[A-Z](?-u:\b)'
+    validators: [apac_sg_nric]
+    context:
+      words: [nric, "fin number", "fin no", "foreign identification", "identity card", "national registration", singpass]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+  - id: jp-my-number
+    class: checksum
+    pattern: '(?-u:\b)[0-9]{4}[ -]?[0-9]{4}[ -]?[0-9]{4}(?-u:\b)'
+    validators: [apac_jp_my_number]
+    context:
+      words: ["my number", mynumber, "individual number", "マイナンバー", "個人番号"]
+      window: 48
+    confidence: { base: 0.6, with_context: 0.95 }
+    default_action: mask
+threshold: 0.8
+rank: 85
+mask:
+  placeholder: '[APAC-ID]'
+  partial: { keep_last: 2, fill: '*' }
+guarantee: >
+  Check digit or check letter validated (TFN weighted mod 11, Medicare weighted check digit, NRIC/FIN weighted
+  check letter, My Number mod 11), and a context word within 48 bytes is required for every variant. Identifiers
+  written without a context word, as words, or with other separators are not detected. Masked whole when the
+  identifier fits the holdback (streamed) or the body (non-streamed). A valid-looking number may belong to an
+  unrelated identifier scheme.
+corpus: corpus/pii.apac/

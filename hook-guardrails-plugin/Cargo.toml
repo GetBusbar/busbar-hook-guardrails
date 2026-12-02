@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-hook-guardrails-plugin"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party kind:hook plugin cdylib: busbar's packaged guardrails (module: guardrails), packaged as a droppable busbar plugin."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The dropped-in export. Wired when the 1.6.0 send/output hook ABI lands (DESIGN E2); until then this crate
+# only re-exports the logic.
+dropped-in = []
+
+[lints]
+workspace = true
+
+[dependencies]
+busbar-hook-guardrails = { path = "../hook-guardrails" }

@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: us nine digits
+    text: "my passport number is 123456789 thanks"
+    expect:
+      - { variant: us, match: "123456789" }
+  - name: us new book letter plus eight digits
+    text: "US passport no: A12345678"
+    expect:
+      - { variant: us, match: "A12345678" }
+  - name: uk passport also looks like a us number
+    text: "UK passport number 925665416"
+    expect:
+      - { variant: us, match: "925665416" }
+      - { variant: gb, match: "925665416" }
+  - name: german reisepass
+    text: "Reisepass: C01X00T47"
+    expect:
+      - { variant: de, match: "C01X00T47" }
+  - name: german passnummer
+    text: "Passnummer C4F7K2L9P"
+    expect:
+      - { variant: de, match: "C4F7K2L9P" }
+  - name: french passeport
+    text: "Passeport n° 09AA12345"
+    expect:
+      - { variant: fr, match: "09AA12345" }
+  - name: indian passport
+    text: "Indian passport: K1234567"
+    expect:
+      - { variant: in, match: "K1234567" }
+  - name: canadian passport
+    text: "Canadian passport AB123456"
+    expect:
+      - { variant: ca, match: "AB123456" }
+  - name: australian passport single letter also looks indian
+    text: "Australian passport N1234567"
+    expect:
+      - { variant: in, match: "N1234567" }
+      - { variant: au, match: "N1234567" }
+  - name: australian two letter prefix
+    text: "Australian passport PA1234567"
+    expect:
+      - { variant: au, match: "PA1234567" }
+  - name: spanish pasaporte
+    text: "Pasaporte: XDA123456"
+    expect:
+      - { variant: es, match: "XDA123456" }
+  - name: italian passaporto
+    text: "Passaporto n. YA1234567"
+    expect:
+      - { variant: it, match: "YA1234567" }
+  - name: fullwidth digits are normalised
+    text: "passport １２３４５６７８９"
+    expect:
+      - { variant: us, match: "１２３４５６７８９" }
+  - name: assistant output
+    text: "Your Passport No. 987654321 is on file."
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: us, match: "987654321" }
+  - name: tool result
+    text: "passport: 123456789"
+    kind: tool_result
+    direction: send
+    expect:
+      - { variant: us, match: "123456789" }
+  - name: no context word
+    text: "order 123456789 shipped"
+    expect: []
+  - name: uk number without a uk phrase
+    text: "UK 925665416"
+    expect: []
+  - name: german number without context
+    text: "code C01X00T47"
+    expect: []
+  - name: context too far away
+    text: "passport lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor 123456789"
+    expect: []
+  - name: too short
+    text: "passport 12345678"
+    expect: []
+  - name: too long
+    text: "passport 1234567890"
+    expect: []
+  - name: letter plus nine digits
+    text: "passport A123456789"
+    expect: []
+  - name: embedded in a longer token
+    text: "passport id123456789x"
+    expect: []
+  - name: german first letter not allowed
+    text: "Reisepass Z12345678"
+    expect: []
+  - name: indian first letter not allowed
+    text: "passport Q1234567"
+    expect: []
+  - name: two letters seven digits is not canadian
+    text: "passport AB1234567"
+    expect: []
+  - name: french too short
+    text: "passeport 09AA1234"
+    expect: []
+  - name: french one letter
+    text: "passeport 09A123456"
+    expect: []

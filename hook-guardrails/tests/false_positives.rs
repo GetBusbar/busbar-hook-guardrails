@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! False-positive budget (GUARDRAILS §9, W0f): on benign text, no guardrail may change traffic at its
+//! defaults more than once per MB.
+//!
+//! The built-in corpus is generated deterministically: support-chat prose, order and ticket numbers,
+//! epoch timestamps, versions, UUIDs and git hashes, prices, dates without birth context, ordinary URLs,
+//! and code in several languages. None of it contains a real identifier or secret by construction. Point
+//! `GUARDRAILS_CORPUS` at a directory of real benign text (logs, code, chat exports) to run the same budget
+//! over it in CI.
+
+use std::collections::BTreeMap;
+
+use busbar_hook_guardrails::testkit::CorpusScanner;
+use busbar_hook_guardrails::{Direction, SpanKind};
+
+/// A tiny deterministic generator (xorshift), so the corpus is identical on every run.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+        xs[(self.next() % xs.len() as u64) as usize]
+    }
+    fn digits(&mut self, n: usize) -> String {
+        (0..n)
+            .map(|_| char::from(b'0' + (self.next() % 10) as u8))
+            .collect()
+    }
+    fn hex(&mut self, n: usize) -> String {
+        (0..n)
+            .map(|_| char::from(b"0123456789abcdef"[(self.next() % 16) as usize]))
+            .collect()
+    }
+}
+
+const WORDS: &[&str] = &[
+    "the",
+    "order",
+    "shipped",
+    "yesterday",
+    "and",
+    "should",
+    "arrive",
+    "soon",
+    "please",
+    "check",
+    "your",
+    "account",
+    "settings",
+    "we",
+    "updated",
+    "the",
+    "release",
+    "notes",
+    "for",
+    "this",
+    "version",
+    "thanks",
+    "for",
+    "reaching",
+    "out",
+    "our",
+    "team",
+    "will",
+    "follow",
+    "up",
+    "with",
+    "details",
+    "about",
+    "pricing",
+    "latency",
+    "improved",
+    "after",
+    "the",
+    "deploy",
+    "logs",
+    "show",
+    "a",
+    "timeout",
+    "in",
+    "the",
+    "worker",
+    "retry",
+    "succeeded",
+    "invoice",
+    "attached",
+    "meeting",
+    "moved",
+    "to",
+    "Thursday",
+    "dashboard",
+    "metrics",
+];
+
+const CODE: &[&str] = &[
+    "fn main() {\n    let total: u64 = items.iter().map(|i| i.price).sum();\n    println!(\"{total}\");\n}\n",
+    "def handler(event, context):\n    rows = fetch(event['id'])\n    return {'count': len(rows)}\n",
+    "const res = await fetch(`/api/orders/${id}`);\nif (!res.ok) throw new Error(res.statusText);\n",
+    "SELECT id, status FROM orders WHERE created_at > now() - interval '1 day' LIMIT 50;\n",
+    "for i in range(10):\n    print(i * i)\n",
+];
+
+const URLS: &[&str] = &[
+    "https://docs.example.com/guides/getting-started",
+    "https://github.com/example/project/issues/1234",
+    "https://www.example.org/blog/2025/05/release-notes",
+    "https://status.example.net/incidents",
+];
+
+fn corpus(bytes: usize, seed: u64) -> String {
+    let mut r = Rng(seed);
+    let mut s = String::with_capacity(bytes + 256);
+    while s.len() < bytes {
+        let n = 6 + (r.next() % 14) as usize;
+        for _ in 0..n {
+            s.push_str(r.pick(WORDS));
+            s.push(' ');
+        }
+        match r.next() % 12 {
+            0 => s.push_str(&format!("order #{} ", r.digits(8))),
+            1 => s.push_str(&format!("ticket {}-{} ", r.digits(4), r.digits(5))),
+            2 => s.push_str(&format!(
+                "at {} ",
+                1_700_000_000_000u64 + r.next() % 99_999_999_999
+            )),
+            3 => s.push_str(&format!(
+                "v{}.{}.{} ",
+                r.next() % 9,
+                r.next() % 30,
+                r.next() % 50
+            )),
+            4 => s.push_str(&format!(
+                "{}-{}-4{}-a{}-{} ",
+                r.hex(8),
+                r.hex(4),
+                r.hex(3),
+                r.hex(3),
+                r.hex(12)
+            )),
+            5 => s.push_str(&format!("commit {} ", r.hex(40))),
+            6 => s.push_str(&format!("${}.{:02} ", r.next() % 5000, r.next() % 100)),
+            7 => s.push_str(&format!(
+                "on 2025-0{}-1{} ",
+                1 + r.next() % 9,
+                r.next() % 10
+            )),
+            8 => s.push_str(&format!("{} ", r.pick(URLS))),
+            9 => s.push_str(r.pick(CODE)),
+            _ => {}
+        }
+        s.push_str(".\n");
+    }
+    s
+}
+
+fn budget(text: &str, kind: SpanKind, dir: Direction) -> Vec<String> {
+    let sc = CorpusScanner::new(dir).expect("scanner");
+    let mb = text.len() as f64 / 1_000_000.0;
+    let mut per: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Scan in 16 KiB chunks, like windows.
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + 16 * 1024).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        for (g, v, m) in sc.findings(&text[start..end], kind) {
+            per.entry(g).or_default().push(format!("{v}: {m:?}"));
+        }
+        start = end;
+    }
+    per.into_iter()
+        .filter(|(_, hits)| hits.len() as f64 > mb.max(1.0))
+        .map(|(g, hits)| {
+            format!(
+                "{g}: {} findings in {mb:.2} MB, e.g. {:?}",
+                hits.len(),
+                &hits[..hits.len().min(3)]
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn generated_corpus_stays_within_budget_both_directions() {
+    let text = corpus(2_000_000, 0x9E37_79B9_7F4A_7C15);
+    let mut failures = budget(&text, SpanKind::User, Direction::Send);
+    failures.extend(budget(&text, SpanKind::Assistant, Direction::Output));
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn external_corpus_stays_within_budget() {
+    let Ok(dir) = std::env::var("GUARDRAILS_CORPUS") else {
+        return; // Optional: CI sets it when a labelled corpus is available.
+    };
+    let mut text = String::new();
+    for e in std::fs::read_dir(&dir).expect("corpus dir").flatten() {
+        if let Ok(t) = std::fs::read_to_string(e.path()) {
+            text.push_str(&t);
+            text.push('\n');
+        }
+    }
+    let failures = budget(&text, SpanKind::User, Direction::Send);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

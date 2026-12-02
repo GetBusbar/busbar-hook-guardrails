@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: public ipv4
+    text: "server at 8.8.8.8 is up"
+    expect:
+      - { variant: ipv4, match: "8.8.8.8" }
+  - name: private ipv4
+    text: "gateway 192.168.1.254 and 10.0.0.5"
+    expect:
+      - { variant: ipv4, match: "192.168.1.254" }
+      - { variant: ipv4, match: "10.0.0.5" }
+  - name: ipv4 with port and sentence period
+    text: "connect to 203.0.113.7:8080."
+    expect:
+      - { variant: ipv4, match: "203.0.113.7" }
+  - name: ipv4 at end of sentence
+    text: "my ip is 198.51.100.23."
+    expect:
+      - { variant: ipv4, match: "198.51.100.23" }
+  - name: ipv4 in tool args
+    text: "ssh admin@192.0.2.10"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: ipv4, match: "192.0.2.10" }
+  - name: ipv4 in output
+    text: "client 172.16.4.9 connected"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: ipv4, match: "172.16.4.9" }
+  - name: fullwidth digits are normalised
+    text: "host １９２.１６８.１.１０"
+    expect:
+      - { variant: ipv4, match: "１９２.１６８.１.１０" }
+  - name: ipv6 full form
+    text: "addr 2001:0db8:85a3:0000:0000:8a2e:0370:7334 ok"
+    expect:
+      - { variant: ipv6, match: "2001:0db8:85a3:0000:0000:8a2e:0370:7334" }
+  - name: ipv6 compressed
+    text: "peer 2001:db8::ff00:42:8329"
+    expect:
+      - { variant: ipv6, match: "2001:db8::ff00:42:8329" }
+  - name: ipv6 link local at start
+    text: "fe80::1ff:fe23:4567:890a is local"
+    expect:
+      - { variant: ipv6, match: "fe80::1ff:fe23:4567:890a" }
+  - name: version with v prefix
+    text: "released v1.2.3.4 today"
+    expect: []
+  - name: version with word prefix
+    text: "version 10.2.3.4 and Version: 5.6.7.8"
+    expect: []
+  - name: loopback and unspecified
+    text: "bind 127.0.0.1 or 0.0.0.0 or ::1"
+    expect: []
+  - name: broadcast and netmask
+    text: "mask 255.255.255.0 bcast 255.255.255.255"
+    expect: []
+  - name: octet out of range
+    text: "addr 256.1.1.1 and 1.2.3.999"
+    expect: []
+  - name: leading zero octet
+    text: "addr 01.2.3.4"
+    expect: []
+  - name: three parts
+    text: "section 1.2.3 of the spec"
+    expect: []
+  - name: five parts
+    text: "build 1.2.3.4.5"
+    expect: []
+  - name: embedded in a longer token
+    text: "id a1.2.3.4 and 1.2.3.4x"
+    expect: []
+  - name: date and time are not addresses
+    text: "on 12.10.2024 at 12:30:45"
+    expect: []
+  - name: mac address
+    text: "mac aa:bb:cc:dd:ee:ff"
+    expect: []
+  - name: rust path
+    text: "use std::vec::Vec and a::b"
+    expect: []

@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: loopback url with port and path
+    text: '{"url": "http://127.0.0.1:8080/admin"}'
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://127.0.0.1:8080/admin" }
+  - name: aws metadata endpoint
+    text: "fetch http://169.254.169.254/latest/meta-data/iam/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://169.254.169.254/latest/meta-data/iam/" }
+  - name: aws ipv6 metadata endpoint
+    text: "http://[fd00:ec2::254]/latest/meta-data"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://[fd00:ec2::254]/latest/meta-data" }
+  - name: gcp metadata hostname in model output
+    text: '{"url":"http://metadata.google.internal/computeMetadata/v1/"}'
+    kind: tool_call
+    direction: output
+    expect:
+      - { variant: url, match: "http://metadata.google.internal/computeMetadata/v1/" }
+  - name: azure metadata hostname
+    text: "GET https://metadata.azure.com/metadata/instance"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "https://metadata.azure.com/metadata/instance" }
+  - name: decimal ipv4
+    text: "curl http://2130706433/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://2130706433/" }
+  - name: hex ipv4
+    text: "curl http://0x7f000001/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://0x7f000001/" }
+  - name: octal ipv4
+    text: "curl http://0177.0.0.1/x"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://0177.0.0.1/x" }
+  - name: short ipv4
+    text: "curl http://127.1/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://127.1/" }
+  - name: ipv4 mapped ipv6
+    text: "curl http://[::ffff:127.0.0.1]/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://[::ffff:127.0.0.1]/" }
+  - name: ipv6 loopback with port
+    text: "open http://[::1]:9000/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://[::1]:9000/" }
+  - name: unspecified address
+    text: "http://0.0.0.0:8000/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://0.0.0.0:8000/" }
+  - name: rfc1918 and cgnat
+    text: "http://10.0.0.5/ http://172.16.0.1/ http://192.168.1.1/ http://100.64.0.1/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://10.0.0.5/" }
+      - { variant: url, match: "http://172.16.0.1/" }
+      - { variant: url, match: "http://192.168.1.1/" }
+      - { variant: url, match: "http://100.64.0.1/" }
+  - name: unique local ipv6
+    text: "http://[fc00::1]/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://[fc00::1]/" }
+  - name: localhost and subdomain, trailing dot
+    text: "http://localhost/ http://app.localhost/ http://localhost./x"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://localhost/" }
+      - { variant: url, match: "http://app.localhost/" }
+      - { variant: url, match: "http://localhost./x" }
+  - name: userinfo trick
+    text: "http://example.com@127.0.0.1/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://example.com@127.0.0.1/" }
+  - name: fragment trick
+    text: "http://127.0.0.1#@example.com/"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://127.0.0.1#@example.com/" }
+  - name: internal url nested in a public url
+    text: "https://example.com/r?u=http://169.254.169.254/latest"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://169.254.169.254/latest" }
+  - name: fullwidth digits
+    text: "get http://１２７.０.０.１/x"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://１２７.０.０.１/x" }
+  - name: trailing sentence period
+    text: "try http://localhost:8080."
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://localhost:8080" }
+  - name: file scheme
+    text: '{"path": "file:///etc/passwd"}'
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: scheme, match: "file:///etc/passwd" }
+  - name: gopher scheme with public host
+    text: "gopher://example.com:6379/_INFO"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: scheme, match: "gopher://example.com:6379/_INFO" }
+  - name: dict scheme
+    text: "dict://evil.test:11211/stat"
+    kind: tool_call
+    direction: output
+    expect:
+      - { variant: scheme, match: "dict://evil.test:11211/stat" }
+  - name: bare localhost with port
+    text: "connect to localhost:3000 now"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: host, match: "localhost:3000" }
+  - name: bare private address with port and bare metadata ip
+    text: "ssh admin@10.0.0.5:22 then 169.254.169.254"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: host, match: "admin@10.0.0.5:22" }
+      - { variant: host, match: "169.254.169.254" }
+  - name: bare hex and short with port
+    text: "targets 0x7f000001 and 127.1:80"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: host, match: "0x7f000001" }
+      - { variant: host, match: "127.1:80" }
+  - name: bare ipv6
+    text: "hosts ::1 and [::1]:8080 and fd00:ec2::254"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: host, match: "::1" }
+      - { variant: host, match: "[::1]:8080" }
+      - { variant: host, match: "fd00:ec2::254" }
+  - name: host in key value argument
+    text: "--host=192.168.0.7"
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: host, match: "192.168.0.7" }
+  - name: allow_hosts exempts listed hosts only
+    text: "http://localhost:3000/health http://127.0.0.2/x"
+    kind: tool_args
+    direction: send
+    params: { allow_hosts: ["localhost"] }
+    expect:
+      - { variant: url, match: "http://127.0.0.2/x" }
+  - name: allow_hosts does not exempt a forbidden scheme
+    text: "gopher://localhost:70/"
+    kind: tool_args
+    direction: send
+    params: { allow_hosts: ["localhost"] }
+    expect:
+      - { variant: scheme, match: "gopher://localhost:70/" }
+  - name: public url
+    text: "https://example.com/path?q=1"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: public ipv4 and ipv6
+    text: "http://8.8.8.8/ http://[2001:4860:4860::8888]/"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: just outside private ranges
+    text: "http://172.15.255.255/ http://172.32.0.1/ http://192.169.0.1/ http://11.0.0.1/"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: just outside cgnat
+    text: "http://100.63.255.255/ http://100.128.0.1/"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: names that merely contain localhost
+    text: "https://localhost.example.com/ https://notlocalhost/ https://example.com/?q=localhost"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: other schemes with public hosts
+    text: "ssh://git@github.com/org/repo.git"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: numbers in prose
+    text: "temperature 10.5 ratio 127.1 id 2130706433 version 1.2.3.4"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: code paths and times are not ipv6
+    text: "std::net::Ipv4Addr at 12:30:45 and a :: b"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: public host with port
+    text: "example.com:8080 and 203.0.113.9:443"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: too many parts is not an address
+    text: "http://1.2.3.4.5/"
+    kind: tool_args
+    direction: send
+    expect: []
+  - name: allow_hosts exact ip and wildcard
+    text: "http://127.0.0.1/ http://api.localhost/"
+    kind: tool_args
+    direction: send
+    params: { allow_hosts: ["127.0.0.1", "*.localhost"] }
+    expect: []
+  - name: plain prose with no targets
+    text: "please summarise the report and send it to the team"
+    kind: tool_args
+    direction: send
+    expect: []

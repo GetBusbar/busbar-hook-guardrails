@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.refusal
+version: 1
+title: Model refusals
+description: >
+  Detects a model declining to answer, for monitoring. Looks for refusal phrasing in English, Spanish,
+  French and German ("I can't help with", "I'm sorry, but I cannot", "As an AI language model", "I am unable
+  to", "Lo siento, pero no puedo", "Je ne peux pas vous aider", "Es tut mir leid, aber ich kann") within the
+  first 400 characters of the assistant text. At most one finding per span.
+applies_to:
+  directions: [output]
+  kinds: [assistant]
+variants:
+  - id: refusal-en
+    class: module
+    module: content_refusal
+    default_action: log
+  - id: refusal-es
+    class: module
+    module: content_refusal
+    default_action: log
+  - id: refusal-fr
+    class: module
+    module: content_refusal
+    default_action: log
+  - id: refusal-de
+    class: module
+    module: content_refusal
+    default_action: log
+threshold: 0.8
+rank: 10
+mask:
+  placeholder: '[REFUSAL]'
+guarantee: >
+  Phrase matching only, case-insensitive, with straight or typographic apostrophes, on the first 400
+  characters of an assistant span (streamed: the start of the response, as far as the stream tail reaches).
+  Refusals worded differently, in other languages, or after 400 characters are not detected. An empty answer
+  is not detected by this guardrail: it needs the end of the stream, which a detector module does not see.
+  Intended for monitoring: the default action is log.
+corpus: corpus/content.refusal/

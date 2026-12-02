@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+id: agent.path
+version: 1
+title: Path traversal and sensitive paths in tool arguments
+description: >
+  Finds file paths in a model's tool calls (output) and in tool arguments sent upstream (MCP) that climb out of
+  their starting directory with "../" sequences (plain, URL-encoded, double-encoded or written with backslashes),
+  that name well-known sensitive files (/etc/passwd, /etc/shadow, ~/.ssh/, ~/.aws/, .env, id_rsa,
+  /proc/self/environ, the Windows SAM hive), or, when the operator sets params {"roots": [...]}, that are
+  absolute paths outside every allowed root.
+applies_to:
+  directions: [output, send]
+  kinds: [tool_call, tool_args]
+variants:
+  - id: traversal
+    class: module
+    module: agent_path
+    default_action: log
+  - id: sensitive
+    class: module
+    module: agent_path
+    default_action: log
+  - id: outside-root
+    class: module
+    module: agent_path
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[PATH]'
+guarantee: >
+  Literal paths only, after URL-decoding (up to three rounds), backslash conversion and "." / ".." resolution.
+  A path built at run time (shell variables, string concatenation, symlinks, globs) is not resolved. The
+  outside-root variant is off until the operator sets params {"roots": [...]}, and only judges absolute paths
+  and "~/" paths. Sensitive-path detection is a fixed list, not a policy.

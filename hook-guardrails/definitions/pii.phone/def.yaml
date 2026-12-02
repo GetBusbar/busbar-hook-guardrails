@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+id: pii.phone
+version: 1
+title: Phone numbers
+description: >
+  Telephone numbers. International (E.164) numbers starting with a plus sign are always found. Numbers in
+  national format are found only for the regions listed in the default_region setting (none by default).
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+variants:
+  - id: e164
+    class: format
+    module: pii_phone
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: log
+  - id: national
+    class: format
+    module: pii_phone
+    confidence: { base: 0.85, with_context: 0.85 }
+    default_action: log
+threshold: 0.8
+rank: 40
+mask:
+  placeholder: '[PHONE]'
+guarantee: >
+  Format and numbering-plan checked with compact embedded rules (country code, trunk prefix, length, leading
+  digits) for US, CA, GB, DE, FR, ES, IT, NL, IN, AU, SG, JP, BR and MX; other countries are checked by
+  calling code and total length only. National-format numbers are found only for the regions in
+  default_region, and bare digits without separators also need a nearby word such as phone, tel or call.
+  Numbers written as words, split by other separators or with extensions are not detected. The default is
+  log: a phone-shaped number is not proof of a phone number.
+corpus: corpus/pii.phone/
