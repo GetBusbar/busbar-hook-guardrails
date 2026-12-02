@@ -194,13 +194,16 @@ impl Guardrails {
             }
         };
 
+        // The streams may start mid-response: the unit's start is not in the parse buffer. When core states the
+        // tail starts at the unit's first byte, the whole unit is reparsed and nothing before it is unseen.
+        let continued = !input.prior_tail.is_empty() && !input.tail_at_start;
         // Parse buffer: for SSE, the released start of the current event is prepended as read-only context.
         let probe = Cx {
             direction: dir,
             path: input.path,
             content_type: input.content_type,
             prefix_len: 0,
-            continued: !input.prior_tail.is_empty(),
+            continued,
             is_final: input.is_final,
         };
         let framing = Framing::detect(
@@ -243,8 +246,6 @@ impl Guardrails {
             prefix_len,
             ..probe
         };
-        // The streams may start mid-response: the unit's start is not in the parse buffer.
-        let continued = !input.prior_tail.is_empty() && !input.tail_at_start;
         let mut parsed = Parsed::default();
         if continued_doc {
             // A document continued from the previous window is scanned as raw text, the tail as released
@@ -328,6 +329,14 @@ impl Guardrails {
                 is_final: input.is_final,
             };
             for cm in &c.modules {
+                // The deadline is checked before each whole-call module too, as before each stream.
+                if input.deadline.is_some_and(|d| Instant::now() >= d) {
+                    if gate {
+                        return Decision::Fail(FailReason::Deadline);
+                    }
+                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                    return Decision::Abstain;
+                }
                 let mut out = Vec::new();
                 let r = catch_unwind(AssertUnwindSafe(|| cm.instance.check_call(&ccx, &mut out)));
                 if r.is_err() {
@@ -411,6 +420,13 @@ impl Guardrails {
             }
         }
 
+        // An AWS event-stream frame whose prelude is already released can't be rebuilt, so nothing before the
+        // first whole frame of the content is editable: a value there is handled as split (GUARDRAILS §2).
+        let editable_from = if framing == Framing::EventStream && !groups.is_empty() {
+            crate::framing::first_frame(buf, prefix_len).unwrap_or(buf.len())
+        } else {
+            prefix_len
+        };
         let release_len = input.release_len.unwrap_or(input.bytes.len());
         let holdback_follows = release_len < input.bytes.len() && !input.is_final;
         let mut edits = Edits::default();
@@ -437,11 +453,24 @@ impl Guardrails {
                 continue;
             }
             // Released context: entirely before the content → already handled; straddling → split. A tap counts a
-            // finding that ends at or after the PRIOR_TAIL boundary (O20): one ending exactly there was deferred.
-            if prefix_len > 0 && (last_raw < prefix_len || (gate && last_raw == prefix_len)) {
-                continue;
+            // finding that ends at or after the PRIOR_TAIL boundary (O20), and one the previous window deferred:
+            // the last text of its stream there (its raw end may precede the event's closing bytes), followed
+            // only by text from this window, or by none while the stream is still open.
+            if prefix_len > 0 && last_raw <= prefix_len {
+                let deferred = !gate
+                    && (last_raw == prefix_len
+                        || if g.end < st.text.len() {
+                            st.raw_pieces(g.end, g.end + 1)
+                                .first()
+                                .is_some_and(|p| p.1 as usize >= prefix_len)
+                        } else {
+                            st.open
+                        });
+                if !deferred {
+                    continue;
+                }
             }
-            let straddles = first_raw < prefix_len;
+            let straddles = first_raw < editable_from;
             // Counting (GUARDRAILS §2): new spans only (`count: new`). A finding left unedited in the holdback is
             // counted by the next window, where the holdback is content again (O25).
             let counted = st.new;
@@ -473,11 +502,26 @@ impl Guardrails {
             }
 
             let Some((mut action, avar)) = act else {
-                // Nothing enforcing: count the label's soft outcome.
+                // Nothing enforce-mode enforcing. Monitor-mode findings count what enforcing would do (GUARDRAILS
+                // §3 rule 4): the strongest monitor-mode action among the members, for that member's guardrail.
+                // A label that only logs or alerts counts its own outcome too.
                 if counted && !held {
                     count(counts, Metric::Detected, Some(&gid));
+                    let mut mon: Option<(Action, u32)> = None;
+                    for m in &g.members {
+                        let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
+                        if mode == Mode::Monitor && a.enforcing() && mon.is_none_or(|(x, _)| a > x)
+                        {
+                            mon = Some((a, m.var));
+                        }
+                    }
                     let (mode, a) = lv.resolved.per_kind[kind.idx()];
-                    count_soft(counts, dir, mode, a, &gid);
+                    if let Some((ma, mv)) = mon {
+                        count(counts, would(ma), Some(&c.variants[mv as usize].gid));
+                    }
+                    if mon.is_none() || !a.enforcing() {
+                        count_soft(counts, dir, mode, a, &gid);
+                    }
                 }
                 continue;
             };
@@ -541,26 +585,39 @@ impl Guardrails {
                     if input.grant == Grant::Ro {
                         return Decision::Fail(FailReason::Grant);
                     }
+                    // The action applies over the union of the enforcing members' spans (GUARDRAILS §3 rule 3),
+                    // never over text only a logging or monitor-mode member widened the group to.
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
+                    for m in &g.members {
+                        let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
+                        if mode != Mode::Enforce || !a.enforcing() {
+                            continue;
+                        }
+                        match ranges.last_mut() {
+                            Some(r) if m.start < r.1 => r.1 = r.1.max(m.end),
+                            _ => ranges.push((m.start, m.end)),
+                        }
+                    }
                     // A raw-scanned (degraded) JSON window: an edit that cuts an escape, covers a quote or lies
                     // outside a string would leave invalid JSON, so the gate fails closed instead.
-                    if parsed.degraded
-                        && !raw_edit_safe(
-                            buf,
-                            &pieces,
-                            prefix_len,
-                            raw_json.get_or_insert_with(|| RawJson::new(buf)),
-                        )
-                    {
-                        return Decision::Fail(FailReason::Malformed);
+                    if parsed.degraded {
+                        let json: &RawJson = raw_json.get_or_insert_with(|| RawJson::new(buf));
+                        if !ranges.iter().all(|&(s, e)| {
+                            raw_edit_safe(buf, &st.raw_pieces(s, e), prefix_len, json)
+                        }) {
+                            return Decision::Fail(FailReason::Malformed);
+                        }
                     }
                     let op = if action == Action::Mask {
                         Op::Mask(&av.mask)
                     } else {
                         Op::Strip
                     };
-                    let edited = rewrite::add(
-                        &mut edits, buf, st, g.stream, g.start, g.end, op, prefix_len,
-                    );
+                    let mut edited = false;
+                    for &(s, e) in &ranges {
+                        edited |=
+                            rewrite::add(&mut edits, buf, st, g.stream, s, e, op, editable_from);
+                    }
                     // Edited now, so never seen again: counted now, the holdback included. Masked (stripped) is
                     // counted only when a piece was actually edited.
                     if counted {
@@ -592,7 +649,7 @@ impl Guardrails {
         if edits.is_empty() {
             return Decision::Abstain;
         }
-        let list = rewrite::collect(prefix_len, edits, &parsed.streams);
+        let list = rewrite::collect(editable_from, edits, &parsed.streams);
         if framing == Framing::EventStream {
             // Edited frames carry new lengths and CRCs; an edit that can't be reframed fails closed.
             return match crate::framing::rebuild_event_stream(buf, prefix_len, &list) {
@@ -643,7 +700,21 @@ fn is_textual(ct: &str) -> bool {
         || ct.starts_with("application/x-ndjson")
         || ct.starts_with("application/jsonl")
         || ct.starts_with("application/xml")
+        || ct.contains("+xml")
+        || ct.contains("+yaml")
         || ct.starts_with("application/x-www-form-urlencoded")
+        || [
+            "application/yaml",
+            "application/x-yaml",
+            "application/toml",
+            "application/graphql",
+            "application/javascript",
+            "application/x-javascript",
+            "application/ecmascript",
+            "application/sql",
+        ]
+        .iter()
+        .any(|p| ct.starts_with(p))
 }
 
 /// A continued document window as raw text: the released tail (`..prefix_len`) and the content as two segments,
@@ -799,6 +870,26 @@ mod tests {
         assert!(!safe(br#"a\u0041b"#, &[(0, 0, 4, 0, 4)]));
         assert!(safe(br#"a\u0041b"#, &[(0, 0, 7, 0, 7)]));
         assert!(!safe(br#"abc\"#, &[(0, 0, 4, 0, 4)]));
+    }
+
+    #[test]
+    fn textual_media_types_are_not_binary() {
+        for ct in [
+            "application/yaml",
+            "application/x-yaml",
+            "application/graphql",
+            "application/javascript",
+            "application/sql",
+            "application/toml",
+            "application/soap+xml; charset=utf-8",
+            "application/xhtml+xml",
+            "Application/JSON",
+        ] {
+            assert!(is_textual(ct), "{ct}");
+        }
+        for ct in ["application/octet-stream", "image/png", "application/pdf"] {
+            assert!(!is_textual(ct), "{ct}");
+        }
     }
 
     fn safe(buf: &[u8], pieces: &[RawPiece]) -> bool {
