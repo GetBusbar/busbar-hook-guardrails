@@ -9,8 +9,10 @@
 //! joined and seen whole (GUARDRAILS §2, §5):
 //!
 //! * **SSE** (`text/event-stream`): from the first blank line in the tail (LF, CRLF or bare CR line ends).
-//! * **JSON-array streams** (Gemini `streamGenerateContent` without `alt=sse`): from the first top-level element
-//!   boundary (`}` `,` `{`) in the tail; the Gemini adapter accepts a buffer starting at that `,`.
+//! * **JSON-array streams** (Gemini `streamGenerateContent` not served as `text/event-stream`): from the first
+//!   top-level element boundary (`}` `,` `{`) in the tail; the Gemini adapter accepts a buffer starting at that
+//!   `,`.
+//! * A stated content type decides; the first bytes (`data:`, `event:`) mark SSE only when there is none.
 //! * When core states that the tail starts at the unit's first byte, SSE and JSON-array streams are reparsed
 //!   from the start of the tail.
 //! * When the tail holds no boundary, the start of the event the window continues is lost: there is no resync
@@ -45,15 +47,23 @@ impl Framing {
         if ct.starts_with("application/vnd.amazon.eventstream") {
             return Framing::EventStream;
         }
-        if ct.starts_with("text/event-stream")
-            || starts(bytes, b"data:")
-            || starts(bytes, b"event:")
-            || starts(tail, b"data:")
-            || starts(tail, b"event:")
+        if ct.starts_with("text/event-stream") {
+            return Framing::Sse;
+        }
+        // The first bytes decide only when no content type is known: a stated type is authoritative (every
+        // window carries the response head's), and text or a JSON string that happens to start a window with
+        // `data:` is not an SSE stream.
+        if ct.is_empty()
+            && (starts(bytes, b"data:")
+                || starts(bytes, b"event:")
+                || starts(tail, b"data:")
+                || starts(tail, b"event:"))
         {
             return Framing::Sse;
         }
-        if path.contains("streamGenerateContent") && !path.contains("alt=sse") {
+        // The path fact carries no query, so `alt=sse` is not visible here: a Gemini SSE stream is told apart
+        // by its content type (or, with none, its first bytes) above.
+        if path.contains("streamGenerateContent") {
             return Framing::JsonArray;
         }
         Framing::Document
@@ -413,5 +423,39 @@ mod tests {
         assert_eq!(Framing::Sse.resync_point(t, false), Some(13));
         // A tail starting on an empty line after a cut line end is a boundary.
         assert_eq!(Framing::Sse.resync_point(b"\n\ndata: {", false), Some(2));
+    }
+
+    #[test]
+    fn leading_data_marks_sse_only_without_a_content_type() {
+        // R109: a stated non-SSE content type is authoritative; text starting `data:` is not SSE.
+        let p = "/v1/chat/completions";
+        assert_eq!(
+            Framing::detect("text/plain", p, b"data: x", b"data: y"),
+            Framing::Document
+        );
+        assert_eq!(
+            Framing::detect("application/json", p, b"event: x", b""),
+            Framing::Document
+        );
+        assert_eq!(Framing::detect("", p, b"data: x", b""), Framing::Sse);
+        assert_eq!(Framing::detect("", p, b"", b"event: y"), Framing::Sse);
+        assert_eq!(
+            Framing::detect(" Text/Event-Stream", p, b"{", b""),
+            Framing::Sse
+        );
+    }
+
+    #[test]
+    fn gemini_stream_path_framing_follows_the_content_type() {
+        // R8: the path fact carries no query; an SSE stream is told apart by its content type.
+        let p = "/v1beta/models/gemini-2.0-flash:streamGenerateContent";
+        assert_eq!(
+            Framing::detect("application/json", p, b"[{", b""),
+            Framing::JsonArray
+        );
+        assert_eq!(
+            Framing::detect("text/event-stream", p, b"\"x\"}", b""),
+            Framing::Sse
+        );
     }
 }
