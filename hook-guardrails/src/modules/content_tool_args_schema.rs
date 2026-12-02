@@ -9,7 +9,7 @@
 //! call's name with its arguments:
 //! * output: OpenAI chat `tool_calls[].function.{name,arguments}` (arguments a JSON string, also the legacy
 //!   `function_call`), Anthropic `tool_use {name,input}`, OpenAI Responses `function_call {name,arguments}`,
-//!   Gemini `functionCall {name,args}`;
+//!   Gemini `functionCall {name,args}`, Bedrock Converse `toolUse {name,input}`;
 //! * send: MCP `tools/call` with `params {name,arguments}`.
 //!
 //! Content that is not one JSON document is read line by line as SSE `data:` / NDJSON events.
@@ -251,9 +251,20 @@ impl Instance {
                             }
                         }
                     }
+                    // Bedrock Converse `toolUse {toolUseId, name, input}`.
+                    if let Some(f) = m.get("toolUse").and_then(|x| x.as_object()) {
+                        if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                            self.judge(name, f.get("input"), partial, out);
+                            return;
+                        }
+                    }
                 }
                 for (k, x) in m {
-                    self.walk(x, dir, depth + 1, partial || k == "delta", out);
+                    // Only a model stream has deltas and start events (Bedrock `contentBlockStart.start` names
+                    // the call before its input arrives): at send the body is the caller's, so nothing in it
+                    // relaxes the check.
+                    let streamed = dir == Direction::Output && (k == "delta" || k == "start");
+                    self.walk(x, dir, depth + 1, partial || streamed, out);
                 }
             }
             _ => {}
@@ -262,7 +273,14 @@ impl Instance {
 
     /// Walk one parsed document or streamed event.
     fn event(&self, v: &Value, dir: Direction, out: &mut Vec<ModFinding>) {
-        self.walk(v, dir, 0, is_start_event(v), out);
+        // Start events are a model-stream shape; at send a caller could add a `type` member to relax the check.
+        self.walk(
+            v,
+            dir,
+            0,
+            dir == Direction::Output && is_start_event(v),
+            out,
+        );
     }
 }
 
@@ -502,5 +520,43 @@ mod tests {
             .unwrap()
             .insert("unknown_tool".to_owned(), json!("block"));
         assert!(inst(p).is_err());
+    }
+
+    #[test]
+    fn send_body_cannot_turn_on_the_streamed_relaxation() {
+        let m = inst(params("allow")).unwrap();
+        // A caller adds a top-level start-event `type` (JSON-RPC servers ignore it).
+        let typed = json!({"jsonrpc": "2.0", "id": 1, "type": "content_block_start",
+            "method": "tools/call", "params": {"name": "get_weather", "arguments": {}}});
+        assert_eq!(run(&*m, Direction::Send, &typed), ["args-invalid"]);
+        let absent = json!({"jsonrpc": "2.0", "id": 1, "type": "response.output_item.added",
+            "method": "tools/call", "params": {"name": "get_weather"}});
+        assert_eq!(run(&*m, Direction::Send, &absent), ["args-invalid"]);
+        // Or wraps the request in a `delta` member.
+        let wrapped = json!({"delta": {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_weather", "arguments": "{\"ci"}}});
+        assert_eq!(run(&*m, Direction::Send, &wrapped), ["args-invalid"]);
+    }
+
+    #[test]
+    fn bedrock_converse_tool_use() {
+        let m = inst(params("allow")).unwrap();
+        let ok = json!({"output": {"message": {"role": "assistant", "content": [
+            {"toolUse": {"toolUseId": "t", "name": "get_weather", "input": {"city": "Baku"}}}]}}});
+        assert!(run(&*m, Direction::Output, &ok).is_empty());
+        let bad = json!({"output": {"message": {"role": "assistant", "content": [
+            {"toolUse": {"toolUseId": "t", "name": "get_weather", "input": {}}}]}}});
+        assert_eq!(run(&*m, Direction::Output, &bad), ["args-invalid"]);
+        let block = inst(params("block")).unwrap();
+        let unknown = json!({"output": {"message": {"content": [
+            {"toolUse": {"toolUseId": "t", "name": "rm_rf", "input": {}}}]}}});
+        assert_eq!(run(&*block, Direction::Output, &unknown), ["unknown-tool"]);
+        // A streamed contentBlockStart names the call before its input: only the name is checked.
+        let start = json!({"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t",
+            "name": "get_weather"}}, "contentBlockIndex": 1}});
+        assert!(run(&*m, Direction::Output, &start).is_empty());
+        let start = json!({"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t",
+            "name": "rm_rf"}}, "contentBlockIndex": 1}});
+        assert_eq!(run(&*block, Direction::Output, &start), ["unknown-tool"]);
     }
 }

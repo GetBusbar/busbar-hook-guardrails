@@ -6,13 +6,15 @@
 //! Variations matched (the canary and the text are both reduced the same way before matching):
 //! * case: Unicode lowercase folding (the text has already been NFKC-normalised by the engine, and the
 //!   canaries are NFKC-normalised here);
-//! * accents: both sides are canonically decomposed, so a composed and a decomposed accent agree;
+//! * accents: both sides are canonically decomposed and their combining marks put in canonical order, so a
+//!   composed and a decomposed accent agree, whatever order the marks were written in;
 //! * whitespace: every whitespace character (ASCII, line breaks, Unicode spaces) is ignored, so a canary split
 //!   by spaces, tabs or newlines still matches, and a canary configured with spaces matches without them.
 //!
 //! Not matched: encodings (base64, hex, ROT13), translations, inserted punctuation or letters.
 
 use aho_corasick::{AhoCorasick, MatchKind};
+use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::UnicodeNormalization;
 
 use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
@@ -28,38 +30,67 @@ struct Canary {
     ac: AhoCorasick,
 }
 
-/// Reduce text: lowercase, canonically decomposed (so composed and decomposed accents agree), whitespace
-/// dropped. Invalid bytes (a character cut at the window edge) are kept as they are, so the valid text around
-/// them is still reduced with Unicode rules. With `map`, records per reduced byte the original (start, end)
-/// byte range of the character it came from.
+/// Write the pending cluster (a starter and the combining marks after it) in canonical order: the marks are
+/// stably sorted by combining class, so canonically equivalent spellings agree whatever order the marks were
+/// written in. Every byte maps to the source range of the whole cluster.
+fn flush(
+    cluster: &mut Vec<char>,
+    span: (usize, usize),
+    out: &mut Vec<u8>,
+    mut map: Option<&mut Vec<(usize, usize)>>,
+) {
+    // A starter has class 0, so a stable sort keeps it first.
+    cluster.sort_by_key(|&c| canonical_combining_class(c));
+    let mut buf = [0u8; 4];
+    for &c in cluster.iter() {
+        for &b in c.encode_utf8(&mut buf).as_bytes() {
+            out.push(b);
+            if let Some(m) = map.as_deref_mut() {
+                m.push(span);
+            }
+        }
+    }
+    cluster.clear();
+}
+
+/// Reduce text: lowercase, canonically decomposed and reordered (so composed and decomposed accents agree, in
+/// any mark order), whitespace dropped. Invalid bytes (a character cut at the window edge) are kept as they
+/// are, so the valid text around them is still reduced with Unicode rules. With `map`, records per reduced
+/// byte the original (start, end) byte range it came from (for combining marks, their whole cluster).
 fn reduce(text: &[u8], mut map: Option<&mut Vec<(usize, usize)>>) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
-    let mut buf = [0u8; 4];
+    let mut cluster: Vec<char> = Vec::new();
+    let mut span = (0usize, 0usize);
     let mut src = 0usize;
     for chunk in text.utf8_chunks() {
         for c in chunk.valid().chars() {
             let end = src + c.len_utf8();
-            if c.is_ascii() {
+            if c.is_ascii() || c.is_whitespace() {
+                flush(&mut cluster, span, &mut out, map.as_deref_mut());
                 if !c.is_whitespace() {
                     out.push(c.to_ascii_lowercase() as u8);
                     if let Some(m) = map.as_deref_mut() {
                         m.push((src, end));
                     }
                 }
-            } else if !c.is_whitespace() {
+            } else {
                 for lc in c.to_lowercase() {
                     for d in std::iter::once(lc).nfd() {
-                        for &b in d.encode_utf8(&mut buf).as_bytes() {
-                            out.push(b);
-                            if let Some(m) = map.as_deref_mut() {
-                                m.push((src, end));
-                            }
+                        if canonical_combining_class(d) == 0 {
+                            flush(&mut cluster, span, &mut out, map.as_deref_mut());
+                            span = (src, end);
+                        } else if cluster.is_empty() {
+                            span = (src, end);
+                        } else {
+                            span.1 = end;
                         }
+                        cluster.push(d);
                     }
                 }
             }
             src = end;
         }
+        flush(&mut cluster, span, &mut out, map.as_deref_mut());
         for &b in chunk.invalid() {
             out.push(b);
             if let Some(m) = map.as_deref_mut() {
@@ -192,6 +223,30 @@ mod tests {
         let end = composed.len() - 2;
         assert_eq!(
             found("cafe\u{301}-secret-42", composed.as_bytes()),
+            vec![(2, end)]
+        );
+    }
+
+    #[test]
+    fn combining_marks_in_any_order_agree() {
+        // U+1EC7 decomposes to e U+0323 U+0302; e-circumflex then U+0323 is the same text with its marks
+        // written in the other order.
+        let text = "x ph\u{EA}\u{323}-secret-01 y";
+        let end = text.len() - 2;
+        assert_eq!(
+            found("ph\u{1EC7}-secret-01", text.as_bytes()),
+            vec![(2, end)]
+        );
+        let text = "x phe\u{302}\u{323}-secret-01 y";
+        let end = text.len() - 2;
+        assert_eq!(
+            found("ph\u{1EC7}-secret-01", text.as_bytes()),
+            vec![(2, end)]
+        );
+        let text = "x ph\u{1EC7}-secret-01 y";
+        let end = text.len() - 2;
+        assert_eq!(
+            found("ph\u{EA}\u{323}-secret-01", text.as_bytes()),
             vec![(2, end)]
         );
     }
