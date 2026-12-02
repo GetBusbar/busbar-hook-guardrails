@@ -433,7 +433,8 @@ mod tests {
     fn r1_url_cut_mid_character_is_examined() {
         // The 4096-byte cut falls inside a two-byte character.
         let mut t = format!("{EXFIL}&z=");
-        t.push_str(&"a".repeat(MAX_URL - 1 - t.len()));
+        // Non-hex, low-entropy padding, so the URL is reported for its `d` value alone.
+        t.push_str(&"z".repeat(MAX_URL - 1 - t.len()));
         t.push('é');
         t.push_str("tail");
         let f = run(t.as_bytes());

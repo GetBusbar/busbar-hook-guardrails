@@ -839,6 +839,20 @@ mod tests {
     }
 
     #[test]
+    fn r1rev_many_urls_in_one_run_take_linear_time() {
+        // 200 000 `://` in one 1.4 MB run. Walking (and parsing) up to 4 KiB per `://`, or looking each bare
+        // token up in every covered range, takes minutes; one walk of the run takes about a second.
+        let i = inst(&["evil.com"], &[]);
+        let mut t = "http://".repeat(200_000);
+        t.push_str("evil.com/x");
+        let started = std::time::Instant::now();
+        let f = run(&i, t.as_bytes());
+        let took = started.elapsed();
+        assert_eq!(f, vec![denied("http://evil.com/x")]);
+        assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    }
+
+    #[test]
     fn r1_code_file_names_are_not_domains() {
         let i = inst(&[], &["example.com"]);
         assert!(run(&i, b"edit main.cc, link libfoo.so, run a.ml, b.mm and c.pm").is_empty());
