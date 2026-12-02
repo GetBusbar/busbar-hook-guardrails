@@ -34,8 +34,19 @@ pub struct Edit {
 pub struct Edits {
     /// Raw edits.
     pub raw: Vec<Edit>,
-    /// Base64 segment edits: (stream, seg) → decoded `(start, end, replacement)` relative to the segment.
-    pub b64: BTreeMap<(u32, u32), Vec<(usize, usize, Vec<u8>)>>,
+    /// Base64 segment edits: (stream, seg) → its edits.
+    pub b64: BTreeMap<(u32, u32), Vec<B64Edit>>,
+}
+
+/// One base64 segment edit: decoded `(start, end, replacement)` relative to the segment.
+pub type B64Edit = (usize, usize, Vec<u8>);
+
+/// A partial mask's plan for one range: byte-exact character spans in the decoded text, which are kept, and
+/// the fill for the rest.
+struct PartialPlan {
+    spans: Vec<(usize, usize)>,
+    kept: Vec<bool>,
+    fill: char,
 }
 
 impl Edits {
@@ -69,11 +80,20 @@ pub fn add(
 ) -> bool {
     let pieces = st.raw_pieces(ds, de);
     // Partial masks: which decoded characters are kept.
-    let keep: Option<(Vec<(usize, usize)>, Vec<bool>, char)> = match op {
+    let keep = match op {
         Op::Mask(m) => m.partial.map(|p| {
-            let mut spans = Vec::new();
-            for (o, c) in String::from_utf8_lossy(&st.text[ds..de]).char_indices() {
-                spans.push((ds + o, ds + o + c.len_utf8(), c));
+            // Spans in real byte offsets: each valid character at its UTF-8 length, each invalid byte alone.
+            let mut spans: Vec<(usize, usize, char)> = Vec::new();
+            let mut o = ds;
+            for chunk in st.text[ds..de].utf8_chunks() {
+                for c in chunk.valid().chars() {
+                    spans.push((o, o + c.len_utf8(), c));
+                    o += c.len_utf8();
+                }
+                for _ in chunk.invalid() {
+                    spans.push((o, o + 1, char::REPLACEMENT_CHARACTER));
+                    o += 1;
+                }
             }
             let n = spans.len();
             let kept = spans
@@ -81,11 +101,11 @@ pub fn add(
                 .enumerate()
                 .map(|(k, &(_, _, c))| n - k <= p.keep_last || c == ' ' || c == '-')
                 .collect();
-            (
-                spans.into_iter().map(|(s, e, _)| (s, e)).collect(),
+            PartialPlan {
+                spans: spans.into_iter().map(|(s, e, _)| (s, e)).collect(),
                 kept,
-                p.fill,
-            )
+                fill: p.fill,
+            }
         }),
         Op::Strip => None,
     };
@@ -110,22 +130,27 @@ pub fn add(
                     m.placeholder.as_bytes().to_vec()
                 }
             }
-            (Op::Mask(_), Some((spans, kept, fill))) => {
+            (Op::Mask(_), Some(plan)) => {
                 let mut out = Vec::new();
-                for (k, &(cs, ce)) in spans.iter().enumerate() {
-                    if ce <= ps || cs >= pe {
-                        continue;
+                // The characters this piece touches (spans are in order).
+                let first = plan.spans.partition_point(|&(_, ce)| ce <= ps);
+                for (k, &(cs, ce)) in plan.spans.iter().enumerate().skip(first) {
+                    if cs >= pe {
+                        break;
                     }
-                    if kept[k] {
+                    // A character whose bytes are split across two segments is copied part by part, and
+                    // filled once, in the piece where it starts.
+                    let (s, e) = (cs.max(ps), ce.min(pe));
+                    if plan.kept[k] {
                         if b64 {
-                            out.extend_from_slice(&st.text[cs..ce]);
+                            out.extend_from_slice(&st.text[s..e]);
                         } else {
-                            let r0 = seg.raw_at((cs - seg.dec_start as usize) as u32) as usize;
-                            let r1 = seg.raw_at((ce - seg.dec_start as usize) as u32) as usize;
+                            let r0 = seg.raw_at((s - seg.dec_start as usize) as u32) as usize;
+                            let r1 = seg.raw_at((e - seg.dec_start as usize) as u32) as usize;
                             out.extend_from_slice(&buf[r0..r1]);
                         }
-                    } else {
-                        out.extend_from_slice(fill.encode_utf8(&mut fbuf).as_bytes());
+                    } else if cs >= ps {
+                        out.extend_from_slice(plan.fill.encode_utf8(&mut fbuf).as_bytes());
                     }
                 }
                 out
@@ -197,4 +222,59 @@ pub fn splice(buf: &[u8], from: usize, list: Vec<Edit>) -> Vec<u8> {
 /// Apply edits to `buf`, producing x′ for the content part `buf[from..]`.
 pub fn apply(buf: &[u8], from: usize, edits: Edits, streams: &[Stream]) -> Vec<u8> {
     splice(buf, from, collect(from, edits, streams))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::def::PartialMask;
+    use crate::types::SpanKind;
+
+    fn partial(keep_last: usize) -> MaskDef {
+        MaskDef {
+            placeholder: "[X]".to_owned(),
+            partial: Some(PartialMask {
+                keep_last,
+                fill: '*',
+            }),
+        }
+    }
+
+    #[test]
+    fn partial_mask_over_a_character_split_across_segments() {
+        // `12１34`: the fullwidth `１` (EF BC 91) has its first byte in one JSON string, the rest in the next.
+        let buf = b"12\xEF\xBC\x9134";
+        let mut st = Stream::new(SpanKind::Assistant, true, false);
+        st.push(0, 3, Enc::Json, &buf[0..3], None);
+        st.push(3, 4, Enc::Json, &buf[3..7], None);
+        let m = partial(3);
+        let mut edits = Edits::default();
+        assert!(add(&mut edits, buf, &st, 0, 0, 7, Op::Mask(&m), 0));
+        let out = apply(buf, 0, edits, std::slice::from_ref(&st));
+        assert_eq!(out, b"**\xEF\xBC\x9134".to_vec());
+    }
+
+    #[test]
+    fn partial_mask_over_invalid_utf8_uses_byte_offsets() {
+        let buf = b"ab\xFF12";
+        let mut st = Stream::new(SpanKind::Assistant, true, false);
+        st.push(0, 5, Enc::Json, &buf[..], None);
+        let m = partial(2);
+        let mut edits = Edits::default();
+        assert!(add(&mut edits, buf, &st, 0, 0, 5, Op::Mask(&m), 0));
+        let out = apply(buf, 0, edits, std::slice::from_ref(&st));
+        assert_eq!(out, b"***12".to_vec());
+    }
+
+    #[test]
+    fn base64_segment_starting_in_released_context_is_not_editable() {
+        let buf = b"0123456789aGVsbG8gd29ybGQ=";
+        let mut st = Stream::new(SpanKind::Assistant, true, false);
+        st.push(10, 16, Enc::Base64, b"hello world", None);
+        let m = MaskDef::default();
+        let mut edits = Edits::default();
+        // The finding is after the segment's first byte; the segment starts before `editable_from`.
+        assert!(!add(&mut edits, buf, &st, 0, 6, 11, Op::Mask(&m), 12));
+        assert!(edits.is_empty());
+    }
 }

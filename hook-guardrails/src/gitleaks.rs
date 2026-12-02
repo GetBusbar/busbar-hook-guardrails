@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Gitleaks rules (MIT, v8.30.1), generated at build time from the vendored config (W0g), as variants of
-//! `secrets.gitleaks`. Each rule is a variant `secrets.gitleaks/<rule id>` in one or more curated families
-//! (`@cloud`, `@vcs`, `@payment`…), so `secrets.gitleaks/aws-*` and `@cloud` keys work.
+//! `secrets.gitleaks`. Each rule is a variant `secrets.gitleaks/<rule id>` in one curated family (`@cloud`,
+//! `@scm`, `@payments`…), so `secrets.gitleaks/aws-*` and `secrets.gitleaks/@cloud` keys work.
 
 use crate::def::{AllowlistDef, Class, Condition, ConfidenceDef, RegexTarget, VariantDef};
 use crate::types::Action;

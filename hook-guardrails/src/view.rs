@@ -59,6 +59,10 @@ impl Seg {
     }
 }
 
+/// The part of one segment a decoded range covers: `(seg index, raw start, raw end, dec start, dec end)`, the
+/// decoded offsets relative to the segment.
+pub type RawPiece = (usize, u32, u32, u32, u32);
+
 /// One logical piece of text.
 #[derive(Clone, Debug)]
 pub struct Stream {
@@ -136,7 +140,17 @@ impl Stream {
     pub fn to_decoded(&self, start: usize, end: usize) -> (usize, usize) {
         match &self.norm {
             None => (start, end),
-            Some(n) => (n.back[start] as usize, n.back[end] as usize),
+            Some(n) => {
+                // An end inside one source character's expansion (the `1` of `⑩` → `10`) covers the whole
+                // character, so the character is not left half outside the range.
+                let mut e = end;
+                if end > start {
+                    while e < n.text.len() && n.back[e] == n.back[end - 1] {
+                        e += 1;
+                    }
+                }
+                (n.back[start] as usize, n.back[e] as usize)
+            }
         }
     }
 
@@ -149,18 +163,26 @@ impl Stream {
         self.norm = Some(build_norm(&self.text));
     }
 
-    /// The raw pieces a decoded range covers: `(seg index, raw start, raw end, dec start, dec end)`.
-    pub fn raw_pieces(&self, ds: usize, de: usize) -> SmallVec<[(usize, u32, u32, u32, u32); 4]> {
+    /// The raw pieces a decoded range covers. A base64 piece starts at its segment's raw start: the whole
+    /// segment is re-encoded, so it is editable only when all of it is.
+    pub fn raw_pieces(&self, ds: usize, de: usize) -> SmallVec<[RawPiece; 4]> {
         let mut out = SmallVec::new();
         let (ds, de) = (ds as u32, de as u32);
-        for (i, s) in self.segs.iter().enumerate() {
-            let s_end = s.dec_start + s.dec_len;
-            if s_end <= ds || s.dec_start >= de {
-                continue;
+        // Segments are in decoded order: skip those ending at or before `ds` without a scan.
+        let first = self.segs.partition_point(|s| s.dec_start + s.dec_len <= ds);
+        for (i, s) in self.segs.iter().enumerate().skip(first) {
+            if s.dec_start >= de {
+                break;
             }
+            let s_end = s.dec_start + s.dec_len;
             let a = ds.max(s.dec_start) - s.dec_start;
             let b = de.min(s_end) - s.dec_start;
-            out.push((i, s.raw_at(a), s.raw_at(b), a, b));
+            let rs = if s.enc == Enc::Base64 {
+                s.raw_start
+            } else {
+                s.raw_at(a)
+            };
+            out.push((i, rs, s.raw_at(b), a, b));
         }
         out
     }
@@ -173,18 +195,25 @@ fn is_default_ignorable(c: char) -> bool {
         | 0xFEFF | 0xFFA0 | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
 }
 
-/// Zero code points of the decimal digit blocks folded to ASCII (fullwidth is handled by NFKC).
+/// Zero code points of the decimal digit (Nd) blocks folded to ASCII, ascending (fullwidth is handled by
+/// NFKC). Includes the supplementary-plane blocks NFKC leaves alone (Osmanya, Brahmi, Adlam…).
 const DIGIT_ZEROS: &[u32] = &[
     0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66,
     0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90,
     0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0,
-    0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6,
+    0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0,
+    0x11650, 0x116C0, 0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50, 0x11D50,
+    0x11DA0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1D7CE, 0x1D7D8, 0x1D7E2,
+    0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E5F1, 0x1E950,
 ];
 
 fn fold_digit(c: char) -> char {
     let u = c as u32;
+    if u < DIGIT_ZEROS[0] {
+        return c;
+    }
     for &z in DIGIT_ZEROS {
-        if u >= z && u <= z + 9 {
+        if (z..=z + 9).contains(&u) {
             return char::from(b'0' + (u - z) as u8);
         }
     }
@@ -199,6 +228,13 @@ fn build_norm(text: &[u8]) -> Norm {
     let mut buf = [0u8; 4];
     for chunk in text.utf8_chunks() {
         for c in chunk.valid().chars() {
+            if c.is_ascii() {
+                // NFKC-stable, not ignorable, not a folded digit: copied as is.
+                out.push(c as u8);
+                back.push(src as u32);
+                src += 1;
+                continue;
+            }
             let clen = c.len_utf8();
             if !is_default_ignorable(c) {
                 for n in std::iter::once(c).nfkc() {
@@ -220,4 +256,52 @@ fn build_norm(text: &[u8]) -> Norm {
     }
     back.push(src as u32);
     Norm { text: out, back }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(t: &str) -> Stream {
+        let mut st = Stream::new(SpanKind::User, true, false);
+        st.push(0, t.len(), Enc::Raw, t.as_bytes(), None);
+        st.normalise();
+        st
+    }
+
+    #[test]
+    fn supplementary_plane_digits_fold_to_ascii() {
+        // Adlam 1, 2; Brahmi 3; Osmanya 4; Wancho 5.
+        let st = stream("\u{1E951}\u{1E952}\u{11069}\u{104A4}\u{1E2F5}");
+        assert_eq!(st.scan_text(), (b"12345".as_slice(), true));
+    }
+
+    #[test]
+    fn end_inside_an_expansion_covers_the_whole_character() {
+        // U+2469 (circled ten, 3 bytes) normalises to `10`.
+        let st = stream("x\u{2469}y");
+        assert_eq!(st.scan_text(), (b"x10y".as_slice(), true));
+        assert_eq!(st.to_decoded(1, 2), (1, 4));
+        assert_eq!(st.to_decoded(0, 3), (0, 4));
+        assert_eq!(st.to_decoded(1, 3), (1, 4));
+        assert_eq!(st.to_decoded(0, 1), (0, 1));
+    }
+
+    #[test]
+    fn base64_piece_starts_at_the_segment_start() {
+        let mut st = Stream::new(SpanKind::User, true, false);
+        st.push(10, 12, Enc::Base64, b"hello wo", None);
+        let p = st.raw_pieces(2, 4);
+        assert_eq!(p.as_slice(), &[(0, 10, 22, 2, 4)]);
+    }
+
+    #[test]
+    fn raw_pieces_skip_segments_outside_the_range() {
+        let mut st = Stream::new(SpanKind::User, true, false);
+        st.push(0, 3, Enc::Raw, b"abc", None);
+        st.push(5, 3, Enc::Raw, b"def", None);
+        st.push(10, 3, Enc::Raw, b"ghi", None);
+        let p = st.raw_pieces(4, 7);
+        assert_eq!(p.as_slice(), &[(1, 6, 8, 1, 3), (2, 10, 11, 0, 1)]);
+    }
 }

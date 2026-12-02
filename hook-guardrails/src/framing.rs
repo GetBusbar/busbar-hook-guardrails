@@ -7,7 +7,7 @@
 //! window's release ended, often mid-event. To parse it structurally, the start of the current event is
 //! taken from `PRIOR_TAIL` and prepended as read-only context (`prefix_len`):
 //!
-//! * **SSE** (`text/event-stream`): from the last blank line in the tail.
+//! * **SSE** (`text/event-stream`): from the last blank line in the tail (LF or CRLF line ends).
 //! * **JSON-array streams** (Gemini `streamGenerateContent` without `alt=sse`): from the last element
 //!   boundary (`}` `,` `{`) in the tail; the Gemini adapter accepts a buffer starting at that `,`.
 //! * **AWS event streams** (`application/vnd.amazon.eventstream`): the whole tail, because a frame start
@@ -60,12 +60,20 @@ impl Framing {
     /// Where, in `tail`, the context to prepend starts.
     pub fn resync_point(self, tail: &[u8]) -> usize {
         match self {
-            Framing::Sse => memchr::memmem::rfind(tail, b"\n\n").map_or(tail.len(), |i| i + 2),
+            Framing::Sse => sse_boundary(tail).unwrap_or(tail.len()),
             Framing::JsonArray => array_boundary(tail).unwrap_or(tail.len()),
             Framing::EventStream => 0,
             Framing::Document => tail.len(),
         }
     }
+}
+
+/// The end of the last blank line in an SSE tail: a line end followed by an empty line, with LF or CRLF line
+/// ends (`\n\n`, and `\n\r\n`, which also covers `\r\n\r\n`).
+fn sse_boundary(tail: &[u8]) -> Option<usize> {
+    let lf = memchr::memmem::rfind(tail, b"\n\n").map(|i| i + 2);
+    let crlf = memchr::memmem::rfind(tail, b"\n\r\n").map(|i| i + 3);
+    lf.max(crlf)
 }
 
 /// The offset of the last top-level element separator in a JSON-array stream tail: a `,` preceded (after
@@ -248,5 +256,15 @@ mod tests {
     fn array_boundary_found() {
         let t = b"[{\"a\":1}\n,\r\n{\"b\":";
         assert_eq!(Framing::JsonArray.resync_point(t), 9);
+    }
+
+    #[test]
+    fn sse_resync_on_crlf_and_lf() {
+        let crlf = b"data: {}\r\n\r\ndata: {\"a\":\"x";
+        assert_eq!(Framing::Sse.resync_point(crlf), 12);
+        let lf = b"data: {}\n\ndata: {\"a\":\"x";
+        assert_eq!(Framing::Sse.resync_point(lf), 10);
+        let none = b"data: {\"a\":\"x";
+        assert_eq!(Framing::Sse.resync_point(none), none.len());
     }
 }
