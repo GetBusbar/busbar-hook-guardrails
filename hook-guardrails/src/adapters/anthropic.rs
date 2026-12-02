@@ -49,6 +49,8 @@ struct Block {
     media_type: Vec<u8>,
     source_type: Vec<u8>,
     texts: Vec<(Field, JStr)>,
+    /// Image blocks in a custom-content document's `source.content` list: unscreened, so opaque.
+    images: u32,
     /// Blocks nested in this block's `content` list that carry their own source (`document`, `image`), in order.
     nested: Vec<Block>,
 }
@@ -150,11 +152,12 @@ impl<'a> Visitor<'a> for Body<'a> {
                 }
                 // Tool results: string or block-list content (`tool_result`, `mcp_tool_result`, `search_result`,
                 // and blocks nested one level, such as a `search_result` inside a `tool_result`); code
-                // execution output; a text editor view.
+                // execution output; a text editor view, and a text editor replace's diff `lines`.
                 [Key(b"content")]
                 | [Key(b"content"), Index(_), Key(b"text")]
                 | [Key(b"content"), Index(_), Key(b"content"), Index(_), Key(b"text")]
-                | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
+                | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")]
+                | [Key(b"content"), Key(b"lines"), Index(_)] => {
                     b.texts.push((Field::ToolResultText, s))
                 }
                 // A block nested in a tool result's content list with its own source (`document`, `image`).
@@ -174,6 +177,11 @@ impl<'a> Visitor<'a> for Body<'a> {
                 | [Key(b"content"), Index(n), Key(b"source"), Key(b"content"), Index(_), Key(b"text")] => {
                     b.nested_at(*n).texts.push((Field::Text, s))
                 }
+                [Key(b"content"), Index(n), Key(b"source"), Key(b"content"), Index(_), Key(b"type")] => {
+                    if &value(self.buf, s)[..] == b"image" {
+                        b.nested_at(*n).images += 1;
+                    }
+                }
                 // `document` (and a `web_fetch_tool_result`'s fetched document) source.
                 [Key(b"source"), Key(b"type")]
                 | [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"type")] => {
@@ -191,6 +199,12 @@ impl<'a> Visitor<'a> for Body<'a> {
                 [Key(b"source"), Key(b"content")]
                 | [Key(b"source"), Key(b"content"), Index(_), Key(b"text")] => {
                     b.texts.push((Field::Text, s))
+                }
+                // ... and its image blocks, which can't be screened.
+                [Key(b"source"), Key(b"content"), Index(_), Key(b"type")] => {
+                    if &value(self.buf, s)[..] == b"image" {
+                        b.images += 1;
+                    }
                 }
                 [Key(b"input"), ..] => b.texts.push((Field::InputString, s)),
                 _ => {}
@@ -244,12 +258,15 @@ fn push_untyped(out: &mut Parsed, buf: &[u8], b: &Block, kind: SpanKind, new: bo
             _ => push_single(out, buf, s, kind, new, false),
         }
     }
+    out.opaque_parts += b.images;
     push_nested(out, buf, b, new);
 }
 
 /// A document by reference (`source.type` `url` or `file`) with no inline data: the model reads a file that
-/// is not in the body, so it is an opaque part, like an image by URL.
+/// is not in the body, so it is an opaque part, like an image by URL. Each image in a custom-content
+/// document's `source.content` is an opaque part too.
 fn push_by_reference(out: &mut Parsed, b: &Block) {
+    out.opaque_parts += b.images;
     if matches!(b.source_type.as_slice(), b"url" | b"file")
         && !b.texts.iter().any(|&(f, _)| f == Field::Data)
     {
@@ -373,8 +390,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             | b"code_execution_tool_result"
             | b"bash_code_execution_tool_result"
             | b"text_editor_code_execution_tool_result" => {
+                // A `search_result`'s `title` is read with its content, as when it is nested in a tool result.
                 for &(f, s) in &b.texts {
-                    if f == Field::ToolResultText {
+                    if matches!(f, Field::ToolResultText | Field::Meta) {
                         push_single(out, buf, s, SpanKind::ToolResult, new, false);
                     }
                 }
@@ -435,6 +453,9 @@ struct Ev<'b> {
     deltas: Vec<(u32, SpanKind, bool, JStr)>,
     /// Strings in a `content_block_start` block's `input`.
     calls: Vec<JStr>,
+    /// Block strings in a `message_start` message's `content` (SDKs keep it in the accumulated message):
+    /// `(kind, signed, string)`.
+    initial: Vec<(SpanKind, bool, JStr)>,
     /// A server tool result that arrives whole in `content_block_start` (`mcp_tool_result`, code execution,
     /// a fetched document).
     block: Block,
@@ -480,6 +501,15 @@ impl<'a> Visitor<'a> for Ev<'_> {
             self.cited.push(s);
             return;
         }
+        if path_starts(p, &["message", "content", "*"]) && index_at(p, 2).is_some() {
+            match &p[3..] {
+                [Key(b"text")] => self.initial.push((SpanKind::Assistant, false, s)),
+                [Key(b"thinking")] => self.initial.push((SpanKind::Reasoning, true, s)),
+                [Key(b"input"), ..] => self.initial.push((SpanKind::ToolCall, false, s)),
+                _ => {}
+            }
+            return;
+        }
         if !path_starts(p, &["content_block"]) {
             return;
         }
@@ -494,7 +524,8 @@ impl<'a> Visitor<'a> for Ev<'_> {
             [Key(b"input"), ..] => self.calls.push(s),
             [Key(b"content")]
             | [Key(b"content"), Index(_), Key(b"text")]
-            | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
+            | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")]
+            | [Key(b"content"), Key(b"lines"), Index(_)] => {
                 b.texts.push((Field::ToolResultText, s))
             }
             // A search result's title (`web_search_result`) is web text the model reads.
@@ -525,6 +556,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             cited: Vec::new(),
             deltas: Vec::new(),
             calls: Vec::new(),
+            initial: Vec::new(),
             block: Block::default(),
         };
         // An event that is not JSON (or carries several `data:` lines, or a second document after the first)
@@ -547,6 +579,9 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         }
         for &s in &v.calls {
             push_single(out, buf, s, SpanKind::ToolCall, true, false);
+        }
+        for &(kind, signed, s) in &v.initial {
+            push_single(out, buf, s, kind, true, signed);
         }
         for &(f, s) in &v.block.texts {
             match f {
