@@ -83,6 +83,29 @@ cases:
     text: "请联系 bob@example.com。"
     expect:
       - { variant: email, match: "bob@example.com" }
+  - name: chinese text glued to the address is not part of the TLD
+    text: "请联系alice@example.com获取报价"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+  - name: thai text glued to the address is not part of the TLD
+    text: "ติดต่อ alice@example.comครับ"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+  - name: ideographic comma then a dotted word does not swallow the address
+    text: "alice@example.com、a.bc"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+  - name: ideographic full stop then a dotted word does not swallow the address
+    text: "请联系bob@example.com。www.example.org"
+    expect:
+      - { variant: email, match: "bob@example.com" }
+  - name: local-only TLD glued to chinese text
+    text: "bob@corp.local你好"
+    expect: []
+  - name: unicode label longer than 63 bytes but not 63 characters
+    text: "mail user@дддддддддддддддддддддддддддддддддд.com now"
+    expect:
+      - { variant: email, match: "user@дддддддддддддддддддддддддддддддддд.com" }
   - name: tool arguments are not scanned by default
     kind: tool_args
     text: "to alice@example.com"

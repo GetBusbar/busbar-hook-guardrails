@@ -33,4 +33,6 @@ guarantee: >
   alone, so it works on streamed output: it blocks at output (part of the key may already be released) and
   only logs at send, where documentation and fixtures often contain headers. It is protected: broader keys may
   only strengthen it. Keys without a BEGIN line, keys with altered or split-up headers, and keys in
-  non-text encodings are not detected. A key longer than 16 KiB is caught by the header variant only.
+  non-text encodings are not detected. A key longer than 16 KiB, and a block whose body holds a non-ASCII
+  character (for example a UTF-8 armor Comment header), are caught by the header variant only, so at send
+  they are logged, not blocked.

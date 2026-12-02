@@ -14,6 +14,7 @@ does_not_cover:
   - "Provider identifiers (NPI, DEA) are deliberately excluded."
   - "Tool calls and tool arguments."
   - "Gemini output after a thought part (counted, not masked)."
+  - "Strict masking of streamed answers needs whole mode."
 rules:
   pii.us-ssn/ssn: { action: mask }
   pii.us-ssn/ssn-bare: { action: mask }
