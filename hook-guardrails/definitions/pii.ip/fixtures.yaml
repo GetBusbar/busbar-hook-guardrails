@@ -44,6 +44,14 @@ cases:
     text: "fe80::1ff:fe23:4567:890a is local"
     expect:
       - { variant: ipv6, match: "fe80::1ff:fe23:4567:890a" }
+  - name: ipv6 with seven groups and a trailing double colon
+    text: "client ip 1:2:3:4:5:6:7:: connected"
+    expect:
+      - { variant: ipv6, match: "1:2:3:4:5:6:7::" }
+  - name: ipv6 with a leading double colon and seven groups
+    text: "client ip ::2:3:4:5:6:7:8 connected"
+    expect:
+      - { variant: ipv6, match: "::2:3:4:5:6:7:8" }
   - name: version with v prefix
     text: "released v1.2.3.4 today"
     expect: []

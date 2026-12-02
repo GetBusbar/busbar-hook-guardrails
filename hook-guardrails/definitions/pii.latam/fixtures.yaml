@@ -151,8 +151,11 @@ cases:
   - name: rfc impossible date
     text: "RFC GODE561331GR8"
     expect: []
-  - name: rfc generic foreign placeholder has no valid check digit
+  - name: rfc generic general-public placeholder is not reported
     text: "RFC XAXX010101000"
+    expect: []
+  - name: rfc generic foreign placeholder is not reported although its check digit verifies
+    text: "RFC: XEXX010101000"
     expect: []
   - name: rfc too short
     text: "RFC GODE561231G"
