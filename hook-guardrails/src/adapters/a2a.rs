@@ -80,13 +80,16 @@ type HKey = (u32, u32, Slot, u32);
 struct Part<'b> {
     holder: HKey,
     idx: u32,
-    disc: Option<Cow<'b, [u8]>>,
+    /// Every `kind`/`type` value, duplicates included: the part is read as each of them, so a second `kind` (or a
+    /// `type` beside `kind`) can't switch off screening of what a keep-first receiver reads.
+    disc: Vec<Cow<'b, [u8]>>,
     /// Every `text` value: a duplicate key is screened too, whichever copy the receiver keeps.
     text: Vec<JStr>,
     data: Vec<JStr>,
     /// Every `bytes`/`raw` value, for the same reason.
     bytes: Vec<JStr>,
-    media: Option<Cow<'b, [u8]>>,
+    /// Any `mimeType`/`mediaType` copy is `text/*` (a duplicate can't turn decoding off).
+    text_media: bool,
     uri: bool,
 }
 
@@ -95,18 +98,18 @@ impl Part<'_> {
         Part {
             holder,
             idx,
-            disc: None,
+            disc: Vec::new(),
             text: Vec::new(),
             data: Vec::new(),
             bytes: Vec::new(),
-            media: None,
+            text_media: false,
             uri: false,
         }
     }
 
-    /// The part is of type `d`, or carries no discriminator (v1.0).
+    /// The part is of type `d` (by any of its discriminator copies), or carries no discriminator (v1.0).
     fn is(&self, d: &[u8]) -> bool {
-        self.disc.as_deref().is_none_or(|x| x == d)
+        self.disc.is_empty() || self.disc.iter().any(|x| &x[..] == d)
     }
 }
 
@@ -241,14 +244,14 @@ impl<'b> Visitor<'b> for Doc<'b> {
             [PathSeg::Key(b"parts"), PathSeg::Index(j), tail @ ..] => {
                 let part = self.part(key, *j);
                 match tail {
-                    [PathSeg::Key(b"kind" | b"type")] => part.disc = Some(value(buf, s)),
+                    [PathSeg::Key(b"kind" | b"type")] => part.disc.push(value(buf, s)),
                     [PathSeg::Key(b"text")] => part.text.push(s),
                     [PathSeg::Key(b"data"), ..] => part.data.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"bytes")]
                     | [PathSeg::Key(b"raw" | b"bytes")] => part.bytes.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"mimeType" | b"mediaType")]
                     | [PathSeg::Key(b"mimeType" | b"mediaType")] => {
-                        part.media = Some(value(buf, s))
+                        part.text_media |= is_text_media(&value(buf, s))
                     }
                     [PathSeg::Key(b"file"), PathSeg::Key(b"uri" | b"url")]
                     | [PathSeg::Key(b"url" | b"uri")] => part.uri = true,
@@ -350,7 +353,7 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
             }
         }
         if part.is(b"file") {
-            let text = part.media.as_deref().is_some_and(is_text_media);
+            let text = part.text_media;
             for &s in &part.bytes {
                 let mut st = Stream::new(kind, new, false);
                 if text && push_base64(&mut st, buf, s) {
