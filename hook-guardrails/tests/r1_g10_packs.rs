@@ -21,6 +21,7 @@ fn health_identifiers_masks_a_bare_ssn_next_to_its_label() {
             content_type: "application/json",
             path: "/v1/chat/completions",
             prior_tail: b"",
+            tail_at_start: false,
             release_len: None,
             is_final: true,
             deadline: None,

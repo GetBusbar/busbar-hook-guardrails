@@ -23,9 +23,13 @@
 //! before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window shows no thinking
 //! (`thoughtsTokenCount` absent or 0).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use super::{push_base64, push_json, push_single, sse_events, Adapter, Cx, ParseError, Parsed};
+use super::{
+    is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx,
+    ParseError, Parsed,
+};
 use crate::json::{self, index_at, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
@@ -44,10 +48,7 @@ impl Adapter for Gemini {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_request(buf, out),
-            Direction::Output if cx.is_sse(buf) => {
-                parse_sse(buf, cx, out);
-                Ok(())
-            }
+            Direction::Output if cx.is_sse(buf) => parse_sse(buf, cx, out),
             Direction::Output => {
                 let i = skip_ws(buf, 0);
                 match buf.get(i) {
@@ -184,7 +185,7 @@ struct Walk<'b> {
     parts: Vec<Part>,
     cur: Option<Part>,
     // Request.
-    roles: Vec<(u32, &'b [u8])>,
+    roles: Vec<(u32, Cow<'b, [u8]>)>,
     system_plain: Vec<JStr>,
     tool_desc: Vec<JStr>,
     logprobs: bool,
@@ -320,7 +321,7 @@ impl<'a> Visitor<'a> for Walk<'a> {
                     cur.nested_opaque += 1;
                 }
             } else if at(rest, &["inlineData", "mimeType"]) {
-                cur.mime = json::str_value(buf, s).to_vec();
+                cur.mime = value(buf, s).into_owned();
             } else if at(rest, &["inlineData", "data"]) {
                 cur.texts.push((Field::Data, s));
             } else if starts(rest, &["fileData"]) {
@@ -336,7 +337,7 @@ impl<'a> Visitor<'a> for Walk<'a> {
             Mode::Request => {
                 if at(p, &["contents", "*", "role"]) {
                     if let Some(i) = index_at(p, 1) {
-                        self.roles.push((i, json::str_value(self.buf, s)));
+                        self.roles.push((i, value(self.buf, s)));
                     }
                 } else if at(p, &["systemInstruction"]) || at(p, &["systemInstruction", "text"]) {
                     self.system_plain.push(s);
@@ -421,11 +422,7 @@ impl<'a> Visitor<'a> for Walk<'a> {
 /// Push one base64 `inlineData` part (`text/*` decoded, anything else opaque).
 fn push_data(out: &mut Parsed, buf: &[u8], part: &Part, s: JStr, kind: SpanKind, new: bool) {
     // Media types are case-insensitive (RFC 9110 §8.3.1).
-    if !part
-        .mime
-        .get(..5)
-        .is_some_and(|t| t.eq_ignore_ascii_case(b"text/"))
-    {
+    if !is_text_media(&part.mime) {
         out.opaque_parts += 1;
         return;
     }
@@ -479,12 +476,12 @@ fn role_kind(role: &[u8]) -> SpanKind {
 }
 
 /// The role of content `m` (`roles` is in walk order, so sorted by index: the first entry for `m`).
-fn role_of<'b>(roles: &[(u32, &'b [u8])], m: u32) -> &'b [u8] {
+fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> &'r [u8] {
     let i = roles.partition_point(|(j, _)| *j < m);
     roles
         .get(i)
         .filter(|(j, _)| *j == m)
-        .map_or(b"user".as_slice(), |(_, r)| *r)
+        .map_or(b"user".as_slice(), |(_, r)| &r[..])
 }
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
@@ -495,7 +492,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let last_model = w
         .roles
         .iter()
-        .filter(|(_, r)| matches!(*r, b"model" | b"assistant"))
+        .filter(|(_, r)| matches!(&r[..], b"model" | b"assistant"))
         .map(|(m, _)| *m)
         .max();
     let mut signed_msgs: Vec<u32> = w
@@ -517,6 +514,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             Owner::System => emit_part(out, buf, part, SpanKind::System, false, false),
             Owner::Msg(m) => {
                 let new = last_model.is_none_or(|a| m > a);
+                let from = out.streams.len();
                 emit_part(
                     out,
                     buf,
@@ -525,6 +523,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                     new,
                     signed_msgs.binary_search(&m).is_ok(),
                 );
+                tag_msg(out, from, Some(m));
             }
             Owner::Cand(_) => {}
         }
@@ -671,7 +670,7 @@ impl Joined {
     }
 }
 
-fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) {
+fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut j = Joined::default();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
@@ -679,14 +678,15 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) {
             continue;
         }
         let mut w = Walk::new(buf, Mode::Chunk);
-        // Walk within the full buffer so offsets are absolute; a malformed event is skipped.
-        if json::walk(&buf[..ev.data_end], ev.data_start, &mut w).is_err() {
-            continue;
-        }
+        // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is read
+        // as far as it goes; a malformed one can't be screened, so the body fails.
+        json::walk(&buf[..ev.data_end], ev.data_start, &mut w)
+            .map_err(|_| ParseError::Malformed("gemini stream event"))?;
         w.finish();
         j.chunk(out, buf, &w);
     }
     j.settle(out, cx);
+    Ok(())
 }
 
 /// The JSON-array stream (`streamGenerateContent` without `alt=sse`): `[{...},\r\n{...}` growing until `]`.
@@ -699,7 +699,15 @@ fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result
         while i < buf.len() && matches!(buf[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
             i += 1;
         }
-        if i >= buf.len() || buf[i] == b']' {
+        if i >= buf.len() {
+            break;
+        }
+        if buf[i] == b']' {
+            // The array's close ends the stream. Anything after it means the `]` closed an inner array (a
+            // resync that landed inside an element): the rest would go unscreened.
+            if skip_ws(buf, i + 1) < buf.len() {
+                return Err(ParseError::Malformed("gemini stream"));
+            }
             break;
         }
         if buf[i] != b'{' {
@@ -1071,5 +1079,42 @@ mod tests {
         );
         let mut out = Parsed::default();
         assert!(ADAPTER.parse(not_object.as_bytes(), &c, &mut out).is_err());
+    }
+
+    #[test]
+    fn r1_malformed_sse_event_fails_instead_of_being_skipped() {
+        let c = cx(Direction::Output, "text/event-stream", 0);
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"card 4111111111111111\"}]}}],\"x\":NaN}\n\n",
+        );
+        let mut out = Parsed::default();
+        assert!(ADAPTER.parse(body.as_bytes(), &c, &mut out).is_err());
+    }
+
+    #[test]
+    fn r1_inner_array_close_after_a_resync_fails_instead_of_ending_the_stream() {
+        // A resync point that landed on an inner `},{` (a part list): the inner array's `]` is not the end.
+        let c = cx(Direction::Output, "application/json", 0);
+        let body = concat!(
+            ",{\"text\":\"b\"}]}}]}\r\n,\r\n",
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"card 4111111111111111\"}]}}]}",
+        );
+        let mut out = Parsed::default();
+        assert!(ADAPTER.parse(body.as_bytes(), &c, &mut out).is_err());
+    }
+
+    #[test]
+    fn r1_escaped_role_and_mime_type_are_decoded() {
+        // `model` with an escaped letter is still the model's turn; `te\u0078t/plain` is text.
+        let body = br#"{"contents":[{"role":"user","parts":[{"text":"old"}]},
+            {"role":"mod\u0065l","parts":[{"text":"answer"}]},
+            {"role":"user","parts":[{"inlineData":{"mimeType":"te\u0078t/plain","data":"aGVsbG8gZG9j"}}]}]}"#;
+        let out = parse(body, Direction::Send, "application/json");
+        assert_eq!(out.opaque_parts, 0);
+        let t = texts(&out);
+        assert_eq!(find(&t, "answer").0, SpanKind::Assistant);
+        assert!(!find(&t, "old").1);
+        assert!(find(&t, "hello doc").1);
     }
 }

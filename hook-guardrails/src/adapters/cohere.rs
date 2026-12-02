@@ -23,7 +23,12 @@
 //! Cohere has no signed scope: nothing is signed. Response `logprobs` token strings are not screened
 //! (GUARDRAILS §2: a request asking for them is refused when an enforcing windowed output gate exists).
 
-use super::{key, push_json, push_single, sse_events, Adapter, Cx, Joiner, ParseError, Parsed};
+use std::borrow::Cow;
+
+use super::{
+    key, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx, Joiner, ParseError,
+    Parsed,
+};
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
@@ -59,7 +64,7 @@ enum Which {
 struct Req<'b> {
     buf: &'b [u8],
     pending: Vec<(u32, Which, JStr)>,
-    roles: Vec<(u32, &'b [u8])>,
+    roles: Vec<(u32, Cow<'b, [u8]>)>,
     documents: Vec<JStr>,
     tool_desc: Vec<JStr>,
     logprobs: bool,
@@ -87,7 +92,7 @@ impl<'a> Visitor<'a> for Req<'a> {
         }
         let Some(i) = index_at(p, 1) else { return };
         if path_is(p, &["messages", "*", "role"]) {
-            self.roles.push((i, json::str_value(self.buf, s)));
+            self.roles.push((i, value(self.buf, s)));
         } else if path_is(p, &["messages", "*", "content"])
             || path_is(p, &["messages", "*", "content", "*", "text"])
             || path_starts(p, &["messages", "*", "content", "*", "document", "data"])
@@ -103,7 +108,7 @@ impl<'a> Visitor<'a> for Req<'a> {
         ) {
             self.pending.push((i, Which::ToolArgs, s));
         } else if path_is(p, &["messages", "*", "content", "*", "type"])
-            && json::str_value(self.buf, s) == b"image_url"
+            && &value(self.buf, s)[..] == b"image_url"
         {
             self.opaque += 1;
         }
@@ -126,10 +131,10 @@ fn role_kind(role: &[u8]) -> SpanKind {
 }
 
 /// The first role recorded for message `i`; `roles` is sorted (stably) by message index.
-fn role_of<'b>(roles: &[(u32, &'b [u8])], i: u32) -> &'b [u8] {
+fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
     let at = roles.partition_point(|(m, _)| *m < i);
     match roles.get(at) {
-        Some(&(m, r)) if m == i => r,
+        Some((m, r)) if *m == i => &r[..],
         _ => b"user".as_slice(),
     }
 }
@@ -148,7 +153,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let last_assistant = v
         .roles
         .iter()
-        .filter(|(_, r)| *r == b"assistant")
+        .filter(|(_, r)| &r[..] == b"assistant")
         .map(|(m, _)| *m)
         .max();
     // A binary search per string, not a scan: the lookup stays O(log n) however many messages there are.
@@ -161,7 +166,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             Which::Reasoning => SpanKind::Reasoning,
             Which::ToolArgs => SpanKind::ToolCall,
         };
+        let from = out.streams.len();
         push_single(out, buf, s, kind, new, false);
+        tag_msg(out, from, Some(i));
     }
     // Top-level documents are grounding supplied with this request: new tool results.
     for &s in &v.documents {
@@ -219,7 +226,7 @@ enum Delta {
 /// One stream event's fields, gathered before acting (the `type` member need not come first).
 struct Ev<'b> {
     buf: &'b [u8],
-    ty: Option<&'b [u8]>,
+    ty: Option<Cow<'b, [u8]>>,
     index: u32,
     found: Vec<(Delta, JStr)>,
 }
@@ -235,7 +242,7 @@ impl<'a> Visitor<'a> for Ev<'a> {
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         if path_is(p, &["type"]) {
-            self.ty = Some(json::str_value(self.buf, s));
+            self.ty = Some(value(self.buf, s));
             return;
         }
         if !path_starts(p, &["delta", "message"]) {
@@ -295,7 +302,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         // read as far as it goes; a malformed one can't be screened, so the body fails.
         json::walk(&buf[..ev.data_end], ev.data_start, &mut v)
             .map_err(|_| ParseError::Malformed("cohere stream event"))?;
-        let ty: &[u8] = v.ty.or(ev.event).unwrap_or(b"");
+        let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
         let idx = v.index;
         if matches!(ty, b"content-start" | b"tool-call-start") {
             joiner.close(out, PLAN_KEY);

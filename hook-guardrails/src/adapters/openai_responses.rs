@@ -29,7 +29,8 @@
 //! be screened, so the body fails as malformed.
 
 use super::{
-    key, push_base64, push_json, push_single, sse_events, Adapter, Cx, Joiner, ParseError, Parsed,
+    key, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx, Joiner,
+    ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -252,8 +253,8 @@ impl<'a> Visitor<'a> for Walker<'_> {
             let rest = &p[d..];
             let Some(it) = self.cur.as_mut() else { return };
             match rest {
-                [PathSeg::Key(b"type")] => it.ty = json::str_value(buf, s).to_vec(),
-                [PathSeg::Key(b"role")] => it.role = json::str_value(buf, s).to_vec(),
+                [PathSeg::Key(b"type")] => it.ty = value(buf, s).into_owned(),
+                [PathSeg::Key(b"role")] => it.role = value(buf, s).into_owned(),
                 [PathSeg::Key(b"encrypted_content")] => it.encrypted = s.raw_end > s.raw_start,
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output")] => {
                     it.texts.push((Field::Text, s))
@@ -272,7 +273,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 | PathSeg::Key(b"filename")
                 | PathSeg::Key(b"text")] => it.texts.push((Field::Annot, s)),
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"type")] => {
-                    match json::str_value(buf, s) {
+                    match &value(buf, s)[..] {
                         b"input_image" | b"input_audio" => self.opaque += 1,
                         b"input_file" => {
                             if let Some(part) = self.part.as_mut() {
@@ -319,7 +320,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 } else if path_is(p, &["tools", "*", "description"]) {
                     self.top.push((Top::ToolDesc, s));
                 } else if path_is(p, &["include", "*"])
-                    && json::str_value(buf, s) == b"message.output_text.logprobs"
+                    && &value(buf, s)[..] == b"message.output_text.logprobs"
                 {
                     self.logprobs = true;
                 }
@@ -395,8 +396,13 @@ fn text_data_url(buf: &[u8], s: JStr) -> Option<JStr> {
     let rest = raw.strip_prefix(b"data:")?;
     let comma = memchr::memchr(b',', rest)?;
     let header = &rest[..comma];
-    let text = header.starts_with(b"text/") || header.starts_with(b"text\\/");
-    if !text || !header.ends_with(b";base64") {
+    // Media types (and the `base64` token) are case-insensitive (RFC 9110 §8.3.1, RFC 2397).
+    let text = super::is_text_media(header)
+        || header
+            .get(..6)
+            .is_some_and(|h| h.eq_ignore_ascii_case(b"text\\/"));
+    let b64 = header.len() >= 7 && header[header.len() - 7..].eq_ignore_ascii_case(b";base64");
+    if !text || !b64 {
         return None;
     }
     Some(JStr {
@@ -502,7 +508,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     }
     for it in &w.items {
         let new = last_out.is_none_or(|a| it.idx > a);
+        let from = out.streams.len();
         emit_item(out, buf, it, Side::Request, new);
+        tag_msg(out, from, Some(it.idx));
     }
     out.wants_logprobs |= w.logprobs;
     out.opaque_parts += w.opaque;
@@ -547,8 +555,9 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         json::walk(&buf[..ev.data_end], ev.data_start, &mut w)
             .map_err(|_| ParseError::Malformed("openai_responses stream event"))?;
         w.finish_item();
-        let ty: &[u8] = match w.ty {
-            Some(s) => json::str_value(buf, s),
+        let ty_value = w.ty.map(|s| value(buf, s));
+        let ty: &[u8] = match &ty_value {
+            Some(t) => &t[..],
             None => ev.event.unwrap_or(b"".as_slice()),
         };
         let (oi, ci, si, cmd) = (
@@ -558,9 +567,8 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             w.command_index,
         );
         // A part is reasoning by its event (`reasoning_summary_part.*`) or its type (`reasoning_text`).
-        let part_ty = w
-            .part_ty
-            .map_or(b"".as_slice(), |s| json::str_value(buf, s));
+        let part_ty_value = w.part_ty.map(|s| value(buf, s));
+        let part_ty: &[u8] = part_ty_value.as_deref().unwrap_or(b"".as_slice());
         let reasoning_ev = memchr::memmem::find(ty, b"reasoning").is_some()
             || matches!(part_ty, b"summary_text" | b"reasoning_text");
 

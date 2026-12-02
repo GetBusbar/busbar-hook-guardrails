@@ -265,10 +265,17 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
     out
 }
 
-/// Where the last complete SSE event boundary in `tail` ends (so a window that starts mid-event can be parsed
-/// with its event's beginning as read-only context).
-pub fn sse_resync_point(tail: &[u8]) -> usize {
-    memchr::memmem::rfind(tail, b"\n\n").map_or(tail.len(), |i| i + 2)
+/// Whether a media type is `text/*`. Media types are case-insensitive (RFC 9110 §8.3.1), so `Text/Plain` is text.
+pub(crate) fn is_text_media(m: &[u8]) -> bool {
+    m.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"text/"))
+}
+
+/// Tag the streams pushed since `from` with request message `msg`, so a message's parts and blocks are counted
+/// as one message (`content.size`).
+pub(crate) fn tag_msg(out: &mut Parsed, from: usize, msg: Option<u32>) {
+    for st in out.streams.iter_mut().skip(from) {
+        st.msg = msg;
+    }
 }
 
 /// A key for a joined stream from small parts.

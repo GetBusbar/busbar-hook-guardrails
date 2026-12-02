@@ -38,6 +38,10 @@ pub struct Input<'a> {
     pub path: &'a str,
     /// `PRIOR_TAIL`: bytes already released in this unit (read-only).
     pub prior_tail: &'a [u8],
+    /// `PRIOR_TAIL` starts at the unit's first byte: everything released in the unit so far is in it (core's
+    /// released total is at most the tail's length). A continued stream is then reparsed from its start. `false`
+    /// when unknown: the tail is then resynced at its first event or element boundary.
+    pub tail_at_start: bool,
     /// `S_RELEASE_LEN`: where the held-back tail begins (`None`: no holdback).
     pub release_len: Option<usize>,
     /// `S_FINAL`.
@@ -204,7 +208,18 @@ impl Guardrails {
         );
         let (buf, prefix_len): (&[u8], usize) = if framing.resyncs() && !input.prior_tail.is_empty()
         {
-            let r = framing.resync_point(input.prior_tail);
+            let r = match framing.resync_point(input.prior_tail, input.tail_at_start) {
+                Some(r) => r,
+                None => {
+                    // The start of the event (element) this window continues is no longer in PRIOR_TAIL, so
+                    // the window's leading fragment can't be followed structurally (GUARDRAILS §11a O22).
+                    count(counts, Metric::Unscreened(Unscreened::ShortTail), None);
+                    if gate {
+                        return Decision::Fail(FailReason::Malformed);
+                    }
+                    input.prior_tail.len()
+                }
+            };
             let pre = &input.prior_tail[r..];
             scratch.buf.clear();
             scratch.buf.extend_from_slice(pre);
@@ -452,7 +467,8 @@ impl Guardrails {
                 continue;
             }
             if st.signed {
-                if self.scope.signed_finding == SignedFinding::Block {
+                // `signed_finding: block` applies to new spans; in history a signed finding is only logged.
+                if self.scope.signed_finding == SignedFinding::Block && st.new {
                     count(counts, Metric::Detected, Some(&gid));
                     count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
                     return Decision::Reject(RejectReason::Signed(agid));
@@ -501,10 +517,11 @@ impl Guardrails {
                     } else {
                         Op::Strip
                     };
-                    rewrite::add(
+                    let edited = rewrite::add(
                         &mut edits, buf, st, g.stream, g.start, g.end, op, prefix_len,
                     );
-                    // Edited now, so never seen again: counted now, the holdback included.
+                    // Edited now, so never seen again: counted now, the holdback included. Masked (stripped) is
+                    // counted only when a piece was actually edited.
                     if counted {
                         count(counts, Metric::Detected, Some(&gid));
                         if straddles {
@@ -514,15 +531,17 @@ impl Guardrails {
                                 Some(&agid),
                             );
                         }
-                        count(
-                            counts,
-                            if action == Action::Mask {
-                                Metric::Masked
-                            } else {
-                                Metric::Stripped
-                            },
-                            Some(&agid),
-                        );
+                        if edited {
+                            count(
+                                counts,
+                                if action == Action::Mask {
+                                    Metric::Masked
+                                } else {
+                                    Metric::Stripped
+                                },
+                                Some(&agid),
+                            );
+                        }
                     }
                 }
                 _ => {}

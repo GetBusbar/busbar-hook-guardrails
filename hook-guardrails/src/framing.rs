@@ -1,15 +1,20 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-Li                if depth < lowest && k < last {ense-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! How a body is framed, and what that means across windows and after a rewrite.
 //!
 //! A streamed answer reaches a gate in windows. Each window after the first starts wherever the previous
-//! window's release ended, often mid-event. To parse it structurally, the start of the current event is
-//! taken from `PRIOR_TAIL` and prepended as read-only context (`prefix_len`):
+//! window's release ended, often mid-event. To parse it structurally, `PRIOR_TAIL` from its first clean event
+//! start is prepended as read-only context (`prefix_len`), so a value split across earlier events of the tail is
+//! joined and seen whole (GUARDRAILS §2, §5):
 //!
-//! * **SSE** (`text/event-stream`): from the last blank line in the tail (LF or CRLF line ends).
-//! * **JSON-array streams** (Gemini `streamGenerateContent` without `alt=sse`): from the last element
+//! * **SSE** (`text/event-stream`): from the first blank line in the tail (LF, CRLF or bare CR line ends).
+//! * **JSON-array streams** (Gemini `streamGenerateContent` without `alt=sse`): from the first top-level element
 //!   boundary (`}` `,` `{`) in the tail; the Gemini adapter accepts a buffer starting at that `,`.
+//! * When core states that the tail starts at the unit's first byte, SSE and JSON-array streams are reparsed
+//!   from the start of the tail.
+//! * When the tail holds no boundary, the start of the event the window continues is lost: there is no resync
+//!   point (the engine counts `short_tail`, and a gate fails closed).
 //! * **AWS event streams** (`application/vnd.amazon.eventstream`): the whole tail, because a frame start
 //!   can't be found scanning backwards; the Bedrock adapter skips forward to the first whole frame.
 //! * **Documents** (one JSON body): no resync is possible; a continued window is scanned as raw text.
@@ -57,50 +62,109 @@ impl Framing {
         !matches!(self, Framing::Document)
     }
 
-    /// Where, in `tail`, the context to prepend starts.
-    pub fn resync_point(self, tail: &[u8]) -> usize {
+    /// Where, in `tail`, the context to prepend starts. `at_start`: the tail starts at the unit's first byte.
+    /// `None` when a continued stream can't be resynced: the tail holds no event (element) boundary, so the start
+    /// of the event the window continues is lost.
+    pub fn resync_point(self, tail: &[u8], at_start: bool) -> Option<usize> {
         match self {
-            Framing::Sse => sse_boundary(tail).unwrap_or(tail.len()),
-            Framing::JsonArray => array_boundary(tail).unwrap_or(tail.len()),
-            Framing::EventStream => 0,
-            Framing::Document => tail.len(),
+            Framing::Sse | Framing::JsonArray if at_start => Some(0),
+            Framing::Sse => sse_boundary(tail),
+            Framing::JsonArray => array_boundary(tail),
+            Framing::EventStream => Some(0),
+            Framing::Document => Some(tail.len()),
         }
     }
 }
 
-/// The end of the last blank line in an SSE tail: a line end followed by an empty line, with LF or CRLF line
-/// ends (`\n\n`, and `\n\r\n`, which also covers `\r\n\r\n`).
+/// The end of the first blank line in an SSE tail: an empty line after a line end, with LF, CRLF or bare CR line
+/// ends (WHATWG SSE, as `adapters::sse_events` reads them). The tail may start mid-line, so its first line end
+/// only establishes a line start; a CR at its very start may be the second half of a CRLF and is skipped the same
+/// way.
 fn sse_boundary(tail: &[u8]) -> Option<usize> {
-    let lf = memchr::memmem::rfind(tail, b"\n\n").map(|i| i + 2);
-    let crlf = memchr::memmem::rfind(tail, b"\n\r\n").map(|i| i + 3);
-    lf.max(crlf)
-}
-
-/// The offset of the last top-level element separator in a JSON-array stream tail: a `,` preceded (after
-/// whitespace) by `}` and followed (after whitespace) by `{`.
-fn array_boundary(tail: &[u8]) -> Option<usize> {
-    let ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
-    let mut i = tail.len();
-    while i > 0 {
-        i -= 1;
-        if tail[i] != b',' {
-            continue;
+    let mut i = 0;
+    let mut at_line_start = false;
+    while let Some(off) = memchr::memchr2(b'\n', b'\r', &tail[i..]) {
+        let e = i + off;
+        let next = if tail[e] == b'\r' && tail.get(e + 1) == Some(&b'\n') {
+            e + 2
+        } else {
+            e + 1
+        };
+        if at_line_start && e == i {
+            return Some(next);
         }
-        let mut a = i;
-        while a > 0 && ws(tail[a - 1]) {
-            a -= 1;
-        }
-        let mut b = i + 1;
-        while b < tail.len() && ws(tail[b]) {
-            b += 1;
-        }
-        let before = a > 0 && tail[a - 1] == b'}';
-        let after = b >= tail.len() || tail[b] == b'{';
-        if before && after {
-            return Some(i);
-        }
+        at_line_start = true;
+        i = next;
     }
     None
+}
+
+/// The offset of the first top-level element separator in a JSON-array stream tail: a `,` preceded (after
+/// whitespace) by `}` and followed (after whitespace) by `{`, at the outermost depth the tail reaches.
+///
+/// An element holds arrays of objects of its own (`parts`, `safetyRatings`), whose `},{` look the same. From
+/// the first candidate the tail is lexed forward (strings and escapes skipped), tracking the depth relative to
+/// that candidate: the top-level array is the outermost structure, so its separators are the candidates at the
+/// lowest depth reached. When the tail never leaves the structure it starts in, the candidates found there may
+/// still be inner ones; the Gemini adapter then fails the parse closed (an inner array's `]` is not the end of
+/// the stream).
+fn array_boundary(tail: &[u8]) -> Option<usize> {
+    let first = (0..tail.len()).find(|&i| is_separator(tail, i))?;
+    // The last non-whitespace byte: a close before it is not the end of the stream.
+    let last = tail.iter().rposition(|c| !is_ws(*c)).unwrap_or(0);
+    let mut depth = 0i64;
+    let mut lowest = 0i64;
+    let mut best = Some(first);
+    let mut in_str = false;
+    let mut esc = false;
+    for (k, &b) in tail.iter().enumerate().skip(first + 1) {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                // The top-level array's own `]` ends the stream: only whitespace may follow it.
+                if depth < lowest && k < last {
+                    lowest = depth;
+                    best = None;
+                }
+            }
+            b',' if depth == lowest && best.is_none() && is_separator(tail, k) => best = Some(k),
+            _ => {}
+        }
+    }
+    best
+}
+
+#[inline]
+fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Whether `tail[i]` is a `,` with `}` before it and `{` (or the end of the tail) after it, whitespace aside.
+fn is_separator(tail: &[u8], i: usize) -> bool {
+    if tail[i] != b',' {
+        return false;
+    }
+    let mut a = i;
+    while a > 0 && is_ws(tail[a - 1]) {
+        a -= 1;
+    }
+    let mut b = i + 1;
+    while b < tail.len() && is_ws(tail[b]) {
+        b += 1;
+    }
+    a > 0 && tail[a - 1] == b'}' && (b >= tail.len() || tail[b] == b'{')
 }
 
 /// CRC-32 (IEEE 802.3, reflected, as AWS event streams use).
@@ -255,16 +319,53 @@ mod tests {
     #[test]
     fn array_boundary_found() {
         let t = b"[{\"a\":1}\n,\r\n{\"b\":";
-        assert_eq!(Framing::JsonArray.resync_point(t), 9);
+        assert_eq!(Framing::JsonArray.resync_point(t, false), Some(9));
+    }
+
+    #[test]
+    fn array_resync_at_the_first_top_level_boundary() {
+        // The tail starts inside an element's `safetyRatings`: its `},{` is inner. The first top-level
+        // separator follows the element's close; the later one is not chosen.
+        let t = br#"x","probability":"LOW"},{"category":"y"}]}]}
+,
+{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}
+,
+{"candidates":[{"content":{"parts":[{"text":"b"#;
+        let s = std::str::from_utf8(t).expect("utf8");
+        let want = s.find("}]}]}\n,").expect("element end") + "}]}]}\n".len();
+        assert_eq!(Framing::JsonArray.resync_point(t, false), Some(want));
+        // A `},{` inside a string is skipped by the lexer: after leaving the inner array there is no top-level
+        // separator, so there is nothing to resync from.
+        let t = br#"{"p":1},{"q":2}]},"s":"},{x","r":{"a":1}"#;
+        assert_eq!(Framing::JsonArray.resync_point(t, false), None);
+        // No boundary: nothing to resync from, unless the tail starts the unit.
+        let t = br#"[{"candidates":[{"content":{"parts":[{"text":"a"#;
+        assert_eq!(Framing::JsonArray.resync_point(t, false), None);
+        assert_eq!(Framing::JsonArray.resync_point(t, true), Some(0));
     }
 
     #[test]
     fn sse_resync_on_crlf_and_lf() {
         let crlf = b"data: {}\r\n\r\ndata: {\"a\":\"x";
-        assert_eq!(Framing::Sse.resync_point(crlf), 12);
+        assert_eq!(Framing::Sse.resync_point(crlf, false), Some(12));
         let lf = b"data: {}\n\ndata: {\"a\":\"x";
-        assert_eq!(Framing::Sse.resync_point(lf), 10);
+        assert_eq!(Framing::Sse.resync_point(lf, false), Some(10));
+        let cr = b"data: {}\r\rdata: {\"a\":\"x";
+        assert_eq!(Framing::Sse.resync_point(cr, false), Some(10));
         let none = b"data: {\"a\":\"x";
-        assert_eq!(Framing::Sse.resync_point(none), none.len());
+        assert_eq!(Framing::Sse.resync_point(none, false), None);
+        assert_eq!(Framing::Sse.resync_point(none, true), Some(0));
+    }
+
+    #[test]
+    fn sse_resync_at_the_first_event_boundary() {
+        // The whole tail from its first clean event start is context, so deltas in earlier events join.
+        let t = b"\"}}]}\n\ndata: {\"a\":\"4111 1111\"}\n\ndata: {\"a\":\"1111 11";
+        assert_eq!(Framing::Sse.resync_point(t, false), Some(7));
+        // A tail starting right after a line end: its first LF only marks a line start.
+        let t = b"\ndata: {}\r\n\r\ndata: {";
+        assert_eq!(Framing::Sse.resync_point(t, false), Some(13));
+        // A tail starting on an empty line after a cut line end is a boundary.
+        assert_eq!(Framing::Sse.resync_point(b"\n\ndata: {", false), Some(2));
     }
 }

@@ -19,6 +19,7 @@ fn input<'a>(bytes: &'a [u8], dir: Direction, role: Role, ct: &'a str) -> Input<
         content_type: ct,
         path: "/v1/chat/completions",
         prior_tail: b"",
+        tail_at_start: false,
         release_len: None,
         is_final: true,
         deadline: None,

@@ -48,7 +48,7 @@ struct ToolAcl {
 /// Open the module from `params.<guardrail id>`.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     Ok(Box::new(ToolAcl {
-        policy: parse_policy(cx.params)?,
+        policy: parse_policy(cx.params).map_err(|e| format!("{}: {e}", cx.guardrail))?,
     }))
 }
 
@@ -333,7 +333,10 @@ mod tests {
                 params: &p,
                 scope: &scope,
             });
-            assert!(r.is_err(), "{p}");
+            match r {
+                Err(e) => assert!(e.starts_with("agent.tool-acl: "), "{p}: {e}"),
+                Ok(_) => panic!("{p} opened"),
+            }
         }
         let null = Value::Null;
         assert!(open(&OpenCx {

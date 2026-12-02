@@ -107,42 +107,40 @@ pub fn scan_stream(
         if expired() {
             return false;
         }
-        if v.secret_group == 0 {
-            for m in re.find_iter(text) {
-                if let Some(conf) = accept(
-                    v,
-                    text,
-                    m.start(),
-                    m.end(),
-                    m.start(),
-                    m.end(),
-                    &mut scratch.lower,
-                ) {
-                    out.push(Finding {
-                        var: vi as u32,
-                        stream: si,
-                        start: m.start(),
-                        end: m.end(),
-                        confidence: conf,
-                        decoded: false,
-                    });
+        // Leftmost-first matches, non-overlapping. A candidate a validator rejects (a short digit group
+        // absorbed in front of a card number) may hide a valid value starting inside it, so the search resumes
+        // one character after its start instead of at its end.
+        let mut caps = (v.secret_group != 0).then(|| re.create_captures());
+        let mut at = 0usize;
+        while at <= text.len() {
+            let input = Input::new(text).range(at..);
+            let (m, sec) = match caps.as_mut() {
+                None => match re.find(input) {
+                    Some(m) => (m.range(), m.range()),
+                    None => break,
+                },
+                Some(caps) => {
+                    re.captures(input, caps);
+                    let Some(m) = caps.get_match() else { break };
+                    match caps.get_group(v.secret_group) {
+                        Some(sec) => (m.range(), sec.range()),
+                        None => {
+                            at = next_at(text, m.start(), m.end());
+                            continue;
+                        }
+                    }
                 }
-            }
-        } else {
-            for caps in re.captures_iter(text) {
-                let Some(m) = caps.get_match() else { continue };
-                let Some(sec) = caps.get_group(v.secret_group) else {
-                    continue;
-                };
-                if let Some(conf) = accept(
-                    v,
-                    text,
-                    m.start(),
-                    m.end(),
-                    sec.start,
-                    sec.end,
-                    &mut scratch.lower,
-                ) {
+            };
+            match accept(
+                v,
+                text,
+                m.start,
+                m.end,
+                sec.start,
+                sec.end,
+                &mut scratch.lower,
+            ) {
+                Check::Accepted(conf) => {
                     // The secret is what gets masked.
                     out.push(Finding {
                         var: vi as u32,
@@ -152,7 +150,10 @@ pub fn scan_stream(
                         confidence: conf,
                         decoded: false,
                     });
+                    at = next_at(text, m.start, m.end);
                 }
+                Check::FailedValidator => at = next_char(text, m.start),
+                Check::Rejected => at = next_at(text, m.start, m.end),
             }
         }
     }
@@ -203,6 +204,34 @@ pub fn scan_stream(
         }
     }
     true
+}
+
+/// Where the search continues after the match `start..end`: its end, or one character on for an empty match.
+fn next_at(text: &[u8], start: usize, end: usize) -> usize {
+    if end > start {
+        end
+    } else {
+        next_char(text, start)
+    }
+}
+
+/// The offset of the character after the one at `i` (past `text.len()` when `i` is the end).
+fn next_char(text: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < text.len() && (text[j] & 0xC0) == 0x80 {
+        j += 1;
+    }
+    j
+}
+
+/// A candidate's outcome.
+enum Check {
+    /// Reported, with this confidence.
+    Accepted(f32),
+    /// A validator (checksum, prefix, structure) rejected it: a valid value may start inside it.
+    FailedValidator,
+    /// Rejected by anything else (stopwords, entropy, allowlist, confidence).
+    Rejected,
 }
 
 fn lower_into(buf: &mut Vec<u8>, s: &[u8]) {
@@ -277,7 +306,7 @@ fn allowed(
     }
 }
 
-/// The candidate's confidence, or `None` when a check rejects it.
+/// Whether the candidate is reported, and if not, which kind of check rejected it.
 #[allow(clippy::too_many_arguments)]
 fn accept(
     v: &CVariant,
@@ -287,32 +316,32 @@ fn accept(
     ss: usize,
     se: usize,
     lower: &mut Vec<u8>,
-) -> Option<f32> {
+) -> Check {
     if ss >= se {
-        return None;
+        return Check::Rejected;
     }
     let secret = &text[ss..se];
     if v.stopwords.is_some() || v.allow.iter().any(|a| a.stopwords.is_some()) {
         lower_into(lower, secret);
         if contains_any(lower, v.stopwords.as_ref()) {
-            return None;
+            return Check::Rejected;
         }
     } else {
         lower.clear();
     }
     if let Some(min) = v.entropy {
         if entropy(secret) < min {
-            return None;
+            return Check::Rejected;
         }
     }
     if !v.validators.iter().all(|f| f(secret)) {
-        return None;
+        return Check::FailedValidator;
     }
     if v.allow
         .iter()
         .any(|a| allowed(a, text, ms, me, ss, se, lower))
     {
-        return None;
+        return Check::Rejected;
     }
     let conf = match &v.context {
         None => v.confidence.base,
@@ -326,7 +355,11 @@ fn accept(
             }
         }
     };
-    (conf >= v.threshold).then_some(conf)
+    if conf >= v.threshold {
+        Check::Accepted(conf)
+    } else {
+        Check::Rejected
+    }
 }
 
 #[cfg(test)]

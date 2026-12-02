@@ -26,9 +26,13 @@
 //! In a stream, the text parts of one artifact (by `artifactId`, or `index` in v0.1) are joined into one stream
 //! across `append: true` chunks; `lastChunk: true` or a `final: true` status update closes it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::{push_base64, push_json, push_single, sse_events, Adapter, Cx, ParseError, Parsed};
+use super::{
+    is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx,
+    ParseError, Parsed,
+};
 use crate::json::{self, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
@@ -76,13 +80,13 @@ type HKey = (u32, u32, Slot, u32);
 struct Part<'b> {
     holder: HKey,
     idx: u32,
-    disc: Option<&'b [u8]>,
+    disc: Option<Cow<'b, [u8]>>,
     /// Every `text` value: a duplicate key is screened too, whichever copy the receiver keeps.
     text: Vec<JStr>,
     data: Vec<JStr>,
     /// Every `bytes`/`raw` value, for the same reason.
     bytes: Vec<JStr>,
-    media: Option<&'b [u8]>,
+    media: Option<Cow<'b, [u8]>>,
     uri: bool,
 }
 
@@ -102,7 +106,7 @@ impl Part<'_> {
 
     /// The part is of type `d`, or carries no discriminator (v1.0).
     fn is(&self, d: &[u8]) -> bool {
-        self.disc.is_none_or(|x| x == d)
+        self.disc.as_deref().is_none_or(|x| x == d)
     }
 }
 
@@ -111,7 +115,7 @@ struct Doc<'b> {
     buf: &'b [u8],
     request: bool,
     /// Each message's role (which may come after its parts), by holder.
-    holders: HashMap<HKey, &'b [u8]>,
+    holders: HashMap<HKey, Cow<'b, [u8]>>,
     parts: Vec<Part<'b>>,
     append: bool,
     last_chunk: bool,
@@ -145,7 +149,7 @@ impl<'b> Doc<'b> {
         &mut self.parts[n]
     }
 
-    fn set_role(&mut self, key: HKey, role: &'b [u8]) {
+    fn set_role(&mut self, key: HKey, role: Cow<'b, [u8]>) {
         self.holders.insert(key, role);
     }
 
@@ -153,7 +157,7 @@ impl<'b> Doc<'b> {
         if matches!(key.2, Slot::Artifacts | Slot::ArtifactUpdate) {
             return SpanKind::AgentMessage;
         }
-        let role = self.holders.get(&key).copied();
+        let role = self.holders.get(&key).map(|r| &r[..]);
         match role {
             Some(b"user" | b"ROLE_USER") => SpanKind::User,
             Some(b"agent" | b"ROLE_AGENT") => SpanKind::AgentMessage,
@@ -230,21 +234,21 @@ impl<'b> Visitor<'b> for Doc<'b> {
         let key = (batch, task, slot, item);
         let buf = self.buf;
         match r {
-            [PathSeg::Key(b"role")] => self.set_role(key, json::str_value(buf, s)),
+            [PathSeg::Key(b"role")] => self.set_role(key, value(buf, s)),
             [PathSeg::Key(b"artifactId")] if slot == Slot::ArtifactUpdate => {
                 self.artifact_id = Some(json::str_value(buf, s));
             }
             [PathSeg::Key(b"parts"), PathSeg::Index(j), tail @ ..] => {
                 let part = self.part(key, *j);
                 match tail {
-                    [PathSeg::Key(b"kind" | b"type")] => part.disc = Some(json::str_value(buf, s)),
+                    [PathSeg::Key(b"kind" | b"type")] => part.disc = Some(value(buf, s)),
                     [PathSeg::Key(b"text")] => part.text.push(s),
                     [PathSeg::Key(b"data"), ..] => part.data.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"bytes")]
                     | [PathSeg::Key(b"raw" | b"bytes")] => part.bytes.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"mimeType" | b"mediaType")]
                     | [PathSeg::Key(b"mimeType" | b"mediaType")] => {
-                        part.media = Some(json::str_value(buf, s))
+                        part.media = Some(value(buf, s))
                     }
                     [PathSeg::Key(b"file"), PathSeg::Key(b"uri" | b"url")]
                     | [PathSeg::Key(b"url" | b"uri")] => part.uri = true,
@@ -277,11 +281,6 @@ impl<'b> Visitor<'b> for Doc<'b> {
             _ => {}
         }
     }
-}
-
-/// Whether a media type is `text/*` (decoded and screened).
-fn is_text_media(m: &[u8]) -> bool {
-    m.len() >= 5 && m[..5].eq_ignore_ascii_case(b"text/")
 }
 
 /// Artifact streams joined across `append` chunks of one SSE body.
@@ -330,6 +329,7 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
     for part in &d.parts {
         let kind = d.kind_of(part.holder);
         let new = d.is_new(part.holder);
+        let from = out.streams.len();
         if part.is(b"text") {
             for &s in &part.text {
                 match (part.holder.2, arts.as_deref_mut()) {
@@ -350,7 +350,7 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
             }
         }
         if part.is(b"file") {
-            let text = part.media.is_some_and(is_text_media);
+            let text = part.media.as_deref().is_some_and(is_text_media);
             for &s in &part.bytes {
                 let mut st = Stream::new(kind, new, false);
                 if text && push_base64(&mut st, buf, s) {
@@ -362,6 +362,10 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
             if part.bytes.is_empty() && part.uri {
                 out.opaque_parts += 1;
             }
+        }
+        // A request carries one message per (batch) element: its parts count as one message.
+        if d.request {
+            tag_msg(out, from, Some(part.holder.0));
         }
     }
 }

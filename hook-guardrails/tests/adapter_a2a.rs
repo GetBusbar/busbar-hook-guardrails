@@ -201,6 +201,7 @@ fn request_card_is_masked_end_to_end() {
         content_type: "application/json",
         path: "/a2a",
         prior_tail: b"",
+        tail_at_start: false,
         release_len: None,
         is_final: true,
         deadline: None,

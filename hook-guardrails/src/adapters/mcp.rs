@@ -32,7 +32,9 @@
 
 use std::collections::HashSet;
 
-use super::{push_base64, push_single, sse_events, Adapter, Cx, ParseError, Parsed};
+use super::{
+    is_text_media, push_base64, push_single, sse_events, value, Adapter, Cx, ParseError, Parsed,
+};
 use crate::json::{self, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
@@ -214,7 +216,7 @@ impl<'b> Msg<'b, '_> {
             Piece::Opaque => self.out.opaque_parts += 1,
             Piece::Blob => self.blobs.push((owner, s)),
             Piece::Mime => {
-                if json::str_value(self.buf, s).starts_with(b"text/") {
+                if is_text_media(&value(self.buf, s)) {
                     self.text_owners.insert(owner);
                 }
             }

@@ -91,6 +91,9 @@ impl ModuleInstance for Size {
                 hit("body-bytes");
             }
         }
+        // A message's parts and blocks are separate streams that share the adapter's message index: they count
+        // as one message, and its length is their sum. A stream with no index stands alone.
+        let mut per_msg: Vec<(u32, u64)> = Vec::new();
         let mut messages = 0u64;
         let mut longest = 0u64;
         let mut total = 0u64;
@@ -102,9 +105,22 @@ impl ModuleInstance for Size {
                 continue;
             }
             let n = chars(&s.text);
+            total = total.saturating_add(n);
+            match s.msg {
+                Some(m) => per_msg.push((m, n)),
+                None => {
+                    messages += 1;
+                    longest = longest.max(n);
+                }
+            }
+        }
+        per_msg.sort_unstable_by_key(|&(m, _)| m);
+        for group in per_msg.chunk_by(|a, b| a.0 == b.0) {
+            let n = group
+                .iter()
+                .fold(0u64, |acc, &(_, c)| acc.saturating_add(c));
             messages += 1;
             longest = longest.max(n);
-            total = total.saturating_add(n);
         }
         if self.max_messages.is_some_and(|m| messages > m) {
             hit("messages");
@@ -209,6 +225,35 @@ mod tests {
             v,
             ["body-bytes", "messages", "message-chars", "total-chars"]
         );
+    }
+
+    #[test]
+    fn r1_parts_of_one_message_count_as_one_message() {
+        // One user message in three parts (`abc`, `def`, `ghi`) and a system prompt with no message index.
+        let mut p = parsed(&[
+            (SpanKind::User, "abc"),
+            (SpanKind::User, "def"),
+            (SpanKind::User, "ghi"),
+            (SpanKind::System, "sys"),
+        ]);
+        for s in p.streams.iter_mut().take(3) {
+            s.msg = Some(1);
+        }
+        assert!(run(serde_json::json!({"max_messages": 2}), 0, &p)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            run(serde_json::json!({"max_messages": 1}), 0, &p).unwrap(),
+            ["messages"]
+        );
+        // The message is 9 characters long, not its longest part's 3.
+        assert_eq!(
+            run(serde_json::json!({"max_message_chars": 8}), 0, &p).unwrap(),
+            ["message-chars"]
+        );
+        assert!(run(serde_json::json!({"max_message_chars": 9}), 0, &p)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

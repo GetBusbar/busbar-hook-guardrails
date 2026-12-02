@@ -29,9 +29,13 @@
 //!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked. A chunk whose
 //!   bytes don't decode (base64, then JSON) is counted opaque.
 
+use std::borrow::Cow;
+
 use base64::Engine;
 
-use super::{anthropic, key, push_base64, push_json, Adapter, Cx, Joiner, ParseError, Parsed};
+use super::{
+    anthropic, key, push_base64, push_json, tag_msg, value, Adapter, Cx, Joiner, ParseError, Parsed,
+};
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::{Enc, Stream};
@@ -192,7 +196,7 @@ enum Cat {
 struct Doc<'b> {
     msg: Option<u32>,
     tool_result: bool,
-    format: &'b [u8],
+    format: Cow<'b, [u8]>,
     bytes: Option<JStr>,
     has_text: bool,
 }
@@ -200,7 +204,7 @@ struct Doc<'b> {
 struct Body<'b> {
     buf: &'b [u8],
     request: bool,
-    roles: Vec<(u32, &'b [u8])>,
+    roles: Vec<(u32, Cow<'b, [u8]>)>,
     items: Vec<(Option<u32>, Cat, JStr)>,
     docs: Vec<Doc<'b>>,
     doc: Option<Doc<'b>>,
@@ -250,7 +254,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                 self.doc = Some(Doc {
                     msg,
                     tool_result,
-                    format: &[],
+                    format: Cow::Borrowed(&[]),
                     bytes: None,
                     has_text: false,
                 });
@@ -298,7 +302,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                 match &rest[n..] {
                     [PathSeg::Key(b"format")] => {
                         if let Some(d) = self.doc.as_mut() {
-                            d.format = json::str_value(self.buf, s);
+                            d.format = value(self.buf, s);
                         }
                     }
                     [PathSeg::Key(b"source"), PathSeg::Key(b"bytes")] => {
@@ -348,7 +352,7 @@ impl<'a> Visitor<'a> for Body<'a> {
         }
         if path_is(p, &["messages", "*", "role"]) {
             if let Some(i) = index_at(p, 1) {
-                self.roles.push((i, json::str_value(self.buf, s)));
+                self.roles.push((i, value(self.buf, s)));
             }
         } else if path_is(p, &["messages", "*", "content"]) {
             // String content (a non-Anthropic `messages` body on InvokeModel): by role.
@@ -388,7 +392,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     let role = |m: Option<u32>| -> SpanKind {
         let r = m.and_then(|m| {
             let i = v.roles.partition_point(|(j, _)| *j < m);
-            v.roles.get(i).filter(|(j, _)| *j == m).map(|(_, r)| *r)
+            v.roles.get(i).filter(|(j, _)| *j == m).map(|(_, r)| &r[..])
         });
         match r {
             Some(b"assistant") => SpanKind::Assistant,
@@ -400,7 +404,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     let last_assistant = v
         .roles
         .iter()
-        .filter(|(_, r)| *r == b"assistant")
+        .filter(|(_, r)| &r[..] == b"assistant")
         .map(|(m, _)| *m)
         .max();
     let is_new = |m: Option<u32>| -> bool {
@@ -421,7 +425,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             Cat::System => (SpanKind::System, false, false),
             Cat::ToolDesc => (SpanKind::ToolDescription, true, false),
         };
+        let from = out.streams.len();
         super::push_single(out, buf, s, kind, new, signed);
+        tag_msg(out, from, m);
     }
     for d in &v.docs {
         let kind = if d.tool_result {
@@ -430,8 +436,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             role(d.msg)
         };
         match d.bytes {
-            Some(b) if is_text_format(d.format) => {
+            Some(b) if is_text_format(&d.format) => {
                 let mut st = Stream::new(kind, is_new(d.msg), false);
+                st.msg = d.msg;
                 if push_base64(&mut st, buf, b) {
                     if !st.text.is_empty() {
                         out.streams.push(st);
@@ -731,7 +738,10 @@ fn parse_event_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             chunk: None,
             opaque: 0,
         };
-        let _ = json::walk(&buf[..pe], ps, &mut v);
+        // A frame cut off at the end of the buffer walks as truncated; a payload that is not JSON can't be
+        // screened, so the body fails.
+        json::walk(&buf[..pe], ps, &mut v)
+            .map_err(|_| ParseError::Malformed("bedrock stream event"))?;
         out.opaque_parts += v.opaque;
         let idx = v.index;
         for &(slot, kind, signed, s) in &v.found {
@@ -815,9 +825,10 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
         out.opaque_parts += 1;
         return;
     }
-    let ty: &[u8] = v.ty.map_or(&b""[..], |s| json::str_value(&dec, s));
+    let ty = v.ty.map(|s| value(&dec, s));
+    let ty: &[u8] = ty.as_deref().unwrap_or(&b""[..]);
     if v.block_ty
-        .is_some_and(|s| json::str_value(&dec, s) == b"redacted_thinking")
+        .is_some_and(|s| &value(&dec, s)[..] == b"redacted_thinking")
     {
         out.opaque_parts += 1;
     }

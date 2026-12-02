@@ -74,6 +74,10 @@ pub struct Stream {
     pub signed: bool,
     /// Still growing: a streamed delta stream with no end yet, or a string cut off at the end of the buffer.
     pub open: bool,
+    /// The request message this text belongs to (its index in the request's message list), when the adapter
+    /// knows it: a message's parts and blocks share it. `None`: the stream stands alone (system text, tool
+    /// definitions, output).
+    pub msg: Option<u32>,
     /// The decoded text.
     pub text: Vec<u8>,
     /// Its segments, in order.
@@ -99,6 +103,7 @@ impl Stream {
             new,
             signed,
             open: false,
+            msg: None,
             text: Vec::new(),
             segs: SmallVec::new(),
             norm: None,

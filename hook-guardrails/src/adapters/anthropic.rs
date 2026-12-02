@@ -10,8 +10,8 @@
 use std::borrow::Cow;
 
 use super::{
-    key, push_base64, push_json, push_single, sse_events, value, Adapter, Cx, Joiner, ParseError,
-    Parsed,
+    is_text_media, key, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter,
+    Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -162,7 +162,7 @@ impl<'a> Visitor<'a> for Body<'a> {
 
 /// A document's `source.data`: decoded base64 `text/*`, plain `text`, otherwise opaque.
 fn push_data(out: &mut Parsed, buf: &[u8], b: &Block, s: JStr, kind: SpanKind, new: bool) {
-    if b.source_type == b"base64" && b.media_type.starts_with(b"text/") {
+    if b.source_type == b"base64" && is_text_media(&b.media_type) {
         let mut st = Stream::new(kind, new, false);
         if push_base64(&mut st, buf, s) {
             out.streams.push(st);
@@ -221,10 +221,13 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     };
     for &(m, k, s) in &v.plain {
         let kind = if k == SpanKind::System { k } else { role(m) };
+        let from = out.streams.len();
         push_single(out, buf, s, kind, is_new(m), false);
+        tag_msg(out, from, m);
     }
     for b in &v.blocks {
         let new = is_new(b.msg);
+        let from = out.streams.len();
         match b.ty.as_slice() {
             b"text" => {
                 for &(f, s) in &b.texts {
@@ -279,6 +282,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             b"image" | b"redacted_thinking" => out.opaque_parts += 1,
             _ => {}
         }
+        tag_msg(out, from, b.msg);
     }
     for &s in &v.tool_desc {
         push_single(out, buf, s, SpanKind::ToolDescription, true, false);

@@ -39,6 +39,10 @@ cases:
     text: "ref 12 4111 1111 1111 1111"
     expect:
       - { variant: pan, match: "4111 1111 1111 1111" }
+  - name: four digit group before a grouped number is not absorbed
+    text: "ref 1234 4111 1111 1111 1111"
+    expect:
+      - { variant: pan, match: "4111 1111 1111 1111" }
   - name: hyphenated prefix before an unseparated number
     text: "order-55-4111111111111111"
     expect:

@@ -100,3 +100,12 @@ cases:
   - name: FR number with the wrong length
     text: "tel +33 6 12 34 56"
     expect: []
+  - name: tool arguments are not scanned by default
+    kind: tool_args
+    text: '{"to": "+14155552671"}'
+    expect: []
+  - name: tool call is not scanned by default
+    kind: tool_call
+    direction: output
+    text: '{"to": "+14155552671"}'
+    expect: []

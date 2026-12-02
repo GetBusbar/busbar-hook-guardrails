@@ -75,6 +75,10 @@ in `build/gitleaks.rs` (longest rule-id prefix wins):
    are folded into one allowlist. `kubernetes-secret-yaml` has two with different targets (`secret`: template and
    empty values; `match`: two YAML documents). Both now run against the **match**, which contains the secret, so a
    template value elsewhere in the match also allows it.
+   A `line` target sees at most 1 KiB of the line on either side of the match (`LINE_REACH` in `src/scan.rs`),
+   not the whole line: a line-target allowlist regex that needs text further away does not apply, so the
+   candidate is reported where Gitleaks would allow it. This bounds the work on newline-free text (minified JSON,
+   joined stream deltas).
 4. **Global stopwords** (`014df517-39d1-4453-b7b3-9930c563627c`, `abcdefghijklmnopqrstuvwxyz`) are added to every
    rule's allowlist, checked case-insensitively against the secret, as in Gitleaks.
 5. **Global allowlist regexes** (13) are applied to every rule's secret through `GLOBAL_ALLOW` in

@@ -6,7 +6,8 @@
 use std::borrow::Cow;
 
 use super::{
-    key, push_json, push_single, sse_events, value, Adapter, Cx, Joiner, ParseError, Parsed,
+    key, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx, Joiner, ParseError,
+    Parsed,
 };
 use crate::json::{self, index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -126,7 +127,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             Which::Reasoning => SpanKind::Reasoning,
             Which::ToolArgs => SpanKind::ToolCall,
         };
+        let from = out.streams.len();
         push_single(out, buf, s, kind, new, false);
+        tag_msg(out, from, Some(i));
     }
     for &s in &v.tool_desc {
         push_single(out, buf, s, SpanKind::ToolDescription, true, false);

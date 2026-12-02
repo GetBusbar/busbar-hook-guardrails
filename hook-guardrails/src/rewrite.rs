@@ -66,7 +66,7 @@ pub enum Op<'a> {
 }
 
 /// Add the edits for decoded range `[ds, de)` of stream `si`. Pieces before `editable_from` (released context)
-/// are left alone. Returns whether every piece was editable.
+/// are left alone. Returns whether any piece was edited (`false`: nothing in the range was editable).
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     edits: &mut Edits,
@@ -109,13 +109,12 @@ pub fn add(
         }),
         Op::Strip => None,
     };
-    let mut all_editable = true;
+    let mut edited = false;
     let mut placed = false;
     let mut fbuf = [0u8; 4];
     for &(seg_i, rs, re, a, b) in &pieces {
         let seg = &st.segs[seg_i];
         if (rs as usize) < editable_from {
-            all_editable = false;
             continue;
         }
         let (ps, pe) = ((seg.dec_start + a) as usize, (seg.dec_start + b) as usize);
@@ -169,8 +168,9 @@ pub fn add(
                 with,
             });
         }
+        edited = true;
     }
-    all_editable
+    edited
 }
 
 /// Resolve edits into one sorted, non-overlapping list of raw edits at or after `from` (base64 segments are
