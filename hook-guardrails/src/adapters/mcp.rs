@@ -25,7 +25,8 @@
 //!   descriptions), and `initialize` `result.instructions`: `tool_description`;
 //! - relayed `result.inputRequests[*].params` and server-initiated requests' `params` (elicitation `message`
 //!   and `requestedSchema` descriptions, sampling `messages[].content` text and `systemPrompt`):
-//!   `agent_message`; an elicitation `url`: `url`.
+//!   `agent_message`; an elicitation `url`: `url`; a sampling request's `tools[]` descriptions (the tool's and
+//!   every `description` inside its `inputSchema`/`outputSchema`): `tool_description`.
 //!
 //! Base64 blobs (`resource.blob`, `contents[].blob`) with a `text/*` `mimeType` are decoded and screened;
 //! other blobs, images and audio are opaque. MCP has no history: every span is new, none is signed.
@@ -56,11 +57,16 @@ impl Adapter for Mcp {
             for ev in sse_events(buf, 0) {
                 // An event whose data is not JSON (the legacy SSE transport's `endpoint` URI) carries no message
                 // and is skipped. A JSON event that is malformed can't be screened, so the body fails; one cut
-                // off at the end of the window is read as far as it goes.
-                let first: Option<u8> = buf[ev.data_start..ev.data_end]
-                    .iter()
-                    .copied()
-                    .find(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
+                // off at the end of the window is read as far as it goes. Only the first `data:` line decides:
+                // past its line break the span holds the next line's `data:` prefix, so an empty first line
+                // followed by a JSON line (which a client joins into JSON) is walked, and fails as malformed,
+                // instead of being skipped unscreened.
+                let data = &buf[ev.data_start..ev.data_end];
+                let line = match memchr::memchr2(b'\n', b'\r', data) {
+                    Some(e) => &data[..e],
+                    None => data,
+                };
+                let first: Option<u8> = line.iter().copied().find(|&c| !matches!(c, b' ' | b'\t'));
                 if !matches!(first, None | Some(b'{') | Some(b'[')) {
                     continue;
                 }
@@ -122,6 +128,8 @@ enum Piece {
     Opaque,
     Blob,
     Mime,
+    /// A tool description offered to a model: `tool_description`.
+    Desc,
     Skip,
 }
 
@@ -179,6 +187,13 @@ fn ask_piece(rest: &[PathSeg<'_>]) -> Piece {
         [PathSeg::Key(b"message")] | [PathSeg::Key(b"systemPrompt")] => Piece::Text,
         [PathSeg::Key(b"url")] => Piece::Url,
         [PathSeg::Key(b"messages"), _, PathSeg::Key(b"content"), tail @ ..] => sampling_piece(tail),
+        // Tools offered to the client's model in a sampling request (2025-11-25), read as in `tools/list`.
+        [PathSeg::Key(b"tools"), _, PathSeg::Key(b"description")] => Piece::Desc,
+        [PathSeg::Key(b"tools"), _, PathSeg::Key(b"inputSchema" | b"outputSchema"), ..]
+            if matches!(last_key(rest), Some(b"description")) =>
+        {
+            Piece::Desc
+        }
         [PathSeg::Key(b"requestedSchema"), ..] => match last_key(rest) {
             Some(b"description") | Some(b"title") => Piece::Text,
             _ => Piece::Skip,
@@ -237,6 +252,7 @@ impl<'b> Msg<'b, '_> {
         match piece {
             Piece::Text => self.push(s, kind),
             Piece::Url => self.push(s, SpanKind::Url),
+            Piece::Desc => self.push(s, SpanKind::ToolDescription),
             Piece::Opaque => self.out.opaque_parts += 1,
             Piece::Blob => self.blobs.push((owner, s)),
             Piece::Mime => {
@@ -485,7 +501,7 @@ mod tests {
             if i > 0 {
                 body.push(',');
             }
-            let v = if i % 500 == 0 {
+            let v = if i.is_multiple_of(500) {
                 format!("e{i}")
             } else {
                 String::new()
@@ -519,7 +535,7 @@ mod tests {
                 body.push(',');
             }
             // `dGV4dA==` is "text".
-            let mime = if i % 500 == 0 {
+            let mime = if i.is_multiple_of(500) {
                 "text/plain"
             } else {
                 "image/png"

@@ -596,7 +596,7 @@ mod tests {
             }
             let (role, text) = if i % 500 == 1 {
                 ("tool", format!("m{i}"))
-            } else if i % 500 == 0 {
+            } else if i.is_multiple_of(500) {
                 ("system", format!("m{i}"))
             } else {
                 ("user", String::new())
