@@ -5,7 +5,8 @@
 //!
 //! Finds http and https URLs, parses them with the `url` crate and reports the first matching shape per URL:
 //! a DNS-exfiltration host, an encoded path segment, a high-entropy parameter, a data-like key with a long
-//! value, or many parameters. Each finding covers the whole URL.
+//! value, or many parameters. URLs nested in a URL (an open redirect's target) are examined too. Each finding
+//! covers the whole URL.
 
 use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
 use url::{Host, Url};
@@ -96,6 +97,19 @@ struct ExfilShape {
 
 fn starts_with_ci(hay: &[u8], pat: &[u8]) -> bool {
     hay.len() >= pat.len() && hay[..pat.len()].eq_ignore_ascii_case(pat)
+}
+
+/// The start of the first `http://` or `https://` in `text[from..end]`, read up to `end`.
+fn nested_start(text: &[u8], mut from: usize, end: usize) -> Option<usize> {
+    while from < end {
+        let i = from + memchr::memchr2(b'h', b'H', &text[from..end])?;
+        let r = &text[i..end];
+        if starts_with_ci(r, b"https://") || starts_with_ci(r, b"http://") {
+            return Some(i);
+        }
+        from = i + 1;
+    }
+    None
 }
 
 /// A byte that can be part of a URL in running text. `'` and `)` are legal in a URL (RFC 3986 sub-delims)
@@ -388,16 +402,31 @@ impl ModuleInstance for ExfilShape {
             if e <= s + plen {
                 continue;
             }
-            // An invalid byte is read as U+FFFD, as the client reads it, and the URL is examined whole.
-            let url = String::from_utf8_lossy(&text[s..e]);
-            if let Some(variant) = self.classify(&url) {
-                out.push(ModFinding {
-                    variant: variant.to_owned(),
-                    start: s,
-                    end: e,
-                    confidence: confidence(variant),
-                    decoded: false,
-                });
+            // An invalid byte is read as U+FFFD, as the client reads it, and the URL is examined whole. An
+            // http(s) URL inside it (an open redirect's target, say) is a URL too: if the outer one is clean or
+            // its host allowed, each nested one is examined up to the next nested one (or the end), so every
+            // byte is parsed at most twice. A finding covers from where its URL starts to the end of the run.
+            let mut st = s;
+            let mut seg_end = e;
+            let mut next = nested_start(text, s + plen, e);
+            loop {
+                let url = String::from_utf8_lossy(&text[st..seg_end]);
+                if let Some(variant) = self.classify(&url) {
+                    out.push(ModFinding {
+                        variant: variant.to_owned(),
+                        start: st,
+                        end: e,
+                        confidence: confidence(variant),
+                        decoded: false,
+                    });
+                    break;
+                }
+                let Some(n) = next else {
+                    break;
+                };
+                st = n;
+                next = nested_start(text, n + 7, e);
+                seg_end = next.unwrap_or(e);
             }
         }
     }
@@ -557,5 +586,31 @@ mod tests {
                 out.into_iter().map(|f| (f.variant, f.confidence)).collect();
             assert_eq!(got, vec![(variant.to_owned(), conf)], "{text}");
         }
+    }
+
+    #[test]
+    fn r5_url_inside_an_allowed_url_is_examined() {
+        let inst = ExfilShape {
+            allow: vec!["google.com".to_owned()],
+        };
+        let t = "go https://www.google.com/url?q=https://0123456789abcdef0123456789abcdef.attacker.com/ now \
+                 and https://web.archive.org/web/2020/https://example.com/page end";
+        let cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            decoded: t.as_bytes(),
+            continued: false,
+        };
+        let mut out = Vec::new();
+        inst.scan(t.as_bytes(), &cx, &mut out);
+        let got: Vec<(String, usize, usize)> = out
+            .into_iter()
+            .map(|f| (f.variant, f.start, f.end))
+            .collect();
+        let s = t.find("https://0123").unwrap();
+        let e = t.find(" now").unwrap();
+        assert_eq!(got, vec![("dns-label".to_owned(), s, e)]);
     }
 }
