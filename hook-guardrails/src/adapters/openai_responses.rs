@@ -5,7 +5,8 @@
 //!
 //! Request: `instructions` is `system`; `input` is a string (`user`) or a list of items. Message items take
 //! their kind from `role`; `function_call` / `custom_tool_call` arguments are `tool_call`; `*_output` items
-//! are `tool_result`; reasoning items (`summary[].text`, `content[].text`) are `reasoning`. Built-in tool calls
+//! are `tool_result`; reasoning items (`summary[].text`, `content[].text`) are `reasoning`; an item of a type
+//! this adapter doesn't know has its text read like a message's, kind from its `role`. Built-in tool calls
 //! carry their payload elsewhere, also `tool_call`: `local_shell_call` `action.command[]`, `shell_call`
 //! `action.commands[]`, `apply_patch_call` `operation.diff`, `code_interpreter_call` `code` and `computer_call`
 //! `action.text`; `shell_call_output` `output[].stdout/stderr` and code interpreter `outputs[].logs` are
@@ -527,7 +528,9 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
         b"reasoning" => Some((SpanKind::Reasoning, it.encrypted || side == Side::Stream)),
         b"mcp_call" => Some((SpanKind::ToolResult, false)),
         t if t.ends_with(b"_output") => Some((SpanKind::ToolResult, false)),
-        _ => None,
+        // An item type this adapter doesn't know: its text is still read by the receiver, so screen it as a
+        // message from its role rather than drop it unscreened.
+        _ => Some((role_kind(&it.role, side), false)),
     };
     // A caller's system/developer message is history wherever it sits (GUARDRAILS §11a O12).
     let text_new = new && !(side == Side::Request && matches!(text, Some((SpanKind::System, _))));

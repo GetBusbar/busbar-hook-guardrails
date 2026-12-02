@@ -93,7 +93,7 @@ fn a2a_history_roles_many_messages() {
         } else {
             String::new()
         };
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             body.push_str(&format!(
                 "{{\"role\":\"user\",\"parts\":[{{\"kind\":\"text\",\"text\":\"{text}\"}}]}}"
             ));
@@ -155,7 +155,7 @@ fn mcp_elicitation_answers_many_entries() {
         if i > 0 {
             body.push(',');
         }
-        let v = if i % 1000 == 0 {
+        let v = if i.is_multiple_of(1000) {
             format!("e{i}")
         } else {
             String::new()
@@ -194,7 +194,7 @@ fn mcp_blob_media_types_many_blobs() {
             body.push(',');
         }
         // `dGV4dA==` is "text".
-        let mime = if i % 1000 == 0 {
+        let mime = if i.is_multiple_of(1000) {
             "text/plain"
         } else {
             "image/png"

@@ -16,6 +16,10 @@
 //!   `raw` + `mediaType`, `url` or `data`); roles are `ROLE_USER`/`ROLE_AGENT`; results are wrapped as
 //!   `{task}`, `{message}`, `{statusUpdate}` or `{artifactUpdate}`.
 //!
+//! Every protobuf JSON parser also accepts a field's original proto name, so those are read wherever the
+//! adapter reads a field: `request` (v0.3 SendMessageRequest), `msg` (v0.3 responses), `update` (v0.3
+//! TaskStatus), `status_update`, `artifact_update`, `artifact_id`, `last_chunk` and `media_type`.
+//!
 //! Responses are recognised by shape (GUARDRAILS §2), not by method: a result is a Message (`parts`), a Task
 //! (`status.message.parts`, `history[].parts`, `artifacts[].parts`), a status update (`status.message.parts`),
 //! an artifact update (`artifact.parts`) or a task list (`tasks[]`). The JSON-RPC `result` wrapper is optional,
@@ -203,7 +207,7 @@ fn strip_root<'p, 'b>(
                 Some((batch, 0, rest))
             }
             // HTTP+JSON: the body is the SendMessageRequest.
-            [PathSeg::Key(b"message"), rest @ ..] => Some((batch, 0, rest)),
+            [PathSeg::Key(b"message" | b"request"), rest @ ..] => Some((batch, 0, rest)),
             _ => None,
         };
     }
@@ -212,9 +216,11 @@ fn strip_root<'p, 'b>(
         _ => p,
     };
     Some(match p {
-        [PathSeg::Key(b"task" | b"message" | b"statusUpdate" | b"artifactUpdate"), rest @ ..] => {
-            (batch, 0, rest)
-        }
+        // Protobuf field names too: `msg` (v0.3), `status_update`, `artifact_update`.
+        [PathSeg::Key(
+            b"task" | b"message" | b"msg" | b"statusUpdate" | b"status_update" | b"artifactUpdate"
+            | b"artifact_update",
+        ), rest @ ..] => (batch, 0, rest),
         [PathSeg::Key(b"tasks"), PathSeg::Index(t), rest @ ..] => {
             (batch, t.saturating_add(1), rest)
         }
@@ -225,7 +231,9 @@ fn strip_root<'p, 'b>(
 /// Which message or artifact a path (relative to the A2A object) is in, and the path inside it.
 fn classify<'p, 'b>(rest: &'p [PathSeg<'b>]) -> (Slot, u32, &'p [PathSeg<'b>]) {
     match rest {
-        [PathSeg::Key(b"status"), PathSeg::Key(b"message"), r @ ..] => (Slot::Status, 0, r),
+        [PathSeg::Key(b"status"), PathSeg::Key(b"message" | b"update"), r @ ..] => {
+            (Slot::Status, 0, r)
+        }
         [PathSeg::Key(b"history"), PathSeg::Index(i), r @ ..] => (Slot::History, *i, r),
         [PathSeg::Key(b"artifacts"), PathSeg::Index(i), r @ ..] => (Slot::Artifacts, *i, r),
         [PathSeg::Key(b"artifact"), r @ ..] => (Slot::ArtifactUpdate, 0, r),
@@ -243,7 +251,7 @@ impl<'b> Visitor<'b> for Doc<'b> {
         let buf = self.buf;
         match r {
             [PathSeg::Key(b"role")] => self.set_role(key, value(buf, s)),
-            [PathSeg::Key(b"artifactId")] if slot == Slot::ArtifactUpdate => {
+            [PathSeg::Key(b"artifactId" | b"artifact_id")] if slot == Slot::ArtifactUpdate => {
                 self.artifact_id = Some(value(buf, s));
             }
             // `content[]`: a v0.3 protobuf-JSON message's parts.
@@ -255,8 +263,8 @@ impl<'b> Visitor<'b> for Doc<'b> {
                     [PathSeg::Key(b"data"), ..] => part.data.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"bytes" | b"fileWithBytes" | b"file_with_bytes")]
                     | [PathSeg::Key(b"raw" | b"bytes")] => part.bytes.push(s),
-                    [PathSeg::Key(b"file"), PathSeg::Key(b"mimeType" | b"mediaType" | b"mime_type")]
-                    | [PathSeg::Key(b"mimeType" | b"mediaType")] => {
+                    [PathSeg::Key(b"file"), PathSeg::Key(b"mimeType" | b"mediaType" | b"mime_type" | b"media_type")]
+                    | [PathSeg::Key(b"mimeType" | b"mediaType" | b"mime_type" | b"media_type")] => {
                         part.text_media |= is_text_media(&value(buf, s))
                     }
                     [PathSeg::Key(b"file"), PathSeg::Key(b"uri" | b"url" | b"fileWithUri" | b"file_with_uri")]
@@ -281,8 +289,10 @@ impl<'b> Visitor<'b> for Doc<'b> {
             [PathSeg::Key(b"append")] | [PathSeg::Key(b"artifact"), PathSeg::Key(b"append")] => {
                 self.append |= on
             }
-            [PathSeg::Key(b"lastChunk")]
-            | [PathSeg::Key(b"artifact"), PathSeg::Key(b"lastChunk")] => self.last_chunk |= on,
+            [PathSeg::Key(b"lastChunk" | b"last_chunk")]
+            | [PathSeg::Key(b"artifact"), PathSeg::Key(b"lastChunk" | b"last_chunk")] => {
+                self.last_chunk |= on
+            }
             [PathSeg::Key(b"final")] => self.final_ |= on,
             [PathSeg::Key(b"artifact"), PathSeg::Key(b"index")] => {
                 self.artifact_index = super::index_num(raw);
@@ -577,7 +587,7 @@ mod tests {
             } else {
                 String::new()
             };
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 body.push_str(&format!(
                     "{{\"role\":\"user\",\"parts\":[{{\"kind\":\"text\",\"text\":\"{text}\"}}]}}"
                 ));
