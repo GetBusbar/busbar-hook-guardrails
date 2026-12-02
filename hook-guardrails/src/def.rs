@@ -221,7 +221,8 @@ pub struct MaskDef {
     /// ASCII placeholder; must not contain `"` or `\`.
     #[serde(default = "default_placeholder")]
     pub placeholder: String,
-    /// Keep the last N characters and fill the rest.
+    /// Keep the last N characters and fill the rest; spaces and hyphens are kept wherever they are, so the
+    /// value's grouping stays visible (`**** **** **** 1111`).
     #[serde(default)]
     pub partial: Option<PartialMask>,
 }
@@ -239,7 +240,7 @@ impl Default for MaskDef {
     }
 }
 
-/// Partial masking.
+/// Partial masking: the last `keep_last` characters and every space and hyphen are kept, the rest filled.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartialMask {
