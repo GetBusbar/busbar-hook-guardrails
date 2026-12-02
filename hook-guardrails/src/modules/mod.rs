@@ -214,8 +214,8 @@ pub type Opener = fn(&OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String>;
 mod generated {
     #![allow(missing_docs, unused_imports)]
     use super::{
-        json_fail, recursion_limit, CallCx, Inert, JsonFail, ModFinding, ModuleInstance, OpenCx,
-        Opener, ScanCx,
+        json_fail, recursion_limit, value_end, CallCx, Inert, JsonFail, ModFinding, ModuleInstance,
+        OpenCx, Opener, ScanCx,
     };
     include!(concat!(env!("OUT_DIR"), "/modules_gen.rs"));
 }
