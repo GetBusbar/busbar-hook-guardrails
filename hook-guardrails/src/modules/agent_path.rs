@@ -24,7 +24,7 @@ struct AgentPath {
     roots: Option<Vec<Root>>,
 }
 
-/// A path after decoding and normalisation (lowercased, `/` separators).
+/// A path after decoding and normalisation (`/` separators; lowercased unless resolved with `keep_case`).
 struct Resolved {
     drive: Option<u8>,
     home: bool,
@@ -67,7 +67,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
                                 cx.guardrail
                             ));
                         }
-                        let r = resolve(s.as_bytes());
+                        let r = resolve_with(s.as_bytes(), true);
                         if !(r.absolute || r.home) {
                             return Err(format!(
                                 "params.{}.roots: {s:?} is not an absolute path",
@@ -298,22 +298,29 @@ fn decode(tok: &[u8], buf: &mut Vec<u8>, tmp: &mut Vec<u8>) {
 /// root of absolute paths; kept and flagged as an escape past the start of a relative path or past `~`, whose
 /// parent is outside the home directory).
 fn resolve(raw: &[u8]) -> Resolved {
-    let b: Vec<u8> = raw
+    resolve_with(raw, false)
+}
+
+/// [`resolve`], keeping letter case when `keep_case` is set: POSIX paths are case-sensitive, so the allowed
+/// roots are compared that way. Drive-letter (Windows) paths are lowercased either way.
+fn resolve_with(raw: &[u8], keep_case: bool) -> Resolved {
+    let mut b: Vec<u8> = raw
         .iter()
-        .map(|&c| {
-            if c == b'\\' {
-                b'/'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
+        .map(|&c| if c == b'\\' { b'/' } else { c })
         .collect();
+    let drive_path = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/');
+    if !keep_case || drive_path {
+        b.make_ascii_lowercase();
+    }
     let had_sep = b.contains(&b'/');
     let mut pos = 0;
     let mut drive = None;
     let mut home = false;
     let mut absolute = false;
-    if b.len() >= 2 && b[0].is_ascii_lowercase() && b[1] == b':' && (b.len() == 2 || b[2] == b'/') {
+    if drive_path {
         drive = Some(b[0]);
         absolute = true;
         pos = 2;
@@ -473,6 +480,9 @@ impl AgentPath {
                     && text[start - 1] == b':'
                     && buf.starts_with(b"//")
                     && buf.get(2) != Some(&b'/');
+                // Roots are compared with letter case kept (see `resolve_with`).
+                let rc = resolve_with(&buf, true);
+                let cut_c = memchr::memchr(0, &buf).map(|p| resolve_with(&buf[..p], true));
                 let outside = |r: &Resolved| {
                     (r.absolute || r.home)
                         && !r.segs.is_empty()
@@ -483,7 +493,7 @@ impl AgentPath {
                                 && r.segs.starts_with(&root.segs)
                         })
                 };
-                if !url && both(&outside) {
+                if !url && (outside(&rc) || cut_c.as_ref().is_some_and(outside)) {
                     push("outside-root", 0.9);
                 }
             }
@@ -533,7 +543,7 @@ mod tests {
             roots: roots.map(|rs| {
                 rs.iter()
                     .map(|s| {
-                        let r = resolve(s.as_bytes());
+                        let r = resolve_with(s.as_bytes(), true);
                         Root {
                             drive: r.drive,
                             home: r.home,
@@ -629,6 +639,30 @@ mod tests {
         let got = found(&m, &text);
         assert!(got.contains(&pair("sensitive", "/etc/shadow")));
         assert_eq!(got.len(), 301);
+    }
+
+    #[test]
+    fn r5_roots_compare_posix_case() {
+        let m = module(Some(&["/home/agent"]));
+        assert_eq!(
+            found(&m, "cat /home/Agent/.config/app/token"),
+            vec![pair("outside-root", "/home/Agent/.config/app/token")]
+        );
+        assert!(found(&m, "cat /home/agent/notes.txt").is_empty());
+        let m = module(Some(&["/srv"]));
+        assert_eq!(found(&m, "ls /SRV/x"), vec![pair("outside-root", "/SRV/x")]);
+        // Drive-letter paths stay case-insensitive.
+        let m = module(Some(&["C:\\Work"]));
+        assert!(found(&m, "type c:\\work\\a.txt").is_empty());
+        assert_eq!(
+            found(&m, "type D:\\work\\a.txt"),
+            vec![pair("outside-root", "D:\\work\\a.txt")]
+        );
+        // The sensitive list still ignores case.
+        assert_eq!(
+            found(&module(None), "cat /ETC/Passwd"),
+            vec![pair("sensitive", "/ETC/Passwd")]
+        );
     }
 
     #[test]
