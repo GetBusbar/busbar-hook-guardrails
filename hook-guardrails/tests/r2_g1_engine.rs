@@ -10,6 +10,7 @@ use busbar_hook_guardrails::{
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
 
 fn input<'a>(bytes: &'a [u8], role: Role, wire: &'a str, ct: &'a str) -> Input<'a> {
     Input {
@@ -50,7 +51,7 @@ fn monitor_alert_counts_would_alert() {
 /// R12: a tap on a plain-text unit sees a value split across two windows whole through PRIOR_TAIL.
 #[test]
 fn tap_sees_a_plain_text_value_split_across_windows() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let mut i = input(b" 1111 1111 thanks", Role::Tap, "text", "text/plain");
     i.prior_tail = b"hello card 4111 1111";
     let v = g.screen(&i, &mut Scratch::default());
@@ -133,7 +134,7 @@ fn degraded_window_never_masks_a_bare_json_number() {
 /// PRIOR_TAIL.
 #[test]
 fn tap_counts_a_deferred_match_on_an_empty_final_window() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let first = b"contact card 4111 1111 1111 1111";
     let mut i = input(first, Role::Tap, "text", "text/plain");
     i.is_final = false;

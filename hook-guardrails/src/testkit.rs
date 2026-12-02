@@ -214,7 +214,7 @@ pub struct CorpusScanner {
 }
 
 impl CorpusScanner {
-    /// All guardrails at their default actions, for one direction.
+    /// All guardrails at their default actions, for one direction, compiled as the gate that carries them.
     pub fn new(dir: Direction) -> Result<CorpusScanner, String> {
         let cat = registry::catalogue()?;
         let rules = cat
@@ -228,7 +228,7 @@ impl CorpusScanner {
             ..Settings::default()
         };
         let scope = Scope::resolve(&settings.scope, None);
-        let compiled = compile(&cat.definitions, &settings, None, &scope, Role::Tap, dir)?;
+        let compiled = compile(&cat.definitions, &settings, None, &scope, Role::Gate, dir)?;
         Ok(CorpusScanner { compiled, dir })
     }
 

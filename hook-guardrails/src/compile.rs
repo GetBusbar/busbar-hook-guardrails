@@ -168,9 +168,12 @@ pub fn compile(
                 dir,
                 allowed,
             );
+            // A variant that enforces for any kind belongs to the gate, which counts its log kinds inline; a tap
+            // carries only monitor-mode and log/alert variants (GUARDRAILS §1.1, §2, O23), so no finding is
+            // counted by both.
             let keep = match role {
                 Role::Gate => resolved.any_enforcing(),
-                Role::Tap => resolved.any_active(),
+                Role::Tap => resolved.any_active() && !resolved.any_enforcing(),
             };
             if !keep {
                 continue;
@@ -374,5 +377,48 @@ variants:
         let mut ok = def;
         ok.variants[0].secret_group = 1;
         assert!(compile(&[ok], &settings, None, &scope, Role::Tap, Direction::Send).is_ok());
+    }
+
+    /// R7: an enforce-mode variant compiles into the gate only; a monitor-mode one into the tap only.
+    #[test]
+    fn taps_carry_only_variants_the_gate_does_not() {
+        let yaml = r#"
+id: test.roles
+version: 1
+title: t
+applies_to: { directions: [send], kinds: [user] }
+variants:
+  - id: v
+    class: format
+    pattern: 'key=[a-z]{4}'
+    default_action: mask
+"#;
+        let def = parse_definition("test.roles", yaml).expect("parse");
+        let kept = |mode: Mode, role: Role| -> usize {
+            let mut settings = Settings::default();
+            settings.rules.insert(
+                "test.roles".to_owned(),
+                RuleSettings {
+                    mode: Some(mode),
+                    ..RuleSettings::default()
+                },
+            );
+            let scope = Scope::resolve(&settings.scope, None);
+            compile(
+                std::slice::from_ref(&def),
+                &settings,
+                None,
+                &scope,
+                role,
+                Direction::Send,
+            )
+            .expect("compile")
+            .variants
+            .len()
+        };
+        assert_eq!(kept(Mode::Enforce, Role::Gate), 1);
+        assert_eq!(kept(Mode::Enforce, Role::Tap), 0);
+        assert_eq!(kept(Mode::Monitor, Role::Gate), 0);
+        assert_eq!(kept(Mode::Monitor, Role::Tap), 1);
     }
 }

@@ -14,6 +14,7 @@ use busbar_hook_guardrails::{
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
 
 fn input<'a>(bytes: &'a [u8], role: Role, wire: &'a str, ct: &'a str) -> Input<'a> {
     Input {
@@ -51,7 +52,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// raw end lies before the closing bytes of its event in PRIOR_TAIL.
 #[test]
 fn tap_counts_a_deferred_sse_finding_in_the_next_window() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let w1: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pay 4111 1111 1111 1111\"}}]}\n\n";
     let w2: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" thanks\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let mut i = input(w1, Role::Tap, "openai_chat", "text/event-stream");
@@ -70,7 +71,7 @@ fn tap_counts_a_deferred_sse_finding_in_the_next_window() {
 /// counted again.
 #[test]
 fn tap_does_not_recount_a_finding_inside_prior_tail() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let w1: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pay 4111 1111 1111 1111 now\"}}]}\n\n";
     let w2: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" thanks\"},\"finish_reason\":\"stop\"}]}\n\n";
     let mut i = input(w2, Role::Tap, "openai_chat", "text/event-stream");
@@ -146,6 +147,11 @@ fn whole_call_modules_honour_the_deadline() {
     let v = g.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Fail(FailReason::Deadline));
 
+    // A tap carries content.size only in monitor mode (R7).
+    let g = Guardrails::open(
+        br#"{"rules": {"content.size": {"mode": "monitor"}}, "params": {"content.size": {"max_body_bytes": 100000}}}"#,
+    )
+    .expect("open");
     i.role = Role::Tap;
     let v = g.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Abstain);

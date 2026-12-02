@@ -11,6 +11,7 @@ use busbar_hook_guardrails::{
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
 const SSE: &str = "text/event-stream";
 
 fn input<'a>(bytes: &'a [u8], dir: Direction, role: Role, wire: &'a str, ct: &'a str) -> Input<'a> {
@@ -45,7 +46,7 @@ const FINISH: &str =
 /// is reparsed from its first event boundary, not only from the start of its last event.
 #[test]
 fn tap_sees_a_value_split_across_events_of_the_tail() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let e2 = delta(" 1111 1111");
     let cut = e2.find("1111 11").expect("cut") + "1111 11".len();
     let tail = format!("\"}}}}]}}\n\n{}{}", delta("card 4111 1111"), &e2[..cut]);

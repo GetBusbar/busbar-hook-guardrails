@@ -8,6 +8,7 @@ use busbar_hook_guardrails::{
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
 
 fn input<'a>(bytes: &'a [u8], dir: Direction, role: Role, fmt: &'a str, ct: &'a str) -> Input<'a> {
     Input {
@@ -123,7 +124,7 @@ fn match_running_into_the_holdback_is_deferred() {
 
 #[test]
 fn tap_never_changes_traffic_and_counts_would_mask() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let body = br#"{"messages":[{"role":"user","content":"card 4111111111111111"}]}"#;
     let v = g.screen(
         &input(
@@ -137,6 +138,43 @@ fn tap_never_changes_traffic_and_counts_would_mask() {
     );
     assert_eq!(v.decision, Decision::Abstain);
     assert!(v.counts.iter().any(|c| c.metric == Metric::WouldMask));
+}
+
+/// R7: an enforce-mode variant belongs to the gate alone. A tap in the same scope neither counts `would_mask`
+/// for it nor counts it `detected` a second time.
+#[test]
+fn tap_does_not_count_an_enforce_mode_finding() {
+    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let body = br#"{"messages":[{"role":"user","content":"card 4111111111111111"}]}"#;
+    let card = |v: &busbar_hook_guardrails::Verdict, m: Metric| {
+        v.counts
+            .iter()
+            .any(|c| c.metric == m && c.guardrail.as_deref() == Some("pii.payment-card"))
+    };
+    let gate = g.screen(
+        &input(
+            body,
+            Direction::Send,
+            Role::Gate,
+            "openai_chat",
+            "application/json",
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(card(&gate, Metric::Detected), "{:?}", gate.counts);
+    let tap = g.screen(
+        &input(
+            body,
+            Direction::Send,
+            Role::Tap,
+            "openai_chat",
+            "application/json",
+        ),
+        &mut Scratch::default(),
+    );
+    assert_eq!(tap.decision, Decision::Abstain);
+    assert!(!card(&tap, Metric::WouldMask), "{:?}", tap.counts);
+    assert!(!card(&tap, Metric::Detected), "{:?}", tap.counts);
 }
 
 #[test]

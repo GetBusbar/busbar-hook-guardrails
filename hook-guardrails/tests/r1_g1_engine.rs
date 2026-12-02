@@ -8,6 +8,7 @@ use busbar_hook_guardrails::{
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
 
 fn input<'a>(bytes: &'a [u8], dir: Direction, role: Role, ct: &'a str) -> Input<'a> {
     Input {
@@ -33,7 +34,7 @@ fn has(v: &busbar_hook_guardrails::Verdict, m: Metric) -> bool {
 #[test]
 fn tap_counts_a_whole_call_finding_as_would_block() {
     let g = Guardrails::open(
-        br#"{"rules": {"content.size": {"mode": "enforce"}}, "params": {"content.size": {"max_body_bytes": 10}}}"#,
+        br#"{"rules": {"content.size": {"mode": "monitor"}}, "params": {"content.size": {"max_body_bytes": 10}}}"#,
     )
     .expect("open");
     let body = br#"{"messages":[{"role":"user","content":"hello there"}]}"#;
@@ -57,6 +58,8 @@ fn history_findings_are_masked_but_not_counted() {
     assert!(matches!(v.decision, Decision::Rewrite(_)));
     assert!(!has(&v, Metric::Masked), "{:?}", v.counts);
     assert!(!has(&v, Metric::Detected), "{:?}", v.counts);
+    // A tap carries the card only in monitor mode (R7), and counts no history finding either.
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let v = g.screen(
         &input(body, Direction::Send, Role::Tap, "application/json"),
         &mut Scratch::default(),
@@ -66,7 +69,7 @@ fn history_findings_are_masked_but_not_counted() {
 
 #[test]
 fn tap_counts_a_value_ending_at_the_prior_tail_boundary() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let tail = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"card 4111 1111 1111 1111",
@@ -85,6 +88,7 @@ fn tap_counts_a_value_ending_at_the_prior_tail_boundary() {
     let v = g.screen(&i, &mut Scratch::default());
     assert!(has(&v, Metric::WouldMask), "{:?}", v.counts);
     // A gate already handled it before releasing it.
+    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     i.role = Role::Gate;
     let v = g.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Abstain);

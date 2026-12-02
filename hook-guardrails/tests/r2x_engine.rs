@@ -14,6 +14,10 @@ const SSE: &str = "text/event-stream";
 const DENY_DELETE: &str = r#"{"rules": {"agent.tool-acl": {"mode": "enforce"}},
     "params": {"agent.tool-acl": {"deny": ["delete_*"]}}}"#;
 
+/// The same deny list in monitor mode: the variant a tap carries (R7).
+const DENY_DELETE_MONITOR: &str = r#"{"rules": {"agent.tool-acl": {"mode": "monitor"}},
+    "params": {"agent.tool-acl": {"deny": ["delete_*"]}}}"#;
+
 fn input<'a>(bytes: &'a [u8], role: Role, tail: &'a [u8]) -> Input<'a> {
     Input {
         bytes,
@@ -71,7 +75,7 @@ fn tool_acl_sees_an_event_straddling_the_window_start() {
 /// again on the next one.
 #[test]
 fn tool_acl_does_not_recount_an_event_in_the_released_context() {
-    let g = Guardrails::open(DENY_DELETE.as_bytes()).expect("open");
+    let g = Guardrails::open(DENY_DELETE_MONITOR.as_bytes()).expect("open");
     let tail = format!("\"}}}}]}}\n\n{}", tool_call("delete_db"));
     let bytes = delta("done");
     let v = g.screen(

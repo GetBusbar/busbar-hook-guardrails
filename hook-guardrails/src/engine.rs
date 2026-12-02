@@ -403,7 +403,7 @@ impl Guardrails {
                         count(counts, Metric::Blocked, Some(gid));
                         return Decision::Reject(RejectReason::Blocked(gid.clone()));
                     }
-                    // A tap never blocks: it counts what the gate would do.
+                    // A tap never blocks (and carries no enforce-mode variant: compile).
                     count(counts, Metric::WouldBlock, Some(gid));
                 }
                 (_, a) => count_soft(counts, dir, mode, a, gid),
@@ -554,7 +554,7 @@ impl Guardrails {
             let agid = av.gid.clone();
 
             if !gate {
-                // Taps never act; an enforce-mode variant in a tap is counted as what it would do.
+                // Taps never act. Taps carry no enforce-mode variant (compile), so this only guards against one.
                 if counted && !held {
                     count(counts, Metric::Detected, Some(&gid));
                     count(counts, would(action), Some(&agid));
