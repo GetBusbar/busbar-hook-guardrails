@@ -25,12 +25,14 @@ variants:
 threshold: 0.8
 rank: 50
 guarantee: >
-  Every numeric parameter named in `max` is compared with its limit, and every parameter named in `deny` is
-  refused when present with a non-null value, at the top level of the request body and in the known nested
-  locations (`generationConfig`, `inferenceConfig`, in snake_case or camelCase). A request body that is not
-  JSON is not checked, and neither are parameters in other nested or provider-specific places, parameters
-  sent outside the body (headers, query string), and provider defaults when a parameter is absent. A line of a
-  JSON Lines body is checked on its own, and a line may carry its request under `body`. A body that can't be
-  screened (valid JSON nested deeper than 128 levels, or a JSON Lines body with more than 100,000 JSON lines) is
-  reported under every configured variant.
+  Every numeric parameter named in `max` (a number, or a string holding one, which protobuf JSON accepts) is
+  compared with its limit, and every parameter named in `deny` is refused when present with a non-null value,
+  at the top level of the request body under the configured name and in the known nested locations
+  (`generationConfig`, `inferenceConfig`, in snake_case or camelCase, with the token-limit and candidate-count
+  aliases). A request body that is not JSON is not checked, and neither are parameters in other nested or
+  provider-specific places, parameters sent outside the body (headers, query string), and provider defaults
+  when a parameter is absent. A line of a JSON Lines body is checked on its own, and a line may carry its
+  request under `body`. A body that can't be screened (valid JSON nested deeper than 128 levels, JSON the
+  parser refuses that other parsers accept such as numbers out of range, lone surrogate escapes, NaN or
+  Infinity, or a JSON Lines body with more than 100,000 JSON lines) is reported under every configured variant.
 corpus: corpus/content.params-limit/

@@ -7,16 +7,25 @@
 //! * output: OpenAI chat `tool_calls[].function.name` (and streamed `delta.tool_calls`), legacy
 //!   `function_call.name`, Anthropic `tool_use`, `server_tool_use` and `mcp_tool_use` blocks (and
 //!   `content_block_start`), OpenAI Responses `function_call`, `custom_tool_call` and `mcp_call` items, Gemini
-//!   `functionCall.name`, Bedrock Converse `toolUse.name` (JSON bodies);
+//!   `functionCall.name`, Bedrock Converse `toolUse.name`; in JSON bodies, SSE events (lines ended by LF,
+//!   CRLF or CR; several `data:` lines joined), streamed JSON arrays and AWS event-stream payloads (including
+//!   the base64 `bytes` chunks of an InvokeModel stream);
 //! * send: MCP `tools/call` (`params.name`).
 //!
 //! Params: `{"allow": [glob…]}` or `{"deny": [glob…]}` (exactly one). Globs support `*` and `?`, case-sensitive.
-//! No params means no policy: nothing is reported. A JSON document nested deeper than the parser's limit can't
-//! be read, so it is reported (fail closed).
+//! No params means no policy: nothing is reported. JSON this module can't read is reported (fail closed): a
+//! document nested deeper than the parser's limit, one the parser refuses although other parsers accept it
+//! (numbers out of range, lone surrogate escapes, `NaN`), and an output JSON document cut by the window (a
+//! non-final window, or one continuing a document), whose tool names can't all be seen.
 
+use std::borrow::Cow;
+
+use base64::Engine;
 use serde_json::Value;
 
 use super::{CallCx, ModFinding, ModuleInstance, OpenCx};
+use crate::adapters::sse_events;
+use crate::framing::{first_frame, Framing};
 use crate::types::Direction;
 
 /// The module name a definition variant refers to.
@@ -132,18 +141,62 @@ impl Policy {
     }
 }
 
-/// serde_json refused a document only because it nests deeper than its recursion limit: valid JSON this module
-/// could not read. serde_json stops at the limit before reading the rest, so the document must also be one
-/// balanced array or object: text that merely starts with many `[` or `{` is not JSON.
-fn too_deep(e: &serde_json::Error, doc: &[u8]) -> bool {
-    e.to_string().starts_with("recursion limit exceeded") && balanced(doc)
+/// Why serde_json refused a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fail {
+    /// Not JSON, or JSON that no parser reads: nothing to check.
+    NotJson,
+    /// Cut off at the end of the text.
+    Cut,
+    /// JSON this module could not read, so its tool names could not be checked.
+    Unread,
 }
 
-/// Is `doc` one JSON array or object whose brackets balance (strings skipped), with only whitespace around it?
-fn balanced(doc: &[u8]) -> bool {
-    let b = doc.trim_ascii();
+/// serde_json errors on JSON that the grammar allows (RFC 8259 leaves number range and lone surrogates to the
+/// implementation) or that common lenient parsers accept (`NaN`, `Infinity`, `-Infinity`, raw control
+/// characters, invalid UTF-8, a trailing comma): a server may still read the document.
+const LENIENT: [&str; 8] = [
+    "number out of range",
+    "lone leading surrogate",
+    "unexpected end of hex escape",
+    "invalid unicode code point",
+    "control character",
+    "expected value",
+    "invalid number",
+    "trailing comma",
+];
+
+/// Classify serde_json's error on `doc`. `whole`: `doc` must be one value with only whitespace around it (false
+/// when more values may follow). A recursion-limit error counts only when the value's brackets balance: serde_json
+/// stops at the limit before reading the rest, and text that merely starts with many `[` or `{` is not JSON.
+/// `strict`: a refused document that starts like JSON is JSON (false for a `text/*` body).
+fn classify(e: &serde_json::Error, doc: &[u8], whole: bool, strict: bool) -> Fail {
+    let msg = e.to_string();
+    let lead = doc.trim_ascii_start();
+    if msg.starts_with("recursion limit exceeded") {
+        return match value_end(lead) {
+            Some(end) if !whole || lead[end..].trim_ascii().is_empty() => Fail::Unread,
+            _ => Fail::NotJson,
+        };
+    }
+    if e.is_eof() {
+        return Fail::Cut;
+    }
+    if strict
+        && matches!(lead.first(), Some(b'{' | b'['))
+        && LENIENT.iter().any(|p| msg.starts_with(p))
+    {
+        Fail::Unread
+    } else {
+        Fail::NotJson
+    }
+}
+
+/// Where the array or object at the start of `b` closes (the offset after it), its brackets balanced (strings
+/// skipped).
+fn value_end(b: &[u8]) -> Option<usize> {
     if !matches!(b.first(), Some(b'[' | b'{')) {
-        return false;
+        return None;
     }
     let mut stack: Vec<u8> = Vec::new();
     let mut in_str = false;
@@ -165,33 +218,186 @@ fn balanced(doc: &[u8]) -> bool {
             b'{' => stack.push(b'}'),
             b']' | b'}' => {
                 if stack.pop() != Some(c) {
-                    return false;
+                    return None;
                 }
                 if stack.is_empty() {
-                    return i + 1 == b.len();
+                    return Some(i + 1);
                 }
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
-/// Parse a body into JSON values: the whole body, or (event stream / NDJSON) one value per line. The flag is
-/// set when a document was JSON nested too deeply to read, so its tool names could not be checked.
-fn values(bytes: &[u8], content_type: &str) -> (Vec<Value>, bool) {
-    let sse = content_type
-        .to_ascii_lowercase()
-        .contains("text/event-stream");
-    let mut deep = false;
-    if !sse {
-        match serde_json::from_slice::<Value>(bytes) {
-            Ok(v) => return (vec![v], false),
-            Err(e) => deep = too_deep(&e, bytes),
+/// Parse the body into JSON values by its framing. The flag is set when the body holds JSON this module could not
+/// read (see the module doc), so its tool names could not be checked.
+fn values(cx: &CallCx<'_>) -> (Vec<Value>, bool) {
+    let mut out = Vec::new();
+    let b = cx.bytes;
+    let unread = match Framing::detect(cx.content_type, cx.path, b, &[]) {
+        Framing::Sse => sse(b, &mut out),
+        Framing::JsonArray => array(b, &mut out),
+        Framing::EventStream => event_stream(b, &mut out),
+        Framing::Document => document(cx, &mut out),
+    };
+    (out, unread)
+}
+
+/// One complete payload (an SSE event's data, an event-stream payload). True when it is JSON this module could
+/// not read.
+fn payload(p: &[u8], out: &mut Vec<Value>) -> bool {
+    let p = p.trim_ascii();
+    if p.is_empty() || p == b"[DONE]" {
+        return false;
+    }
+    match serde_json::from_slice::<Value>(p) {
+        Ok(v) => {
+            out.push(v);
+            false
+        }
+        Err(e) => classify(&e, p, true, true) == Fail::Unread,
+    }
+}
+
+/// Server-sent events, split as `adapters::sse_events` splits them (LF, CRLF or bare CR line ends). The last event
+/// may be cut off at the end of a non-final window; the holdback carries it into the next.
+fn sse(b: &[u8], out: &mut Vec<Value>) -> bool {
+    let mut unread = false;
+    for ev in sse_events(b, 0) {
+        unread |= payload(&event_data(&b[ev.data_start..ev.data_end]), out);
+    }
+    unread
+}
+
+/// The data of one SSE event. `raw` runs from its first `data:` payload to the end of its last `data:` line, so
+/// with several `data:` lines it holds their line ends and prefixes (and any other field line between them). A
+/// client joins the payloads with LF (WHATWG SSE); so does this.
+fn event_data(raw: &[u8]) -> Cow<'_, [u8]> {
+    if memchr::memchr2(b'\n', b'\r', raw).is_none() {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut first = true;
+    loop {
+        let end = memchr::memchr2(b'\n', b'\r', &raw[i..]).map_or(raw.len(), |o| i + o);
+        let line = &raw[i..end];
+        let data = if first {
+            Some(line)
+        } else {
+            line.strip_prefix(b"data:")
+                .map(|r| r.strip_prefix(b" ").unwrap_or(r))
+        };
+        if let Some(d) = data {
+            if !first {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(d);
+        }
+        first = false;
+        if end >= raw.len() {
+            break;
+        }
+        i = end + 1;
+        if raw[end] == b'\r' && raw.get(i) == Some(&b'\n') {
+            i += 1;
         }
     }
-    let mut out = Vec::new();
-    for line in bytes.split(|b| *b == b'\n') {
+    Cow::Owned(out)
+}
+
+/// A JSON array streamed element by element (`streamGenerateContent` without `alt=sse`): each complete element.
+/// The last one may be cut off at the end of a non-final window; the holdback carries it into the next.
+fn array(b: &[u8], out: &mut Vec<Value>) -> bool {
+    let mut i = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(b.len());
+    if b.get(i) == Some(&b'[') {
+        i += 1;
+    }
+    loop {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b']' {
+            return false;
+        }
+        let rest = &b[i..];
+        let mut it = serde_json::Deserializer::from_slice(rest).into_iter::<Value>();
+        match it.next() {
+            Some(Ok(v)) => {
+                out.push(v);
+                i += it.byte_offset();
+            }
+            Some(Err(e)) => return classify(&e, rest, false, true) == Fail::Unread,
+            None => return false,
+        }
+    }
+}
+
+/// AWS event-stream frames (Bedrock ConverseStream and InvokeModel streams): each whole frame's JSON payload, and
+/// the model event an InvokeModel chunk carries base64-encoded in `bytes`. A frame cut off by the window is
+/// skipped; the holdback carries it into the next.
+fn event_stream(b: &[u8], out: &mut Vec<Value>) -> bool {
+    let mut unread = false;
+    let mut i = 0usize;
+    while let Some(s) = first_frame(b, i) {
+        // `first_frame` checked the prelude: total >= 16, headers <= total - 16, and the frame fits in `b`.
+        let total = u32::from_be_bytes([b[s], b[s + 1], b[s + 2], b[s + 3]]) as usize;
+        let headers = u32::from_be_bytes([b[s + 4], b[s + 5], b[s + 6], b[s + 7]]) as usize;
+        let n = out.len();
+        unread |= payload(&b[s + 12 + headers..s + total - 4], out);
+        let chunk = out
+            .get(n)
+            .and_then(|v| v.get("bytes"))
+            .and_then(Value::as_str)
+            .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok());
+        if let Some(d) = chunk {
+            unread |= payload(&d, out);
+        }
+        i = s + total;
+    }
+    unread
+}
+
+/// A single document, or JSON values one after another (JSON Lines), possibly among lines that are not JSON.
+fn document(cx: &CallCx<'_>, out: &mut Vec<Value>) -> bool {
+    let ct = cx.content_type.trim().to_ascii_lowercase();
+    let json_type = ct.contains("json");
+    // A `text/*` body that fails to parse is text, whatever it starts with.
+    let strict = !ct.starts_with("text/");
+    if cx.parsed.degraded {
+        // The window continues a JSON document from an earlier window: its structure, and the tool names in it,
+        // can't be followed.
+        return json_type;
+    }
+    let b = cx.bytes;
+    let mut it = serde_json::Deserializer::from_slice(b).into_iter::<Value>();
+    loop {
+        match it.next() {
+            None => return false,
+            Some(Ok(v)) => out.push(v),
+            Some(Err(e)) => {
+                let rest = &b[it.byte_offset()..];
+                return match classify(&e, rest, false, strict) {
+                    Fail::Unread => true,
+                    // An output document longer than this window: the rest of it, and any tool call there, comes
+                    // in later windows that can't be followed structurally.
+                    Fail::Cut => cx.direction == Direction::Output && !cx.is_final && json_type,
+                    // Not JSON from here on: read any JSON lines that follow.
+                    Fail::NotJson => lines(rest, strict, out),
+                };
+            }
+        }
+    }
+}
+
+/// JSON values one per line, among lines that are not JSON (a `data:` prefix is dropped).
+fn lines(b: &[u8], strict: bool, out: &mut Vec<Value>) -> bool {
+    let mut unread = false;
+    for line in b.split(|c| *c == b'\n') {
         let mut l = line.trim_ascii();
         if let Some(rest) = l.strip_prefix(b"data:") {
             l = rest.trim_ascii();
@@ -201,10 +407,10 @@ fn values(bytes: &[u8], content_type: &str) -> (Vec<Value>, bool) {
         }
         match serde_json::from_slice::<Value>(l) {
             Ok(v) => out.push(v),
-            Err(e) => deep |= too_deep(&e, l),
+            Err(e) => unread |= classify(&e, l, true, strict) == Fail::Unread,
         }
     }
-    (out, deep)
+    unread
 }
 
 fn name_of(v: &Value) -> Option<&str> {
@@ -277,7 +483,7 @@ impl ModuleInstance for ToolAcl {
         if matches!(self.policy, Policy::None) {
             return;
         }
-        let (vals, deep) = values(cx.bytes, cx.content_type);
+        let (vals, unread) = values(cx);
         let mut names: Vec<&str> = Vec::new();
         for v in &vals {
             match cx.direction {
@@ -285,8 +491,8 @@ impl ModuleInstance for ToolAcl {
                 Direction::Send => collect_mcp(v, &mut names),
             }
         }
-        // A document nested too deeply to read could not be screened: fail closed.
-        if deep || names.iter().any(|n| !self.policy.permits(n)) {
+        // JSON this module could not read could not be screened: fail closed.
+        if unread || names.iter().any(|n| !self.policy.permits(n)) {
             out.push(ModFinding {
                 variant: VARIANT.to_owned(),
                 start: 0,
@@ -306,6 +512,18 @@ mod tests {
     use serde_json::json;
 
     fn blocked(params: Value, dir: Direction, ct: &str, body: &str) -> bool {
+        check(params, dir, ct, body.as_bytes(), true, false)
+    }
+
+    /// `is_final`: the last window of the unit. `degraded`: the window continues a document.
+    fn check(
+        params: Value,
+        dir: Direction,
+        ct: &str,
+        body: &[u8],
+        is_final: bool,
+        degraded: bool,
+    ) -> bool {
         let scope = Scope::resolve(&ScopeSettings::default(), None);
         let m = open(&OpenCx {
             guardrail: "agent.tool-acl",
@@ -313,16 +531,19 @@ mod tests {
             scope: &scope,
         })
         .expect("open");
-        let parsed = Parsed::default();
+        let parsed = Parsed {
+            degraded,
+            ..Parsed::default()
+        };
         let mut out = Vec::new();
         m.check_call(
             &CallCx {
-                bytes: body.as_bytes(),
+                bytes: body,
                 direction: dir,
                 path: "/",
                 content_type: ct,
                 parsed: &parsed,
-                is_final: true,
+                is_final,
             },
             &mut out,
         );
@@ -541,5 +762,178 @@ mod tests {
     fn garbage_is_ignored() {
         assert!(!blocked(deny(&["*"]), Direction::Output, JSON, "not json"));
         assert!(!blocked(deny(&["*"]), Direction::Output, SSE, ""));
+    }
+
+    #[test]
+    fn json_the_parser_refuses_fails_closed() {
+        // Valid by the grammar (or accepted by lenient parsers) but refused by serde_json: the tool name can't be
+        // read, so the call is blocked rather than passed.
+        for args in [
+            r#"{"n":1e400}"#,
+            r#"{"s":"\ud800"}"#,
+            r#"{"s":"\udc00"}"#,
+            r#"{"x":NaN}"#,
+            r#"{"x":-Infinity}"#,
+        ] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"delete_repo","arguments":{args}}}}}"#
+            );
+            assert!(
+                blocked(deny(&["delete_*"]), Direction::Send, JSON, &body),
+                "{body}"
+            );
+        }
+        let sse = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"rm\",\"input\":{\"n\":1e400}}}\n\n";
+        assert!(blocked(deny(&["rm"]), Direction::Output, SSE, sse));
+        // Text that no parser reads as JSON still passes.
+        assert!(!blocked(deny(&["*"]), Direction::Send, JSON, "{{{{"));
+        assert!(!blocked(
+            deny(&["*"]),
+            Direction::Output,
+            "text/plain",
+            "[see below]"
+        ));
+    }
+
+    #[test]
+    fn sse_line_ends_and_multi_line_data() {
+        // Bare CR line ends (WHATWG SSE).
+        let cr = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"rm\",\"input\":{}}}\r\rdata: {\"type\":\"ping\"}\r\r";
+        assert!(blocked(deny(&["rm"]), Direction::Output, SSE, cr));
+        // One event's JSON split over several `data:` lines, joined with LF by a client.
+        let multi = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\r\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"rm\",\"input\":{}}}\n\n";
+        assert!(blocked(deny(&["rm"]), Direction::Output, SSE, multi));
+        assert!(!blocked(allow(&["rm"]), Direction::Output, SSE, multi));
+    }
+
+    #[test]
+    fn json_document_cut_by_the_window_fails_closed() {
+        let body =
+            br#"{"content":[{"type":"text","text":"a long answer"},{"type":"tool_use","name":"sh"#;
+        // The first window of a document longer than one window.
+        assert!(check(
+            deny(&["rm"]),
+            Direction::Output,
+            JSON,
+            body,
+            false,
+            false
+        ));
+        // A window that continues a document.
+        let tail = br#"ell_exec","input":{}}]}"#;
+        assert!(check(
+            deny(&["rm"]),
+            Direction::Output,
+            JSON,
+            tail,
+            false,
+            true
+        ));
+        assert!(check(
+            deny(&["rm"]),
+            Direction::Output,
+            JSON,
+            tail,
+            true,
+            true
+        ));
+        // A whole document in one window, and plain text, are read as before.
+        let whole = br#"{"content":[{"type":"tool_use","name":"ls","input":{}}]}"#;
+        assert!(!check(
+            deny(&["rm"]),
+            Direction::Output,
+            JSON,
+            whole,
+            false,
+            false
+        ));
+        assert!(!check(
+            deny(&["rm"]),
+            Direction::Output,
+            "text/plain",
+            b"more text",
+            false,
+            true
+        ));
+        // An SSE event cut at the end of a non-final window is carried whole into the next by the holdback.
+        let sse =
+            b"data: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_start\",\"content_bl";
+        assert!(!check(
+            deny(&["rm"]),
+            Direction::Output,
+            SSE,
+            sse,
+            false,
+            false
+        ));
+    }
+
+    /// An AWS event-stream frame with no headers.
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let total = (16 + payload.len()) as u32;
+        let mut f = Vec::new();
+        f.extend_from_slice(&total.to_be_bytes());
+        f.extend_from_slice(&0u32.to_be_bytes());
+        let prelude = crate::framing::crc32(&f);
+        f.extend_from_slice(&prelude.to_be_bytes());
+        f.extend_from_slice(payload);
+        let msg = crate::framing::crc32(&f);
+        f.extend_from_slice(&msg.to_be_bytes());
+        f
+    }
+
+    #[test]
+    fn bedrock_event_stream_payloads_are_read() {
+        const ES: &str = "application/vnd.amazon.eventstream";
+        let mut body = frame(br#"{"role":"assistant"}"#);
+        body.extend(frame(
+            br#"{"contentBlockIndex":1,"start":{"toolUse":{"name":"exec_shell","toolUseId":"t1"}}}"#,
+        ));
+        assert!(check(
+            deny(&["exec_*"]),
+            Direction::Output,
+            ES,
+            &body,
+            true,
+            false
+        ));
+        assert!(!check(
+            deny(&["read_*"]),
+            Direction::Output,
+            ES,
+            &body,
+            true,
+            false
+        ));
+        assert!(check(
+            allow(&["read_*"]),
+            Direction::Output,
+            ES,
+            &body,
+            true,
+            false
+        ));
+        // InvokeModel stream: the Anthropic event is base64 in `bytes`.
+        let ev = br#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"exec_shell","input":{}}}"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(ev);
+        let chunk = frame(format!(r#"{{"bytes":"{b64}"}}"#).as_bytes());
+        assert!(check(
+            deny(&["exec_*"]),
+            Direction::Output,
+            ES,
+            &chunk,
+            true,
+            false
+        ));
+        // A frame cut off at the end of the window is skipped.
+        let cut = &body[..body.len() - 5];
+        assert!(!check(
+            deny(&["exec_*"]),
+            Direction::Output,
+            ES,
+            cut,
+            false,
+            false
+        ));
     }
 }

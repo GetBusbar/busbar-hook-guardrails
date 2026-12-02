@@ -29,7 +29,7 @@ mask:
 guarantee: >
   Approximate, per window. `fenced` reports every markdown fence (three or more backticks or tildes, up to
   three spaces of indent) that holds at least one non-blank line, through its closing fence or, when the
-  window ends first, to the end of the text; fences labelled text, txt or plaintext are skipped. A window
+  window ends first, to its last non-blank line; fences labelled text, txt, plain or plaintext are skipped. A window
   that starts inside a block can pair fences the wrong way round. `inline-heuristic` is a deterministic
   line score, not a parser: it needs at least three clearly code-like lines in a run (blank lines and up
   to two weaker lines may sit between them), so one-line snippets, short code and unusual languages are
