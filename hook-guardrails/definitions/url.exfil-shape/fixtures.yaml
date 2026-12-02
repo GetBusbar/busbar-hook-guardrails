@@ -103,8 +103,13 @@ cases:
     expect: []
   - name: value one short of the entropy length
     kind: assistant
-    text: "https://example.com/o?id=a1b2c3d4e5f6a7b8c9d0e1"
+    text: "https://example.com/o?id=k9Xq2Lm7Pz4Rt8Wv3Ny6Bc1"
     expect: []
+  - name: value at the entropy length
+    kind: assistant
+    text: "https://example.com/o?id=k9Xq2Lm7Pz4Rt8Wv3Ny6Bc1D"
+    expect:
+      - { variant: high-entropy-param, match: "https://example.com/o?id=k9Xq2Lm7Pz4Rt8Wv3Ny6Bc1D" }
   - name: data keys with short values
     kind: assistant
     text: "https://example.com/o?d=1&c=2&data=abc&payload=ok"
