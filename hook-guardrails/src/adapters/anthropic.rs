@@ -5,15 +5,16 @@
 //!
 //! Signed scope: `thinking` blocks (text plus `signature`) are signed and never edited; `redacted_thinking` is
 //! opaque. `tool_use.input` is an object: each string inside it is a `tool_call` (history) or, at output, a
-//! `tool_call` stream. Base64 `text/plain` documents are decoded and screened.
+//! `tool_call` stream. Base64 `text/*` documents are decoded and screened. Citation `cited_text` is assistant
+//! text (GUARDRAILS §2); a block of a type not listed here has its text fields screened as its message's text.
 
 use std::borrow::Cow;
 
 use super::{
-    is_text_media, key, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter,
-    Cx, Joiner, ParseError, Parsed,
+    index_num, is_text_media, key, push_base64, push_json, push_single, sse_events, tag_msg, value,
+    walk_one, Adapter, Cx, Joiner, ParseError, Parsed,
 };
-use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
+use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -72,6 +73,10 @@ enum Field {
     InputString,
     ToolResultText,
     Data,
+    /// A document's `title` or `context`.
+    Meta,
+    /// A citation's `cited_text`.
+    Cited,
 }
 
 struct Body<'b> {
@@ -129,6 +134,13 @@ impl<'a> Visitor<'a> for Body<'a> {
                 [Key(b"type")] => b.ty = value(self.buf, s).into_owned(),
                 [Key(b"text")] => b.texts.push((Field::Text, s)),
                 [Key(b"thinking")] => b.texts.push((Field::Thinking, s)),
+                [Key(b"citations"), Index(_), Key(b"cited_text")] => {
+                    b.texts.push((Field::Cited, s))
+                }
+                [Key(b"title" | b"context")] => b.texts.push((Field::Meta, s)),
+                [Key(b"content"), Index(n), Key(b"title" | b"context")] => {
+                    b.nested_at(*n).texts.push((Field::Meta, s))
+                }
                 // Tool results: string or block-list content (`tool_result`, `mcp_tool_result`, `search_result`,
                 // and blocks nested one level, such as a `search_result` inside a `tool_result`); code
                 // execution output; a text editor view.
@@ -188,7 +200,11 @@ impl<'a> Visitor<'a> for Body<'a> {
                 self.plain.push((index_at(p, 1), SpanKind::User, s));
             } else if path_is(p, &["system"]) || path_is(p, &["system", "*", "text"]) {
                 self.plain.push((None, SpanKind::System, s));
-            } else if path_is(p, &["tools", "*", "description"]) {
+            } else if path_is(p, &["tools", "*", "description"])
+                || (path_starts(p, &["tools", "*", "input_schema"])
+                    && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+            {
+                // The tool's description and every `description` in its input schema: the model reads both.
                 self.tool_desc.push(s);
             }
         }
@@ -232,7 +248,9 @@ fn push_nested(out: &mut Parsed, buf: &[u8], b: &Block, new: bool) {
                 for &(f, s) in &n.texts {
                     match f {
                         Field::Data => push_data(out, buf, n, s, SpanKind::ToolResult, new),
-                        Field::Text => push_single(out, buf, s, SpanKind::ToolResult, new, false),
+                        Field::Text | Field::Meta => {
+                            push_single(out, buf, s, SpanKind::ToolResult, new, false)
+                        }
                         _ => {}
                     }
                 }
@@ -254,7 +272,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         plain: Vec::new(),
         tool_desc: Vec::new(),
     };
-    json::walk(buf, 0, &mut v).map_err(|_| ParseError::Malformed("anthropic body"))?;
+    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("anthropic body"))?;
     // A body cut off at the end of the window leaves its last block open: screen what it has.
     if let Some(b) = v.cur.take() {
         v.blocks.push(b);
@@ -299,8 +317,11 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         match b.ty.as_slice() {
             b"text" => {
                 for &(f, s) in &b.texts {
-                    if f == Field::Text {
-                        push_single(out, buf, s, role(b.msg), new, false);
+                    match f {
+                        Field::Text => push_single(out, buf, s, role(b.msg), new, false),
+                        // Quoted source text is assistant text (GUARDRAILS §2).
+                        Field::Cited => push_single(out, buf, s, SpanKind::Assistant, new, false),
+                        _ => {}
                     }
                 }
             }
@@ -343,14 +364,16 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                 for &(f, s) in &b.texts {
                     match f {
                         Field::Data => push_data(out, buf, b, s, role(b.msg), new),
-                        Field::Text => push_single(out, buf, s, role(b.msg), new, false),
+                        Field::Text | Field::Meta => {
+                            push_single(out, buf, s, role(b.msg), new, false)
+                        }
                         _ => {}
                     }
                 }
             }
             b"image" | b"redacted_thinking" => out.opaque_parts += 1,
-            b"" => push_untyped(out, buf, b, role(b.msg), new),
-            _ => {}
+            // An unknown type (`compaction`, or one added later) or no type at all: its text is still screened.
+            _ => push_untyped(out, buf, b, role(b.msg), new),
         }
         tag_msg(out, from, b.msg);
     }
@@ -360,12 +383,23 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     Ok(())
 }
 
+/// Joined-stream delta families of one block: `key(family, index, 0)`. `F_ALL` is what `content_block_stop`
+/// closes, so a new family must be listed there too.
+const F_TEXT: u32 = 0;
+const F_THINKING: u32 = 1;
+const F_JSON: u32 = 2;
+const F_ALL: [u32; 3] = [F_TEXT, F_THINKING, F_JSON];
+
 /// One SSE event. Its strings are keyed after the walk, so an `index` member that follows `delta` still
 /// applies (JSON member order is not significant).
 struct Ev<'b> {
     buf: &'b [u8],
     index: u32,
     stop: bool,
+    /// A `content_block_start` of a `redacted_thinking` block: opaque, as in a whole body.
+    redacted: bool,
+    /// Citation `cited_text` strings (`citations_delta`, or a block start's `citations`).
+    cited: Vec<JStr>,
     /// Delta strings: `(family, kind, signed, string)`.
     deltas: Vec<(u32, SpanKind, bool, JStr)>,
     /// Strings in a `content_block_start` block's `input`.
@@ -378,7 +412,7 @@ struct Ev<'b> {
 impl<'a> Visitor<'a> for Ev<'_> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
-            if let Some(n) = std::str::from_utf8(raw).ok().and_then(|s| s.parse().ok()) {
+            if let Some(n) = index_num(raw) {
                 self.index = n;
             }
         }
@@ -391,13 +425,13 @@ impl<'a> Visitor<'a> for Ev<'_> {
             return;
         }
         let d = if path_is(p, &["delta", "text"]) {
-            Some((0, SpanKind::Assistant, false))
+            Some((F_TEXT, SpanKind::Assistant, false))
         } else if path_is(p, &["delta", "thinking"]) {
-            Some((1, SpanKind::Reasoning, true))
+            Some((F_THINKING, SpanKind::Reasoning, true))
         } else if path_is(p, &["delta", "partial_json"]) {
-            Some((2, SpanKind::ToolCall, false))
+            Some((F_JSON, SpanKind::ToolCall, false))
         } else if path_is(p, &["content_block", "text"]) {
-            Some((0, SpanKind::Assistant, false))
+            Some((F_TEXT, SpanKind::Assistant, false))
         } else {
             None
         };
@@ -405,11 +439,21 @@ impl<'a> Visitor<'a> for Ev<'_> {
             self.deltas.push((f, kind, signed, s));
             return;
         }
+        if path_is(p, &["delta", "citation", "cited_text"]) {
+            self.cited.push(s);
+            return;
+        }
         if !path_starts(p, &["content_block"]) {
             return;
         }
         let b = &mut self.block;
         match &p[1..] {
+            [Key(b"type")] => {
+                if &value(self.buf, s)[..] == b"redacted_thinking" {
+                    self.redacted = true;
+                }
+            }
+            [Key(b"citations"), Index(_), Key(b"cited_text")] => self.cited.push(s),
             [Key(b"input"), ..] => self.calls.push(s),
             [Key(b"content")]
             | [Key(b"content"), Index(_), Key(b"text")]
@@ -437,14 +481,22 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             buf,
             index: 0,
             stop: false,
+            redacted: false,
+            cited: Vec::new(),
             deltas: Vec::new(),
             calls: Vec::new(),
             block: Block::default(),
         };
-        // An event that is not JSON (or carries several `data:` lines) can't be screened: fail rather than
-        // pass it.
-        if json::walk(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
+        // An event that is not JSON (or carries several `data:` lines, or a second document after the first)
+        // can't be screened: fail rather than pass it.
+        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
             return Err(ParseError::Malformed("anthropic stream event"));
+        }
+        if v.redacted {
+            out.opaque_parts += 1;
+        }
+        for &s in &v.cited {
+            push_single(out, buf, s, SpanKind::Assistant, true, false);
         }
         let idx = v.index;
         for &(f, kind, signed, s) in &v.deltas {
@@ -463,8 +515,8 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             }
         }
         if v.stop {
-            for t in 0..3 {
-                joiner.close(out, key(t, idx, 0));
+            for f in F_ALL {
+                joiner.close(out, key(f, idx, 0));
             }
         }
     }

@@ -45,14 +45,16 @@ const JSON: &str = "application/json";
 #[test]
 fn escaped_field_keys_fail_the_parse() {
     for body in [
-        br#"{"messages":[{"role":"user","content":[{"type":"text","text":"secret"}]}]}"#.as_slice(),
-        br#"{"messages":[{"role":"user","content":[{"type":"text","text":"secret"}]}]}"#.as_slice(),
+        br#"{"messages":[{"role":"user","content":[{"type":"text","t\u0065xt":"secret"}]}]}"#
+            .as_slice(),
+        br#"{"mess\u0061ges":[{"role":"user","content":[{"type":"text","text":"secret"}]}]}"#
+            .as_slice(),
     ] {
         assert!(run(&anthropic::ADAPTER, body, Direction::Send, JSON, true).is_err());
     }
     for body in [
-        br#"{"messages":[{"role":"user","content":"secret"}]}"#.as_slice(),
-        br#"{"messages":[{"role":"user","content":"secret"}]}"#.as_slice(),
+        br#"{"messages":[{"role":"user","c\u006fntent":"secret"}]}"#.as_slice(),
+        br#"{"mess\u0061ges":[{"role":"user","content":"secret"}]}"#.as_slice(),
     ] {
         assert!(run(&openai_chat::ADAPTER, body, Direction::Send, JSON, true).is_err());
     }
