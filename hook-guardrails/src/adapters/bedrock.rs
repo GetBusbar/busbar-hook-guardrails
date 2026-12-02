@@ -9,9 +9,10 @@
 //!   `json`, search results and documents are `tool_result`; `document` with a text `format` (`txt`, `md`,
 //!   `html`, `csv`; also `markdown`, `text`) and base64 `source.bytes` is decoded and screened, `source.text` /
 //!   `source.content[].text` read as text, and a document's `context` follows the document; other documents,
-//!   `image`, `video` and `audio` are opaque. `reasoningContent.reasoningText.text` is `reasoning` and signed;
-//!   `redactedContent` is opaque. `toolConfig.tools[].toolSpec.description` and every `description` inside its
-//!   `inputSchema.json` are `tool_description`. New spans are those after the last assistant message.
+//!   `image` (also `guardContent.image`, here and in `system[]`), `video` and `audio` are opaque.
+//!   `reasoningContent.reasoningText.text` is `reasoning` and signed; `redactedContent` is opaque.
+//!   `toolConfig.tools[].toolSpec.description` and every `description` inside its `inputSchema.json` are
+//!   `tool_description`. New spans are those after the last assistant message.
 //!   `promptVariables.*.text` (values filled into a Prompt management prompt) are new `user` spans.
 //! - **Converse response:** `output.message.content[]`, the same blocks, all new.
 //! - **ConverseStream:** AWS event-stream binary framing (`application/vnd.amazon.eventstream`): prelude (total
@@ -19,10 +20,11 @@
 //!   checked, only bounds. `contentBlockDelta` payloads (`delta.text`, `delta.toolUse.input`,
 //!   `delta.reasoningContent.text`, `delta.toolResult[]` `text` and strings inside `json` as `tool_result`,
 //!   `delta.citation.sourceContent[].text` as `assistant`) are joined per `contentBlockIndex`;
-//!   `contentBlockStop` closes the block. A frame cut off at the end of the buffer is read as far as it goes. A
-//!   payload may start with JSON whitespace. Only the buffer's start resyncs to the first plausible message: a
-//!   message after it that doesn't parse fails the body (skipping it would pass its bytes unscreened). Header
-//!   parsing is bounded per buffer byte: a body that exhausts the bound while resyncing is malformed.
+//!   `contentBlockStop` closes the block; a `delta.image` is opaque. A frame cut off at the end of the buffer is
+//!   read as far as it goes. A payload may start with JSON whitespace. Only the buffer's start resyncs to the
+//!   first plausible message: a message after it that doesn't parse fails the body (skipping it would pass its
+//!   bytes unscreened). Header parsing is bounded per buffer byte: a body that exhausts the bound while
+//!   resyncing is malformed.
 //! - **InvokeModel** with an Anthropic Messages body (request with `anthropic_version`, response with
 //!   `content[]`) uses the Anthropic adapter. A request whose content blocks carry no `type` (Converse-shaped, as
 //!   Amazon Nova sends), and every request on a `converse` / `converse-stream` path, is read by the Converse
@@ -268,6 +270,11 @@ impl<'a> Visitor<'a> for Body<'a> {
         if !is_obj {
             return;
         }
+        // A system guardContent block may hold an image (GuardrailConverseContentBlock): the model reads it.
+        if self.request && path_is(p, &["system", "*", "guardContent", "image"]) {
+            self.opaque += 1;
+            return;
+        }
         let Some((msg, rest)) = self.block(p) else {
             return;
         };
@@ -286,6 +293,7 @@ impl<'a> Visitor<'a> for Body<'a> {
         if matches!(
             rest,
             [PathSeg::Key(b"image" | b"video" | b"audio")]
+                | [PathSeg::Key(b"guardContent"), PathSeg::Key(b"image")]
                 | [
                     PathSeg::Key(b"toolResult"),
                     PathSeg::Key(b"content"),
@@ -756,13 +764,17 @@ struct StreamEv<'b> {
 }
 
 impl<'a> Visitor<'a> for StreamEv<'a> {
-    fn enter(&mut self, p: &[PathSeg<'a>], _is_obj: bool) {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
         let (w, p) = unwrap(p);
         if w.is_some() {
             self.wrapper = w;
         }
         if path_is(p, &["delta"]) || path_is(p, &["start"]) {
             self.has_delta = true;
+        }
+        // An image delta (ImageBlockDelta) is model output that can't be screened.
+        if is_obj && path_is(p, &["delta", "image"]) {
+            self.opaque += 1;
         }
     }
 
