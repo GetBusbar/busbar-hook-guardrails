@@ -19,9 +19,11 @@
 //! Signed scope (GUARDRAILS §2, §11a O21): thought parts; any part carrying `thoughtSignature` (on a
 //! `functionCall` part this covers its arguments); and, conservatively, all model text of a turn (content or
 //! candidate) that has a thought part or a signature on a non-call part, because in streams the signature can
-//! arrive on a later, empty part. In a continued stream window (`prefix_len > 0`) the thought part may lie
-//! before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window shows no thinking
-//! (`thoughtsTokenCount` absent or 0).
+//! arrive on a later, empty part. In a continued stream window (`Cx::continued`, or `prefix_len > 0`) the
+//! thought part may lie before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window shows no
+//! thinking (`thoughtsTokenCount` absent or 0). The same evidence settles a stream part cut off by the end of
+//! the window: its `thought` / `thoughtSignature` may follow the text it qualifies, so unless the window shows
+//! no thinking, it signs its candidate's model text and its own tool calls.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -148,6 +150,8 @@ struct Part {
     sig: bool,
     call: bool,
     file: bool,
+    /// Cut off by the end of the buffer: `thought` / `thoughtSignature` may still follow.
+    cut: bool,
     nested_opaque: u32,
     mime: Vec<u8>,
     texts: Vec<(Field, JStr)>,
@@ -161,6 +165,7 @@ impl Part {
             sig: false,
             call: false,
             file: false,
+            cut: false,
             nested_opaque: 0,
             mime: Vec::new(),
             texts: Vec::new(),
@@ -245,7 +250,8 @@ impl<'b> Walk<'b> {
 
     /// Keep a part cut off by the end of the buffer.
     fn finish(&mut self) {
-        if let Some(part) = self.cur.take() {
+        if let Some(mut part) = self.cur.take() {
+            part.cut = true;
             self.parts.push(part);
         }
     }
@@ -447,20 +453,42 @@ fn emit_part(
         match f {
             Field::Text if part.thought => push_single(out, buf, s, SpanKind::Reasoning, new, true),
             Field::Text => push_single(out, buf, s, kind, new, part.sig || text_signed),
-            Field::Args | Field::Code => push_single(
-                out,
-                buf,
-                s,
-                SpanKind::ToolCall,
-                new,
-                part.sig || part.thought,
-            ),
-            Field::FnResponse | Field::CodeOutput => {
-                push_single(out, buf, s, SpanKind::ToolResult, new, part.sig)
-            }
-            Field::Data => push_data(out, buf, part, s, kind, new),
+            _ => emit_field(out, buf, part, f, s, kind, new),
         }
     }
+    count_opaque(out, part);
+}
+
+/// Emit one string of a part other than its `text` (the same rules for whole bodies and streams). `kind` is
+/// the kind of the part's decoded `inlineData`.
+fn emit_field(
+    out: &mut Parsed,
+    buf: &[u8],
+    part: &Part,
+    f: Field,
+    s: JStr,
+    kind: SpanKind,
+    new: bool,
+) {
+    match f {
+        Field::Text => {}
+        Field::Args | Field::Code => push_single(
+            out,
+            buf,
+            s,
+            SpanKind::ToolCall,
+            new,
+            part.sig || part.thought,
+        ),
+        Field::FnResponse | Field::CodeOutput => {
+            push_single(out, buf, s, SpanKind::ToolResult, new, part.sig)
+        }
+        Field::Data => push_data(out, buf, part, s, kind, new),
+    }
+}
+
+/// Count a part's opaque media (`fileData`, nested function-response media).
+fn count_opaque(out: &mut Parsed, part: &Part) {
     if part.file {
         out.opaque_parts += 1;
     }
@@ -580,6 +608,10 @@ struct Joined {
     by_cand: HashMap<(u32, bool), usize>,
     /// Candidates whose model text is signed by a part seen in this buffer.
     signed: HashSet<u32>,
+    /// Candidates with a part cut off by the end of the buffer (its qualifiers may follow its text).
+    cut: HashSet<u32>,
+    /// Non-text streams of cut-off parts (tool calls, results, decoded data), signed with the cut candidates.
+    cut_spans: Vec<usize>,
     usage_seen: bool,
     thoughts: bool,
 }
@@ -611,35 +643,27 @@ impl Joined {
             if part.signs_text() {
                 self.signed.insert(cand);
             }
+            if part.cut && !part.texts.is_empty() {
+                self.cut.insert(cand);
+            }
             for &(f, s) in &part.texts {
-                match f {
-                    Field::Text => {
-                        if s.complete && s.raw_start == s.raw_end {
-                            continue;
-                        }
-                        let i = self.get(out, cand, part.thought);
-                        let st = &mut out.streams[i];
-                        push_json(st, buf, s);
-                        st.open = true;
+                if f != Field::Text {
+                    let from = out.streams.len();
+                    emit_field(out, buf, part, f, s, SpanKind::Assistant, true);
+                    if part.cut {
+                        self.cut_spans.extend(from..out.streams.len());
                     }
-                    Field::Args | Field::Code => push_single(
-                        out,
-                        buf,
-                        s,
-                        SpanKind::ToolCall,
-                        true,
-                        part.sig || part.thought,
-                    ),
-                    Field::FnResponse | Field::CodeOutput => {
-                        push_single(out, buf, s, SpanKind::ToolResult, true, part.sig)
-                    }
-                    Field::Data => push_data(out, buf, part, s, SpanKind::Assistant, true),
+                    continue;
                 }
+                if s.complete && s.raw_start == s.raw_end {
+                    continue;
+                }
+                let i = self.get(out, cand, part.thought);
+                let st = &mut out.streams[i];
+                push_json(st, buf, s);
+                st.open = true;
             }
-            if part.file {
-                out.opaque_parts += 1;
-            }
-            out.opaque_parts += part.nested_opaque;
+            count_opaque(out, part);
         }
         for &s in &w.extra {
             push_single(out, buf, s, SpanKind::Assistant, true, false);
@@ -658,12 +682,19 @@ impl Joined {
 
     /// Settle the signed flag of each joined text stream (GUARDRAILS §2, §11a O21).
     fn settle(&self, out: &mut Parsed, cx: &Cx<'_>) {
-        // A continued window may have its thought part before PRIOR_TAIL: signed unless the window's usage
-        // metadata shows no thinking.
-        let unseen_thinking =
-            (cx.continued || cx.prefix_len > 0) && (self.thoughts || !self.usage_seen);
+        // Thinking can't be ruled out unless the window's usage metadata shows none.
+        let maybe_thinking = self.thoughts || !self.usage_seen;
+        // A continued window may have its thought part before PRIOR_TAIL.
+        let unseen_thinking = (cx.continued || cx.prefix_len > 0) && maybe_thinking;
+        // A part cut off before its `thought` / `thoughtSignature` may be signed.
+        let cut_signed = |c: u32| maybe_thinking && self.cut.contains(&c);
         for &(c, thought, i) in &self.streams {
-            if !thought && (unseen_thinking || self.signed.contains(&c)) {
+            if !thought && (unseen_thinking || self.signed.contains(&c) || cut_signed(c)) {
+                out.streams[i].signed = true;
+            }
+        }
+        if maybe_thinking {
+            for &i in &self.cut_spans {
                 out.streams[i].signed = true;
             }
         }
@@ -751,8 +782,9 @@ struct Check;
 
 impl Visitor<'_> for Check {}
 
-/// The elements from `from`, folded into `j`. `Err` carries where the failure lies: an offset below
-/// `prefix_len` when it is in the read-only prefix, `usize::MAX` when it may be in the window's own bytes.
+/// The elements from `from`, folded into `j`. `Err` carries where the failure lies: the offset of an element
+/// that can't be read (in the read-only prefix when below `prefix_len`), or `usize::MAX` when a walk failed
+/// and the failure may be in the window's own bytes.
 fn parse_elements(
     buf: &[u8],
     from: usize,
@@ -1051,7 +1083,8 @@ mod tests {
     #[test]
     fn json_array_stream_with_cut_off_last_element() {
         let body = concat!(
-            "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}],\"role\":\"model\"},\"index\":0}]}\r\n",
+            "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}],\"role\":\"model\"},\"index\":0}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2}}\r\n",
             ",\r\n{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"wor",
         );
         let out = parse(body.as_bytes(), Direction::Output, "application/json");
@@ -1213,5 +1246,71 @@ mod tests {
         let c = cx(Direction::Output, "application/json", prefix.len());
         let mut out = Parsed::default();
         assert!(ADAPTER.parse(body.as_bytes(), &c, &mut out).is_err());
+    }
+
+    #[test]
+    fn r2_part_cut_before_its_thought_flag_is_signed() {
+        // The first window ends inside a thought part whose `thought: true` follows its text.
+        let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking 4111 1111 1111 1111 then";
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let t = texts(&out);
+        assert_eq!(t.len(), 1);
+        let a = find(&t, "thinking 4111 1111 1111 1111 then");
+        assert_eq!((a.0, a.2, a.3), (SpanKind::Assistant, true, true));
+
+        // Earlier answer text of the same candidate in the window is signed with it.
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one \"}],\"role\":\"model\"}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(out.streams.iter().all(|s| s.signed));
+
+        // The JSON-array stream follows the same rule.
+        let body = "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking";
+        let out = parse(body.as_bytes(), Direction::Output, "application/json");
+        assert!(find(&texts(&out), "thinking").2);
+    }
+
+    #[test]
+    fn r2_cut_part_is_editable_when_usage_shows_no_thinking() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one \"}],\"role\":\"model\"}}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2,\"thoughtsTokenCount\":0}}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let t = texts(&out);
+        assert_eq!(t.len(), 1);
+        assert!(!find(&t, "one two").2);
+
+        // Usage that shows thinking keeps the cut part signed.
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one \"}],\"role\":\"model\"}}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2,\"thoughtsTokenCount\":7}}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(find(&texts(&out), "one two").2);
+    }
+
+    #[test]
+    fn r2_function_call_cut_before_its_signature_is_signed() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[",
+            "{\"functionCall\":{\"name\":\"f\",\"args\":{\"x\":\"secret arg\"}}",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let t = texts(&out);
+        let c = find(&t, "secret arg");
+        assert_eq!((c.0, c.2), (SpanKind::ToolCall, true));
+
+        // A complete call part without a signature stays editable.
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[",
+            "{\"functionCall\":{\"name\":\"f\",\"args\":{\"x\":\"secret arg\"}}}]}}]}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(!find(&texts(&out), "secret arg").2);
     }
 }
