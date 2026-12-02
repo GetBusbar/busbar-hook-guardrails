@@ -132,12 +132,33 @@ fn role_kind(role: &[u8]) -> SpanKind {
 
 /// The first role recorded for message `i`; `roles` is sorted (stably) by message index.
 fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
-    let at = roles.partition_point(|(m, _)| *m < i);
+    let at = roles.partition_point(|(m, _)| {
+        work(1);
+        *m < i
+    });
     match roles.get(at) {
         Some((m, r)) if *m == i => &r[..],
         _ => b"user".as_slice(),
     }
 }
+
+/// Comparisons and stream closes done so far on this thread (tests only), so a test can bound the work without
+/// a clock.
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(test)]
+fn work(n: u64) {
+    WORK.with(|w| w.set(w.get() + n));
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(not(test))]
+#[inline(always)]
+fn work(_: u64) {}
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Req {
@@ -287,6 +308,10 @@ const PLAN_KEY: u128 = key(2, 0, 0);
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
+    // Every stream opened since the last `message-end` (each time it went from closed to open; some may have
+    // closed since): `message-end` closes these only, so repeated `message-end` events don't each walk every
+    // stream.
+    let mut opened: Vec<usize> = Vec::new();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
         if data.starts_with(b"[DONE]") {
@@ -321,6 +346,9 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             let i = joiner.get(out, k, kind, true, false);
             let st: &mut Stream = &mut out.streams[i];
             push_json(st, buf, s);
+            if !st.open {
+                opened.push(i);
+            }
             st.open = true;
         }
         match ty {
@@ -329,9 +357,11 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 joiner.close(out, key(1, idx, 0));
             }
             b"tool-call-end" => joiner.close(out, key(3, idx, 0)),
+            // Only joined streams are ever open (citations are whole), and each is in `opened`.
             b"message-end" => {
-                for st in out.streams.iter_mut() {
-                    st.open = false;
+                for i in opened.drain(..) {
+                    work(1);
+                    out.streams[i].open = false;
                 }
             }
             _ => {}
@@ -513,45 +543,75 @@ mod tests {
 
     #[test]
     fn role_lookup_bounded_work() {
-        // F267/F313: one role lookup per string. 400k messages take seconds with the binary search, even in a
-        // debug build; the old first-match scan (two roles per message) made about 1.6e11 comparisons over a
-        // 19 MB array. Most messages are empty, so they cost a lookup but make no stream.
-        const N: usize = 400_000;
-        const LIMIT: u64 = 30;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut body = String::with_capacity(N * 32);
-            body.push_str("{\"messages\":[");
-            for i in 0..N {
-                if i > 0 {
-                    body.push(',');
-                }
-                let (role, text) = if i % 100_000 == 1 {
-                    ("tool", format!("m{i}"))
-                } else if i % 100_000 == 0 {
-                    ("system", format!("m{i}"))
-                } else {
-                    ("user", String::new())
-                };
-                body.push_str(&format!(
-                    "{{\"role\":\"{role}\",\"role\":\"user\",\"content\":\"{text}\"}}"
-                ));
+        // F267/F313 (deterministic, R217): one binary search per string, so about log2(roles) + 1
+        // comparisons each; the old first-match scan compared against every earlier role. Most messages are
+        // empty, so they cost a lookup but make no stream.
+        const N: usize = 2000;
+        let mut body = String::from("{\"messages\":[");
+        for i in 0..N {
+            if i > 0 {
+                body.push(',');
             }
-            body.push_str("]}");
-            let _ = tx.send(texts(&parse(
-                body.as_bytes(),
-                Direction::Send,
-                "application/json",
-            )));
-        });
-        let t = rx
-            .recv_timeout(std::time::Duration::from_secs(LIMIT))
-            .unwrap_or_else(|e| panic!("no result within {LIMIT}s ({e:?}): role lookup unbounded"));
-        assert_eq!(t.len(), 2 * N / 100_000);
+            let (role, text) = if i % 500 == 1 {
+                ("tool", format!("m{i}"))
+            } else if i % 500 == 0 {
+                ("system", format!("m{i}"))
+            } else {
+                ("user", String::new())
+            };
+            body.push_str(&format!(
+                "{{\"role\":\"{role}\",\"role\":\"user\",\"content\":\"{text}\"}}"
+            ));
+        }
+        body.push_str("]}");
+        WORK.with(|w| w.set(0));
+        let t = texts(&parse(body.as_bytes(), Direction::Send, "application/json"));
+        let w = WORK.with(|w| w.get());
+        // 2N roles: about log2(2N) + 1 comparisons per search; the old scan averaged about N per string.
+        let per = u64::from((2 * N as u32 + 1).next_power_of_two().trailing_zeros()) + 2;
+        assert!(w <= N as u64 * per, "work {w}, bound {}", N as u64 * per);
+        assert_eq!(t.len(), 2 * N / 500);
         assert!(t.contains(&(SpanKind::System, true, "m0".to_string())));
         assert!(t.contains(&(SpanKind::ToolResult, true, "m1".to_string())));
-        assert!(t.contains(&(SpanKind::System, true, "m300000".to_string())));
-        assert!(t.contains(&(SpanKind::ToolResult, true, "m300001".to_string())));
+        assert!(t.contains(&(SpanKind::System, true, "m1500".to_string())));
+        assert!(t.contains(&(SpanKind::ToolResult, true, "m1501".to_string())));
+    }
+
+    #[test]
+    fn repeated_message_end_closes_each_stream_once() {
+        // R139: every `message-end` walked every stream built so far (streams x events). Now it closes only the
+        // streams opened since the last one.
+        const N: usize = 200;
+        const M: usize = 200;
+        let mut body = String::new();
+        for i in 0..N {
+            body.push_str(&format!(
+                "event: content-delta\ndata: {{\"type\":\"content-delta\",\"index\":{i},\"delta\":{{\"message\":{{\"content\":{{\"text\":\"t{i}\"}}}}}}}}\n\n"
+            ));
+        }
+        for _ in 0..M {
+            body.push_str("event: message-end\ndata: {\"type\":\"message-end\"}\n\n");
+        }
+        WORK.with(|w| w.set(0));
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let w = WORK.with(|w| w.get());
+        assert_eq!(out.streams.len(), N);
+        assert!(out.streams.iter().all(|s| !s.open));
+        assert_eq!(w, N as u64, "work {w}");
+
+        // A stream that reopens after a `message-end` is closed by the next one.
+        let mut body = String::from(concat!(
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"a\"}}}}\n\n",
+            "event: message-end\ndata: {\"type\":\"message-end\"}\n\n",
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"b\"}}}}\n\n",
+        ));
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"ab");
+        assert!(out.streams[0].open);
+        body.push_str("event: message-end\ndata: {\"type\":\"message-end\"}\n\n");
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(!out.streams[0].open);
     }
 
     #[test]

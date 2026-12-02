@@ -10,9 +10,11 @@
 //! `action.commands[]`, `apply_patch_call` `operation.diff`, `code_interpreter_call` `code` and `computer_call`
 //! `action.text`; `shell_call_output` `output[].stdout/stderr` and code interpreter `outputs[].logs` are
 //! `tool_result`; `mcp_list_tools` `tools[].description` (and descriptions in `input_schema`) are
-//! `tool_description`. New spans are the
-//! input items after the last model-output item (GUARDRAILS §2). `input_image` parts and non-text files are
-//! opaque; an `input_file` whose `file_data` is a `data:text/*;base64,` URL is decoded and screened.
+//! `tool_description`. `web_search_call` `action.query`/`action.queries[]`/`action.pattern` and
+//! `file_search_call` `queries[]` are `tool_call`. A stored-prompt reference's `prompt.variables` values (a
+//! string, or `{type: input_text, text}`) are new `user` text; image and file variables are opaque. New spans
+//! are the input items after the last model-output item (GUARDRAILS §2). `input_image` parts and non-text
+//! files are opaque; an `input_file` whose `file_data` is a `data:text/*;base64,` URL is decoded and screened.
 //!
 //! Signed scope: reasoning items carrying `encrypted_content`. In a stream the encrypted content arrives
 //! last (on `response.output_item.done`), so every streamed reasoning text is signed (the item type decides).
@@ -25,8 +27,12 @@
 //! `.done` events, `content_part` events, `output_item` events and the final `response.completed` is screened
 //! as its own span, so a masked value is masked in every copy. Code interpreter code, shell commands (per
 //! `command_index`), shell output (stdout and stderr per `command_index`) and the audio transcript are joined
-//! the same way. An event cut off at the end of the window is read as far as it goes; a malformed event can't
-//! be screened, so the body fails as malformed.
+//! the same way, and so are `apply_patch_call` diff deltas. Any other `*.delta` event carrying a string `delta`
+//! (an event type this adapter doesn't know) is counted opaque, since its text is released unscreened. An
+//! event cut off at the end of the window is read as far as it goes; a malformed event can't be screened, so
+//! the body fails as malformed.
+
+use std::collections::HashMap;
 
 use super::{
     key, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx, Joiner,
@@ -122,6 +128,10 @@ enum Top {
     OutDelta(u32),
     /// `output[].stdout` / `output[].stderr` (`response.shell_call_output_content.done`).
     Output,
+    /// `diff` (`response.apply_patch_call_operation_diff.done`).
+    Diff,
+    /// A `prompt.variables` value (request).
+    PromptVar,
 }
 
 struct Walker<'b> {
@@ -293,7 +303,11 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 [PathSeg::Key(b"code")]
                 | [PathSeg::Key(b"operation"), PathSeg::Key(b"diff")]
                 | [PathSeg::Key(b"action"), PathSeg::Key(b"text")]
-                | [PathSeg::Key(b"action"), PathSeg::Key(b"command") | PathSeg::Key(b"commands"), PathSeg::Index(_)] => {
+                | [PathSeg::Key(b"action"), PathSeg::Key(b"command") | PathSeg::Key(b"commands"), PathSeg::Index(_)]
+                // `web_search_call` and `file_search_call`: the model-written search terms.
+                | [PathSeg::Key(b"action"), PathSeg::Key(b"query") | PathSeg::Key(b"pattern")]
+                | [PathSeg::Key(b"action"), PathSeg::Key(b"queries"), PathSeg::Index(_)]
+                | [PathSeg::Key(b"queries"), PathSeg::Index(_)] => {
                     it.texts.push((Field::Args, s))
                 }
                 // `shell_call_output.output[]`: the item type makes it `tool_result`.
@@ -319,6 +333,19 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     self.top.push((Top::InputString, s));
                 } else if path_is(p, &["tools", "*", "description"]) {
                     self.top.push((Top::ToolDesc, s));
+                } else if let [PathSeg::Key(b"prompt"), PathSeg::Key(b"variables"), PathSeg::Key(_), rest @ ..] =
+                    p
+                {
+                    // A stored prompt's variables are substituted into the prompt the model reads.
+                    match rest {
+                        [] | [PathSeg::Key(b"text")] => self.top.push((Top::PromptVar, s)),
+                        [PathSeg::Key(b"type")]
+                            if matches!(&value(buf, s)[..], b"input_image" | b"input_file") =>
+                        {
+                            self.opaque += 1
+                        }
+                        _ => {}
+                    }
                 } else if path_is(p, &["include", "*"])
                     && &value(buf, s)[..] == b"message.output_text.logprobs"
                 {
@@ -356,6 +383,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 [PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"stdout") | PathSeg::Key(b"stderr")] => {
                     self.top.push((Top::Output, s))
                 }
+                [PathSeg::Key(b"diff")] => self.top.push((Top::Diff, s)),
                 _ => {}
             },
         }
@@ -503,6 +531,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             }
             Top::InputString => push_single(out, buf, s, SpanKind::User, true, false),
             Top::ToolDesc => push_single(out, buf, s, SpanKind::ToolDescription, true, false),
+            Top::PromptVar => push_single(out, buf, s, SpanKind::User, true, false),
             _ => {}
         }
     }
@@ -539,11 +568,67 @@ const K_STDOUT: u32 = 6;
 const K_STDERR: u32 = 7;
 const K_TRANSCRIPT: u32 = 8;
 
-/// The most content/summary indexes closed per item on `response.output_item.done`.
-const MAX_SUB: u32 = 64;
+/// Delta streams that may be open, so `response.output_item.done` and `response.completed` close what was
+/// opened instead of sweeping a fixed index range or every stream. A stream is listed each time it goes from
+/// closed to open (some listed streams may have closed since), so the work is one step per opening.
+#[derive(Default)]
+struct Opened {
+    /// By output index. The transcript belongs to no item and is not listed here.
+    by_item: HashMap<u32, Vec<usize>>,
+    /// Since the last `response.completed` (or `incomplete`/`failed`).
+    all: Vec<usize>,
+}
+
+impl Opened {
+    /// Set delta stream `i` (key `k`, output index `oi`) open, remembering it when it opens.
+    fn open(&mut self, out: &mut Parsed, i: usize, k: u128, oi: u32) {
+        let st = &mut out.streams[i];
+        if !st.open {
+            if k != key(K_TRANSCRIPT, 0, 0) {
+                self.by_item.entry(oi).or_default().push(i);
+            }
+            self.all.push(i);
+        }
+        st.open = true;
+    }
+
+    /// Close every delta stream of output item `oi` (`response.output_item.done`).
+    fn close_item(&mut self, out: &mut Parsed, oi: u32) {
+        for i in self.by_item.remove(&oi).unwrap_or_default() {
+            work(1);
+            out.streams[i].open = false;
+        }
+    }
+
+    /// Close every delta stream (`response.completed`). Only delta streams are ever open.
+    fn close_all(&mut self, out: &mut Parsed) {
+        for i in self.all.drain(..) {
+            work(1);
+            out.streams[i].open = false;
+        }
+    }
+}
+
+/// Stream closes done so far on this thread (tests only), so a test can bound the work without a clock.
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(test)]
+fn work(n: u64) {
+    WORK.with(|w| w.set(w.get() + n));
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(not(test))]
+#[inline(always)]
+fn work(_: u64) {}
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
+    let mut opened = Opened::default();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
         if data.starts_with(b"[DONE]") {
@@ -590,7 +675,8 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                     b"response.function_call_arguments.delta"
                     | b"response.custom_tool_call_input.delta"
                     | b"response.mcp_call_arguments.delta"
-                    | b"response.code_interpreter_call_code.delta",
+                    | b"response.code_interpreter_call_code.delta"
+                    | b"response.apply_patch_call_operation_diff.delta",
                 ) => Some((key(K_ARGS, oi, 0), SpanKind::ToolCall, false)),
                 (Top::Delta, b"response.shell_call_command.delta") => {
                     Some((key(K_COMMAND, oi, cmd), SpanKind::ToolCall, false))
@@ -611,9 +697,13 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             };
             if let Some((k, kind, signed)) = delta {
                 let i = joiner.get(out, k, kind, true, signed);
-                let st: &mut Stream = &mut out.streams[i];
-                push_json(st, buf, s);
-                st.open = true;
+                push_json(&mut out.streams[i], buf, s);
+                opened.open(out, i, k, oi);
+                continue;
+            }
+            // A delta event this adapter doesn't know: its text goes out unscreened, so it is counted.
+            if top == Top::Delta && ty.ends_with(b".delta") {
+                out.opaque_parts += 1;
                 continue;
             }
             // Whole-text copies on `.done`, part and annotation events.
@@ -626,6 +716,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 )
                 | (Top::Input, b"response.custom_tool_call_input.done")
                 | (Top::Code, b"response.code_interpreter_call_code.done")
+                | (Top::Diff, b"response.apply_patch_call_operation_diff.done")
                 | (
                     Top::Command,
                     b"response.shell_call_command.added" | b"response.shell_call_command.done",
@@ -659,7 +750,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             b"response.function_call_arguments.done"
             | b"response.custom_tool_call_input.done"
             | b"response.mcp_call_arguments.done"
-            | b"response.code_interpreter_call_code.done" => joiner.close(out, key(K_ARGS, oi, 0)),
+            | b"response.code_interpreter_call_code.done"
+            | b"response.apply_patch_call_operation_diff.done" => {
+                joiner.close(out, key(K_ARGS, oi, 0))
+            }
             b"response.shell_call_command.done" => joiner.close(out, key(K_COMMAND, oi, cmd)),
             b"response.shell_call_output_content.done" => {
                 joiner.close(out, key(K_STDOUT, oi, cmd));
@@ -670,29 +764,113 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 joiner.close(out, key(K_SUMMARY, oi, si))
             }
             b"response.reasoning_text.done" => joiner.close(out, key(K_REASONING, oi, ci)),
-            b"response.output_item.done" => {
-                joiner.close(out, key(K_ARGS, oi, 0));
-                for j in 0..MAX_SUB {
-                    for fam in [
-                        K_TEXT,
-                        K_REFUSAL,
-                        K_SUMMARY,
-                        K_REASONING,
-                        K_COMMAND,
-                        K_STDOUT,
-                        K_STDERR,
-                    ] {
-                        joiner.close(out, key(fam, oi, j));
-                    }
-                }
-            }
+            // Every delta stream of the item, whatever its content, summary or command index.
+            b"response.output_item.done" => opened.close_item(out, oi),
             b"response.completed" | b"response.incomplete" | b"response.failed" => {
-                for st in out.streams.iter_mut() {
-                    st.open = false;
-                }
+                opened.close_all(out)
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parse's result and the stream closes it counted.
+    fn measured(buf: &[u8]) -> (Parsed, u64) {
+        let cx = Cx {
+            direction: Direction::Output,
+            path: "/v1/responses",
+            content_type: "text/event-stream",
+            prefix_len: 0,
+            continued: false,
+            is_final: true,
+        };
+        WORK.with(|w| w.set(0));
+        let mut out = Parsed::default();
+        ADAPTER.parse(buf, &cx, &mut out).expect("parse");
+        (out, WORK.with(|w| w.get()))
+    }
+
+    fn text_delta(oi: u32, ci: u32, delta: &str) -> String {
+        format!(
+            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":{oi},\"content_index\":{ci},\"delta\":\"{delta}\"}}\n\n"
+        )
+    }
+
+    fn item_done(oi: u32) -> String {
+        format!(
+            "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{oi}}}\n\n"
+        )
+    }
+
+    #[test]
+    fn output_item_done_closes_any_content_index() {
+        // R82/R154: the sweep stopped at index 63, so content index 70 stayed open after its item ended.
+        let mut body = text_delta(0, 70, "hi");
+        body.push_str(&text_delta(0, 2, "yo"));
+        body.push_str(&text_delta(1, 0, "other item"));
+        body.push_str("event: response.audio.transcript.delta\ndata: {\"type\":\"response.audio.transcript.delta\",\"delta\":\"spoken\"}\n\n");
+        body.push_str(&item_done(0));
+        let (out, _) = measured(body.as_bytes());
+        let open = |s: &[u8]| {
+            out.streams
+                .iter()
+                .find(|st| st.text == s)
+                .unwrap_or_else(|| panic!("no stream {}", String::from_utf8_lossy(s)))
+                .open
+        };
+        assert!(!open(b"hi"));
+        assert!(!open(b"yo"));
+        // Another item's stream and the transcript (no item owns it) stay open, as before.
+        assert!(open(b"other item"));
+        assert!(open(b"spoken"));
+    }
+
+    #[test]
+    fn output_item_done_work_is_what_was_opened() {
+        // R137/R153: each `response.output_item.done` made 449 joiner lookups whatever was open. Now it closes
+        // only the item's opened streams: no work when nothing is open.
+        const M: u32 = 300;
+        let mut body = String::new();
+        for _ in 0..M {
+            body.push_str(&item_done(0));
+        }
+        let (out, w) = measured(body.as_bytes());
+        assert!(out.streams.is_empty());
+        assert_eq!(w, 0, "work {w}");
+
+        // One stream reopened between item ends is closed once per opening.
+        let mut body = String::new();
+        for _ in 0..M {
+            body.push_str(&text_delta(0, 0, "x"));
+            body.push_str(&item_done(0));
+            body.push_str(&item_done(0));
+        }
+        let (out, w) = measured(body.as_bytes());
+        assert_eq!(out.streams.len(), 1);
+        assert!(!out.streams[0].open);
+        assert_eq!(w, u64::from(M), "work {w}");
+    }
+
+    #[test]
+    fn repeated_completed_closes_each_stream_once() {
+        // R139 (Responses): every `response.completed` walked every stream built so far.
+        const N: u32 = 200;
+        const M: u32 = 200;
+        let mut body = String::new();
+        for i in 0..N {
+            body.push_str(&text_delta(i, 0, "x"));
+        }
+        for _ in 0..M {
+            body.push_str("event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n");
+        }
+        let (out, w) = measured(body.as_bytes());
+        assert_eq!(out.streams.len(), N as usize);
+        assert!(out.streams.iter().all(|s| !s.open));
+        assert_eq!(w, u64::from(N), "work {w}");
+    }
 }
