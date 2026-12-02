@@ -768,7 +768,7 @@ impl UrlDomains {
         let Some(host) = norm_host(trimmed) else {
             return;
         };
-        self.report(&host, base + a, base + z, 0.9, out);
+        self.report(&host, base + a, base + z, 1.0, out);
     }
 }
 
@@ -880,5 +880,23 @@ mod tests {
             run(&i, b"see other.com"),
             vec![("not-allowed".to_owned(), "other.com".to_owned())]
         );
+    }
+
+    #[test]
+    fn r4_bare_domains_carry_the_definition_confidence() {
+        let i = inst(&["evil.com"], &[]);
+        let text = b"see evil.com and https://evil.com/x";
+        let cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            decoded: text,
+            continued: false,
+        };
+        let mut out = Vec::new();
+        i.scan(text, &cx, &mut out);
+        let conf: Vec<f32> = out.iter().map(|f| f.confidence).collect();
+        assert_eq!(conf, vec![1.0_f32, 1.0]);
     }
 }
