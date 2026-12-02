@@ -15,8 +15,9 @@
 //! `tool_call`. A stored-prompt reference's `prompt.variables` values (a string, or `{type: input_text, text}`)
 //! are new `user` text; image and file variables are opaque. New spans are the input items after the last
 //! model-output item (GUARDRAILS §2), except `instructions` and system/developer messages, which are always
-//! history (§11a O12). `input_image` parts and non-text files are opaque; an `input_file` whose `file_data` is
-//! a `data:text/*;base64,` URL is decoded and screened.
+//! history (§11a O12). Every non-text content part (`input_image`, `input_audio`, any unknown type), non-text
+//! files, `computer_call_output` screenshots and `image_generation_call` images (and streamed partial images)
+//! are opaque; an `input_file` whose `file_data` is a `data:text/*;base64,` URL is decoded and screened.
 //!
 //! Signed scope: reasoning items carrying `encrypted_content`. In a stream the encrypted content arrives
 //! last (on `response.output_item.done`), so every streamed reasoning text is signed (the item type decides).
@@ -90,6 +91,8 @@ enum Field {
     Result,
     /// A tool description (`mcp_list_tools` `tools[]`): `tool_description` whatever the item.
     Desc,
+    /// A base64 image (`image_generation_call` `result`): opaque.
+    Image,
 }
 
 /// An input or output item.
@@ -286,14 +289,28 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 | PathSeg::Key(b"text")] => it.texts.push((Field::Annot, s)),
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"type")] => {
                     match &value(buf, s)[..] {
-                        b"input_image" | b"input_audio" => self.opaque += 1,
+                        // Text parts are read by their `text`/`refusal`.
+                        b"input_text" | b"output_text" | b"text" | b"refusal" | b"summary_text"
+                        | b"reasoning_text" => {}
                         b"input_file" => {
                             if let Some(part) = self.part.as_mut() {
                                 part.file = true;
                             }
                         }
-                        _ => {}
+                        // Every other part (`input_image`, `input_audio`, `input_video`, a type this adapter
+                        // doesn't know) is unscreened: count it.
+                        _ => self.opaque += 1,
                     }
+                }
+                // `computer_call_output`: the screenshot is one object, not a part array.
+                [PathSeg::Key(b"output"), PathSeg::Key(b"type")]
+                    if &value(buf, s)[..] == b"computer_screenshot" =>
+                {
+                    self.opaque += 1
+                }
+                // `image_generation_call`: the generated image, base64 (empty while in progress).
+                [PathSeg::Key(b"result")] if s.raw_end > s.raw_start => {
+                    it.texts.push((Field::Image, s))
                 }
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"file_data")] => {
                     if let Some(part) = self.part.as_mut() {
@@ -390,6 +407,8 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     self.top.push((Top::Output, s))
                 }
                 [PathSeg::Key(b"diff")] => self.top.push((Top::Diff, s)),
+                // `response.image_generation_call.partial_image`: a base64 image.
+                [PathSeg::Key(b"partial_image_b64")] => self.opaque += 1,
                 _ => {}
             },
         }
@@ -513,6 +532,11 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
             }
             Field::Result => push_single(out, buf, s, SpanKind::ToolResult, new, false),
             Field::Desc => push_single(out, buf, s, SpanKind::ToolDescription, new, false),
+            Field::Image => {
+                if ty == b"image_generation_call" {
+                    out.opaque_parts += 1;
+                }
+            }
         }
     }
 }
@@ -623,7 +647,7 @@ fn work(n: u64) {
     WORK.with(|w| w.set(w.get() + n));
 }
 
-/// Count `n` units of work (tests only).
+/// Count `n` units of work: a no-op outside tests.
 #[cfg(not(test))]
 #[inline(always)]
 fn work(_: u64) {}

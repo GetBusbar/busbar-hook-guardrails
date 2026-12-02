@@ -357,7 +357,7 @@ fn work(n: u64) {
     WORK.with(|w| w.set(w.get() + n));
 }
 
-/// Count `n` units of work (tests only).
+/// Count `n` units of work: a no-op outside tests.
 #[cfg(not(test))]
 #[inline(always)]
 fn work(_: u64) {}

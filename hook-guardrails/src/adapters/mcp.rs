@@ -102,6 +102,7 @@ fn parse_body(
         in_msg: false,
         answers: Vec::new(),
         accepted: HashSet::new(),
+        last_action: None,
         blobs: Vec::new(),
         text_owners: HashSet::new(),
     };
@@ -131,10 +132,17 @@ fn last_key<'b>(p: &[PathSeg<'b>]) -> Option<&'b [u8]> {
     }
 }
 
+/// How far below `content` a sampling block's `input`/`structuredContent` key is looked for. In a block it sits
+/// at `content.input` or `content[i].input` (position 0 or 1); scanning the whole path would make a deeply
+/// nested value cost depth x depth (one scan of the growing path per string).
+const SAMPLING_SCAN: usize = 4;
+
 /// A string inside a sampling content value (`content` is one block or an array of blocks); `rest` is the
 /// path below `content`. Tool-use `input` and tool-result `structuredContent` are free-form: every string.
 fn sampling_piece(rest: &[PathSeg<'_>]) -> Piece {
-    if rest.iter().any(|s| {
+    let scan = &rest[..rest.len().min(SAMPLING_SCAN)];
+    work(scan.len() as u64);
+    if scan.iter().any(|s| {
         matches!(
             s,
             PathSeg::Key(b"input") | PathSeg::Key(b"structuredContent")
@@ -175,6 +183,17 @@ fn ask_piece(rest: &[PathSeg<'_>]) -> Piece {
     }
 }
 
+/// The same `inputResponses` key occurrence (both `None`: the message's own `result`). Keys are slices of the
+/// body, so this compares position and length in O(1), never the key bytes; equal names at different places
+/// just miss and are looked up by value.
+fn same_entry(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::ptr::eq(x, y),
+        _ => false,
+    }
+}
+
 /// An answer string held until its answer's shape (elicitation or sampling) is known.
 struct Answer<'b> {
     /// The `inputResponses` key, or `None` for the message's own `result`.
@@ -197,6 +216,8 @@ struct Msg<'b, 'o> {
     answers: Vec<Answer<'b>>,
     /// Answers that carry `action` (elicitation results).
     accepted: HashSet<Option<&'b [u8]>>,
+    /// The entry the last `action` was recorded for (see [`same_entry`]).
+    last_action: Option<Option<&'b [u8]>>,
     /// Base64 blobs, by the id of the object holding them.
     blobs: Vec<(u32, JStr)>,
     /// Ids of the objects whose `mimeType` is `text/*`.
@@ -246,7 +267,12 @@ impl<'b> Msg<'b, '_> {
     fn answer(&mut self, entry: Option<&'b [u8]>, rest: &[PathSeg<'b>], s: JStr) {
         match rest {
             [PathSeg::Key(b"action")] => {
-                self.accepted.insert(entry);
+                // Repeated `action` keys of one entry insert (and hash the entry key) once.
+                if !matches!(self.last_action, Some(e) if same_entry(e, entry)) {
+                    work(1);
+                    self.accepted.insert(entry);
+                    self.last_action = Some(entry);
+                }
             }
             [PathSeg::Key(b"content"), tail @ ..] => self.answers.push(Answer {
                 entry,
@@ -310,9 +336,20 @@ impl<'b> Msg<'b, '_> {
     /// The end of a message: resolve held answers and blobs, reset.
     fn flush(&mut self) {
         let answers = std::mem::take(&mut self.answers);
+        // An entry's strings are contiguous, so its key is hashed once per run, not once per string.
+        let mut last: Option<(Option<&'b [u8]>, bool)> = None;
         for a in &answers {
-            work(1);
-            if self.accepted.contains(&a.entry) {
+            let cached = last.and_then(|(e, hit)| same_entry(e, a.entry).then_some(hit));
+            let accepted = match cached {
+                Some(hit) => hit,
+                None => {
+                    work(1);
+                    let hit = self.accepted.contains(&a.entry);
+                    last = Some((a.entry, hit));
+                    hit
+                }
+            };
+            if accepted {
                 // An elicitation answer: every value the user typed or chose.
                 self.push(a.s, SpanKind::User);
             } else {
@@ -336,6 +373,7 @@ impl<'b> Msg<'b, '_> {
             }
         }
         self.accepted.clear();
+        self.last_action = None;
         self.text_owners.clear();
         self.in_msg = false;
     }
@@ -393,7 +431,7 @@ fn work(n: u64) {
     WORK.with(|w| w.set(w.get() + n));
 }
 
-/// Count `n` units of work (tests only).
+/// Count `n` units of work: a no-op outside tests.
 #[cfg(not(test))]
 #[inline(always)]
 fn work(_: u64) {}
@@ -447,8 +485,9 @@ mod tests {
             ",\"s\":{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"sampled\"}}}}}",
         );
         let (p, w) = measured(body.as_bytes(), Direction::Send);
-        // N elicitation strings plus the sampling block's `type` and `text`.
-        assert_eq!(w, N as u64 + 2, "work {w}");
+        // Per elicitation entry: one `action` insert, one one-segment content scan and one lookup. The sampling
+        // answer: two one-segment scans (`type`, `text`) and one lookup for its run.
+        assert_eq!(w, 3 * N as u64 + 3, "work {w}");
         let t = texts(&p);
         assert_eq!(t.len(), N / 500 + 1);
         assert!(t.contains(&(SpanKind::User, b"e0".to_vec())));
@@ -484,5 +523,67 @@ mod tests {
             .iter()
             .all(|s| s.kind == SpanKind::ToolResult && s.text == b"text"));
         assert_eq!(p.opaque_parts as usize, N - N / 500);
+    }
+
+    #[test]
+    fn deep_sampling_content_scans_a_bounded_prefix() {
+        // R90: every string under a sampling answer's `content` scanned its whole path for `input`, so a value
+        // nested D deep with a string at every level cost D x D. Now each string scans at most SAMPLING_SCAN.
+        const D: usize = 300;
+        let mut body = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":");
+        for _ in 0..D {
+            body.push_str("{\"s\":\"x\",\"n\":");
+        }
+        body.push_str("{\"s\":\"x\"}");
+        for _ in 0..D {
+            body.push('}');
+        }
+        body.push_str("}}");
+        let (p, w) = measured(body.as_bytes(), Direction::Send);
+        // D + 1 strings, each at most SAMPLING_SCAN segments, and one lookup for the run.
+        assert!(w <= (SAMPLING_SCAN * (D + 1) + 1) as u64, "work {w}");
+        assert!(p.streams.is_empty());
+
+        // Tool-use `input` is still read however deep its strings sit.
+        let mut body = String::from(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"f\",\"input\":",
+        );
+        for _ in 0..20 {
+            body.push_str("{\"a\":");
+        }
+        body.push_str("\"deep\"");
+        for _ in 0..20 {
+            body.push('}');
+        }
+        body.push_str("}]}}");
+        let (p, _) = measured(body.as_bytes(), Direction::Send);
+        assert_eq!(texts(&p), vec![(SpanKind::User, b"deep".to_vec())]);
+    }
+
+    #[test]
+    fn long_entry_key_is_hashed_once_per_run() {
+        // R91: flush hashed the `inputResponses` key once per held answer string (strings x key length), and
+        // every repeated `action` hashed it again. Now one insert per entry and one lookup per run of strings.
+        const M: usize = 200;
+        let key = "k".repeat(4096);
+        let mut body = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"t\",\"inputResponses\":{{\"{key}\":{{"
+        );
+        for _ in 0..50 {
+            body.push_str("\"action\":\"accept\",");
+        }
+        body.push_str("\"content\":{");
+        for i in 0..M {
+            if i > 0 {
+                body.push(',');
+            }
+            let v = if i == 0 { "e0" } else { "" };
+            body.push_str(&format!("\"v{i}\":\"{v}\""));
+        }
+        body.push_str("}}}}}");
+        let (p, w) = measured(body.as_bytes(), Direction::Send);
+        // One insert, M one-segment content scans, one lookup.
+        assert_eq!(w, M as u64 + 2, "work {w}");
+        assert_eq!(texts(&p), vec![(SpanKind::User, b"e0".to_vec())]);
     }
 }
