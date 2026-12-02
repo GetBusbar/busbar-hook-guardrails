@@ -133,9 +133,13 @@ fn last_key<'b>(p: &[PathSeg<'b>]) -> Option<&'b [u8]> {
 }
 
 /// How far below `content` a sampling block's `input`/`structuredContent` key is looked for. In a block it sits
-/// at `content.input` or `content[i].input` (position 0 or 1); scanning the whole path would make a deeply
-/// nested value cost depth x depth (one scan of the growing path per string).
+/// at `content.input` or `content[i].input` (position 0 or 1); the window is a little wider than that, so an
+/// `input` key at position 2 or 3 is read as free-form too (over-screening, never under). Scanning the whole
+/// path would make a deeply nested value cost depth x depth (one scan of the growing path per string).
 const SAMPLING_SCAN: usize = 4;
+
+/// The capacity above which `flush` drops a per-message set rather than clearing it (see there).
+const SMALL_SET: usize = 64;
 
 /// A string inside a sampling content value (`content` is one block or an array of blocks); `rest` is the
 /// path below `content`. Tool-use `input` and tool-result `structuredContent` are free-form: every string.
@@ -372,9 +376,19 @@ impl<'b> Msg<'b, '_> {
                 self.out.opaque_parts += 1;
             }
         }
-        self.accepted.clear();
+        // Clearing a non-empty set walks its whole capacity, which never shrinks: after one big message every
+        // later message of the batch would pay for it. A grown set is dropped instead.
+        if self.accepted.capacity() > SMALL_SET {
+            self.accepted = HashSet::new();
+        } else {
+            self.accepted.clear();
+        }
         self.last_action = None;
-        self.text_owners.clear();
+        if self.text_owners.capacity() > SMALL_SET {
+            self.text_owners = HashSet::new();
+        } else {
+            self.text_owners.clear();
+        }
         self.in_msg = false;
     }
 }
@@ -558,6 +572,50 @@ mod tests {
         body.push_str("}]}}");
         let (p, _) = measured(body.as_bytes(), Direction::Send);
         assert_eq!(texts(&p), vec![(SpanKind::User, b"deep".to_vec())]);
+    }
+
+    #[test]
+    fn flush_drops_grown_sets() {
+        // R32: flush cleared `accepted`/`text_owners` in place, and clearing a non-empty set walks its whole
+        // (never shrinking) capacity, so one big message made every later message of a batch cost as much.
+        let keys: Vec<Vec<u8>> = (0..4096u32).map(|i| i.to_string().into_bytes()).collect();
+        let buf: &[u8] = b"[]";
+        let mut out = Parsed::default();
+        let mut v = Msg {
+            buf,
+            out: &mut out,
+            send: true,
+            base: 1,
+            stack: Vec::new(),
+            next_id: 0,
+            in_msg: true,
+            answers: Vec::new(),
+            accepted: HashSet::new(),
+            last_action: None,
+            blobs: Vec::new(),
+            text_owners: HashSet::new(),
+        };
+        for (i, k) in keys.iter().enumerate() {
+            v.accepted.insert(Some(k.as_slice()));
+            v.text_owners.insert(i as u32);
+        }
+        v.flush();
+        // A later one-entry message clears a small set, not the big message's capacity.
+        v.in_msg = true;
+        v.accepted.insert(None);
+        v.text_owners.insert(0);
+        v.flush();
+        assert!(v.accepted.is_empty() && v.text_owners.is_empty());
+        assert!(
+            v.accepted.capacity() <= SMALL_SET,
+            "{}",
+            v.accepted.capacity()
+        );
+        assert!(
+            v.text_owners.capacity() <= SMALL_SET,
+            "{}",
+            v.text_owners.capacity()
+        );
     }
 
     #[test]

@@ -46,12 +46,12 @@ use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
 /// The adapter.
-pub struct OpenaiResponses;
+pub struct OpenAiResponses;
 
 /// The instance.
-pub static ADAPTER: OpenaiResponses = OpenaiResponses;
+pub static ADAPTER: OpenAiResponses = OpenAiResponses;
 
-impl Adapter for OpenaiResponses {
+impl Adapter for OpenAiResponses {
     fn name(&self) -> &'static str {
         "openai_responses"
     }
