@@ -12,7 +12,8 @@
 //!   Gemini `functionCall {name,args}`, Bedrock Converse `toolUse {name,input}`;
 //! * send: MCP `tools/call` with `params {name,arguments}`.
 //!
-//! Content that is not one JSON document is read line by line as SSE `data:` / NDJSON events.
+//! Content that is not one JSON document is read line by line as SSE `data:` / NDJSON events; AWS event-stream
+//! content (Bedrock ConverseStream) is read frame by frame.
 
 use std::collections::HashMap;
 
@@ -153,33 +154,34 @@ impl Instance {
             }
             return;
         };
-        if partial {
-            match args {
-                None | Some(Value::Null) => return,
-                Some(Value::Object(m)) if m.is_empty() => return,
-                Some(Value::String(s))
-                    if s.trim().is_empty() || serde_json::from_str::<Value>(s).is_err() =>
-                {
-                    return
-                }
-                _ => {}
-            }
-        }
         let empty = Value::Object(serde_json::Map::new());
-        let ok = match args {
-            None | Some(Value::Null) => validator.is_valid(&empty),
-            Some(Value::String(s)) => {
-                if s.trim().is_empty() {
-                    validator.is_valid(&empty)
-                } else {
-                    match serde_json::from_str::<Value>(s) {
-                        Ok(v) => validator.is_valid(&v),
-                        Err(_) => false,
-                    }
+        // A JSON-string argument is parsed once.
+        let parsed: Option<Value>;
+        let value: Option<&Value> = match args {
+            None | Some(Value::Null) => {
+                if partial {
+                    return;
                 }
+                Some(&empty)
             }
-            Some(v) => validator.is_valid(v),
+            Some(Value::Object(m)) if partial && m.is_empty() => return,
+            Some(Value::String(s)) if s.trim().is_empty() => {
+                if partial {
+                    return;
+                }
+                Some(&empty)
+            }
+            Some(Value::String(s)) => {
+                parsed = serde_json::from_str::<Value>(s).ok();
+                if partial && parsed.is_none() {
+                    return;
+                }
+                parsed.as_ref()
+            }
+            Some(v) => Some(v),
         };
+        // Arguments that are not JSON are invalid.
+        let ok = value.is_some_and(|v| validator.is_valid(v));
         if !ok {
             out.push(finding("args-invalid"));
         }
@@ -284,8 +286,55 @@ impl Instance {
     }
 }
 
+/// A big-endian u32 at `i`.
+fn be32(b: &[u8], i: usize) -> Option<usize> {
+    let x: [u8; 4] = b.get(i..i.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(x) as usize)
+}
+
+/// The payloads of the whole AWS event-stream frames in `b` (Bedrock ConverseStream): each frame is a prelude
+/// (total length, headers length, CRC), headers, the payload and a message CRC. Stops at the first frame that
+/// does not fit.
+fn event_stream_payloads(b: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let (Some(total), Some(hl)) = (be32(b, i), be32(b, i + 4)) {
+        let Some(end) = i.checked_add(total) else {
+            break;
+        };
+        if total < 16 || end > b.len() || hl > total - 16 {
+            break;
+        }
+        out.push(&b[i + 12 + hl..end - 4]);
+        i = end;
+    }
+    out
+}
+
 impl ModuleInstance for Instance {
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
+        if cx
+            .content_type
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("application/vnd.amazon.eventstream")
+        {
+            // Binary frames: each payload is one JSON event (`contentBlockStart` names the call).
+            for payload in event_stream_payloads(cx.bytes) {
+                match serde_json::from_slice::<Value>(payload) {
+                    Ok(v) => self.event(&v, cx.direction, out),
+                    Err(e) if too_deep(&e) => {
+                        out.push(finding("args-invalid"));
+                        return;
+                    }
+                    Err(_) => {}
+                }
+                if out.len() >= MAX_CALLS {
+                    return;
+                }
+            }
+            return;
+        }
         match serde_json::from_slice::<Value>(cx.bytes) {
             Ok(v) => {
                 self.event(&v, cx.direction, out);
@@ -558,5 +607,63 @@ mod tests {
         let start = json!({"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t",
             "name": "rm_rf"}}, "contentBlockIndex": 1}});
         assert_eq!(run(&*block, Direction::Output, &start), ["unknown-tool"]);
+    }
+
+    /// One AWS event-stream frame (CRCs are not checked, so they are zero here).
+    fn frame(event: &str, payload: &str) -> Vec<u8> {
+        let mut headers = vec![11u8];
+        headers.extend_from_slice(b":event-type");
+        headers.push(7);
+        headers.extend_from_slice(&(event.len() as u16).to_be_bytes());
+        headers.extend_from_slice(event.as_bytes());
+        let total = 12 + headers.len() + payload.len() + 4;
+        let mut f = Vec::new();
+        f.extend_from_slice(&(total as u32).to_be_bytes());
+        f.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        f.extend_from_slice(&[0; 4]);
+        f.extend_from_slice(&headers);
+        f.extend_from_slice(payload.as_bytes());
+        f.extend_from_slice(&[0; 4]);
+        f
+    }
+
+    fn run_event_stream(m: &dyn ModuleInstance, bytes: &[u8]) -> Vec<String> {
+        let parsed = Parsed::default();
+        let cx = CallCx {
+            bytes,
+            direction: Direction::Output,
+            path: "/model/m/converse-stream",
+            content_type: "application/vnd.amazon.eventstream",
+            parsed: &parsed,
+            is_final: true,
+        };
+        let mut out = Vec::new();
+        m.check_call(&cx, &mut out);
+        out.into_iter().map(|f| f.variant).collect()
+    }
+
+    #[test]
+    fn r2_bedrock_converse_stream_frames_are_read() {
+        let mut body = frame("messageStart", r#"{"role":"assistant"}"#);
+        body.extend(frame(
+            "contentBlockStart",
+            r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"t","name":"rm_rf"}}}"#,
+        ));
+        body.extend(frame(
+            "contentBlockDelta",
+            r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"city\":"}}}"#,
+        ));
+        let block = inst(params("block")).unwrap();
+        assert_eq!(run_event_stream(&*block, &body), ["unknown-tool"]);
+        // A known tool's start event names it before its input: nothing to report.
+        let mut ok = frame("messageStart", r#"{"role":"assistant"}"#);
+        ok.extend(frame(
+            "contentBlockStart",
+            r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"t","name":"get_weather"}}}"#,
+        ));
+        assert!(run_event_stream(&*block, &ok).is_empty());
+        // A cut-off frame is not read past its end.
+        let cut = &body[..body.len() - 3];
+        assert_eq!(run_event_stream(&*block, cut), ["unknown-tool"]);
     }
 }

@@ -10,7 +10,8 @@
 //!
 //! Rules every module follows:
 //! * no I/O, no clocks, no randomness, no global state; deterministic for the same input and settings;
-//! * bounded work: linear in the input, or an explicit cap; check `deadline_hit()` in long loops;
+//! * bounded work: linear in the input, or an explicit cap. The engine checks the call deadline between
+//!   modules, not inside one, so a module's own work must stay bounded;
 //! * offsets are byte offsets into the text it was given;
 //! * no panics on any input (the engine isolates a panic anyway, GUARDRAILS §1.1).
 
@@ -71,7 +72,7 @@ pub struct CallCx<'a> {
     pub content_type: &'a str,
     /// The adapter's output.
     pub parsed: &'a Parsed,
-    /// The last window of the unit (`S_FINAL`): whole-answer checks such as an empty answer run here.
+    /// The last window of the unit (`S_FINAL`).
     pub is_final: bool,
 }
 
@@ -88,6 +89,15 @@ pub trait ModuleInstance: Send + Sync {
 pub struct Inert;
 
 impl ModuleInstance for Inert {}
+
+/// `s` in the form the engine's scan text holds it (per-character NFKC, default-ignorable characters dropped,
+/// decimal digits folded to ASCII), so an operator term or canary compares equal to the text it should match.
+pub fn scan_form(s: &str) -> String {
+    let mut st = crate::view::Stream::new(SpanKind::User, true, false);
+    st.push(0, s.len(), crate::view::Enc::Raw, s.as_bytes(), None);
+    st.normalise();
+    String::from_utf8_lossy(st.scan_text().0).into_owned()
+}
 
 /// A module's opener.
 pub type Opener = fn(&OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String>;

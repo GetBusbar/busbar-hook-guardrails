@@ -4,7 +4,7 @@ version: 1
 title: Structured output matches a schema
 description: >
   The assistant's reply must be JSON that validates against the operator's JSON Schema for the request path
-  (`params.schemas`, keyed by path, with an optional `default`). A single ```json fence around the JSON is
+  (`params."content.json-schema".schemas`, keyed by path, with an optional `default`). A single ```json fence around the JSON is
   accepted. Needs enforce mode and `whole`; inactive on taps and windowed gates.
 applies_to:
   directions: [output]

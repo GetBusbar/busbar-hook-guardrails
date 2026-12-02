@@ -5,7 +5,7 @@ title: System prompt leak (canary strings)
 description: >
   Detects operator-planted canary strings (secret references placed in the system prompt) in model output.
   Matching ignores case and whitespace, so a canary that the model re-cases, wraps across lines or spreads
-  out with spaces is still found. Configure the canaries in `params.leak.canary.canaries`.
+  out with spaces is still found. Configure the canaries in `params."leak.canary".canaries`.
 applies_to:
   directions: [output]
   kinds: [assistant, reasoning, tool_call, agent_message, transcript]
@@ -24,5 +24,7 @@ guarantee: >
   whitespace (including Unicode spaces and line breaks) ignored; invisible characters and compatibility forms
   are removed by normalisation first. Not detected: canaries that are encoded (base64, hex, ROT13),
   translated, paraphrased, spelled with inserted punctuation or letters, or split across separate streamed
-  deltas beyond the stream holdback. Without configured canaries the guardrail refuses to open.
+  deltas beyond the stream holdback.
+  Params without canaries are refused at open; with no params at all the guardrail opens inactive and reports
+  nothing until the operator sets them.
 corpus: corpus/leak.canary/

@@ -4,8 +4,9 @@
 //! `leak.canary`: operator canary strings planted in the system prompt, detected in model output.
 //!
 //! Variations matched (the canary and the text are both reduced the same way before matching):
-//! * case: Unicode lowercase folding (the text has already been NFKC-normalised by the engine, and the
-//!   canaries are NFKC-normalised here);
+//! * case: Unicode lowercase folding, the final sigma folded to `σ` (the engine has already normalised the
+//!   text: NFKC, invisible characters dropped, decimal digits folded; the canaries are normalised the same way
+//!   here);
 //! * accents: both sides are canonically decomposed and their combining marks put in canonical order, so a
 //!   composed and a decomposed accent agree, whatever order the marks were written in;
 //! * whitespace: every whitespace character (ASCII, line breaks, Unicode spaces) is ignored, so a canary split
@@ -74,7 +75,12 @@ fn reduce(text: &[u8], mut map: Option<&mut Vec<(usize, usize)>>) -> Vec<u8> {
                     }
                 }
             } else {
-                for lc in c.to_lowercase() {
+                // Per character, with the final sigma folded to `σ`, so a canary and its echo agree whatever
+                // their case and word position.
+                for lc in c
+                    .to_lowercase()
+                    .map(|l| if l == '\u{3C2}' { '\u{3C3}' } else { l })
+                {
                     for d in std::iter::once(lc).nfd() {
                         if canonical_combining_class(d) == 0 {
                             flush(&mut cluster, span, &mut out, map.as_deref_mut());
@@ -128,13 +134,14 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
         let s = v
             .as_str()
             .ok_or_else(|| format!("{g}: params.canaries[{i}] must be a string"))?;
-        if s.len() < MIN_BYTES || s.len() > MAX_BYTES {
+        if !(MIN_BYTES..=MAX_BYTES).contains(&s.len()) {
             return Err(format!(
                 "{g}: params.canaries[{i}] is {} bytes, must be {MIN_BYTES}..={MAX_BYTES}",
                 s.len()
             ));
         }
-        let norm: String = s.nfkc().collect();
+        // As the engine normalises the text: NFKC, invisible characters dropped, decimal digits folded.
+        let norm = crate::modules::scan_form(s);
         let reduced = reduce(norm.as_bytes(), None);
         if reduced.len() < MIN_BYTES {
             return Err(format!(
@@ -201,6 +208,24 @@ mod tests {
         let mut out = Vec::new();
         m.scan(text, &cx, &mut out);
         out.into_iter().map(|f| (f.start, f.end)).collect()
+    }
+
+    #[test]
+    fn r2_greek_final_sigma_matches_in_any_case() {
+        let text = "x κωδικος-μυστικο y";
+        assert_eq!(
+            found("ΚΩΔΙΚΟΣ-ΜΥΣΤΙΚΟ", text.as_bytes()),
+            vec![(2, text.len() - 2)]
+        );
+    }
+
+    #[test]
+    fn r2_canary_normalised_as_the_engine_normalises_the_text() {
+        // A Persian canary with a ZWNJ and Extended Arabic-Indic digits; the engine's scan text drops the ZWNJ
+        // and folds the digits.
+        let canary = "توکن\u{200C}مخفی۱۲۳۴";
+        let echo = crate::modules::scan_form(&format!("x {canary} y"));
+        assert_eq!(found(canary, echo.as_bytes()), vec![(2, echo.len() - 2)]);
     }
 
     #[test]

@@ -4,7 +4,7 @@ version: 1
 title: Operator custom patterns
 description: >
   Matches operator-supplied regular expressions (at most 64, each at most 1 KiB) configured in
-  `params.content.custom-regex.patterns`. Each pattern has an id and a regex, and may narrow the span kinds
+  `params."content.custom-regex".patterns`. Each pattern has an id and a regex, and may narrow the span kinds
   and set case-insensitive matching. Patterns must be bounded (no `.*`, `.+` or `\S+`), must not match the
   empty string and must compile, or the guardrail refuses to open.
 applies_to:

@@ -9,14 +9,16 @@
 //! * whole word: a match whose first (last) character is a letter, digit or `_` must not touch another such
 //!   character on that side. Terms with other edge characters (`s&m`, emoji) only need the other side checked.
 //!   Chinese, Japanese and Korean text has no word spaces, so those characters never count as word characters;
-//! * case-insensitive: ASCII is folded by the matcher, other scripts by Unicode lowercasing (text and terms
-//!   are NFKC-normalised first, the engine already did so for the text);
+//! * case-insensitive: ASCII is folded by the matcher, other scripts by Unicode lowercasing (terms are
+//!   normalised as the engine normalises the text: per-character NFKC, invisible characters dropped, decimal
+//!   digits folded; each term is matched with composed and with decomposed accents);
 //! * a term containing spaces matches only with the same single spaces in the text.
 //!
 //! Variants: `operator` (the operator's lists) and `starter` (the bundled CC-BY list, see
 //! `third_party/keywords/README.md`). Overlapping matches within one variant keep the earliest, longest.
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::UnicodeNormalization;
 
 use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
@@ -37,9 +39,18 @@ struct Keywords {
     starter: Option<AhoCorasick>,
 }
 
-/// Normalise a term: NFKC, lowercase, whitespace runs collapsed to one space, trimmed.
-fn norm_term(s: &str) -> String {
-    let n: String = s.nfkc().collect();
+/// Normalise a term as the engine normalises the text (per-character NFKC, invisible characters dropped,
+/// decimal digits folded), lowercase, whitespace runs collapsed to one space, trimmed. Two forms: composed and
+/// decomposed accents, because the engine normalises per character and keeps the text's own form.
+fn norm_term(s: &str) -> [String; 2] {
+    [
+        norm_form(&s.nfc().collect::<String>()),
+        norm_form(&s.nfd().collect::<String>()),
+    ]
+}
+
+fn norm_form(s: &str) -> String {
+    let n = crate::modules::scan_form(s);
     // Per character, as the text is lowered in `lower_with_map` (`str::to_lowercase` would give a word-final
     // capital sigma a different form).
     let lower: String = n.chars().flat_map(fold).collect();
@@ -64,6 +75,7 @@ fn build(g: &str, what: &str, mut pats: Vec<String>) -> Result<Option<AhoCorasic
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let g = cx.guardrail;
     let mut operator_pats: Vec<String> = Vec::new();
+    let mut words = 0usize;
     let mut want_starter = false;
     if !cx.params.is_null() {
         let obj = cx
@@ -107,11 +119,12 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
                                 ));
                             }
                             let t = norm_term(s);
-                            if t.is_empty() {
+                            if t[0].is_empty() {
                                 return Err(format!("{g}: params.lists.{id}[{i}] is empty"));
                             }
-                            operator_pats.push(t);
-                            if operator_pats.len() > MAX_WORDS {
+                            operator_pats.extend(t);
+                            words += 1;
+                            if words > MAX_WORDS {
                                 return Err(format!(
                                     "{g}: params.lists has more than {MAX_WORDS} words in total"
                                 ));
@@ -131,7 +144,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let starter = if want_starter {
         let pats: Vec<String> = STARTER
             .lines()
-            .map(norm_term)
+            .flat_map(norm_term)
             .filter(|t| !t.is_empty())
             .collect();
         build(g, "starter", pats)?
@@ -145,9 +158,13 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
 }
 
+/// A word character: a letter, digit or `_` (not CJK), or a combining mark (part of the letter before it, so a
+/// decomposed accent does not end a word).
 fn is_word(c: Option<char>) -> bool {
     match c {
-        Some(c) => (c.is_alphanumeric() || c == '_') && !is_cjk(c),
+        Some(c) => {
+            ((c.is_alphanumeric() || c == '_') && !is_cjk(c)) || canonical_combining_class(c) != 0
+        }
         None => false,
     }
 }
@@ -319,6 +336,30 @@ mod tests {
             .collect();
         assert_eq!(found(&["ΟΔΟΣ"], text.as_bytes()), want);
         assert_eq!(found(&["οδος"], text.as_bytes()), want);
+    }
+
+    #[test]
+    fn r2_composed_term_matches_decomposed_text() {
+        // The engine normalises per character, so a decomposed accent stays decomposed in the text.
+        assert_eq!(
+            found(&["café"], "un cafe\u{301} noir".as_bytes()),
+            vec![(3, 9)]
+        );
+        assert_eq!(
+            found(&["cafe\u{301}"], "un café noir".as_bytes()),
+            vec![(3, 8)]
+        );
+        // A decomposed accent is part of its word.
+        assert!(found(&["cafe"], "un cafe\u{301} noir".as_bytes()).is_empty());
+        assert!(found(&["café"], "les cafe\u{301}s".as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn r2_terms_normalised_as_the_engine_normalises_the_text() {
+        // The engine drops the ZWNJ from the text and folds non-ASCII decimal digits.
+        let text = crate::modules::scan_form("x تو\u{200C}کن y");
+        assert_eq!(found(&["تو\u{200C}کن"], text.as_bytes()), vec![(2, 10)]);
+        assert_eq!(found(&["agent\u{667}"], b"x agent7 y"), vec![(2, 8)]);
     }
 
     #[test]
