@@ -181,11 +181,21 @@ pub fn collect(from: usize, edits: Edits, streams: &[Stream]) -> Vec<Edit> {
         let st = &streams[si as usize];
         let seg = &st.segs[seg_i as usize];
         let s = seg.dec_start as usize;
-        let mut text = st.text[s..s + seg.dec_len as usize].to_vec();
-        list.sort_by_key(|(a, _, _)| std::cmp::Reverse(*a));
+        let src = &st.text[s..s + seg.dec_len as usize];
+        // One forward pass over the sorted edits (they are disjoint: findings are grouped first), so the cost
+        // is linear in the segment, not one shift of the remainder per edit.
+        list.sort_by_key(|e| (e.0, e.1));
+        let mut text = Vec::with_capacity(src.len());
+        let mut pos = 0;
         for (a, b, with) in list {
-            text.splice(a..b, with);
+            if a < pos {
+                continue;
+            }
+            text.extend_from_slice(&src[pos..a]);
+            text.extend_from_slice(&with);
+            pos = b;
         }
+        text.extend_from_slice(&src[pos..]);
         let enc = base64::engine::general_purpose::STANDARD.encode(&text);
         raw.push(Edit {
             start: seg.raw_start as usize,
@@ -219,11 +229,6 @@ pub fn splice(buf: &[u8], from: usize, list: Vec<Edit>) -> Vec<u8> {
     out
 }
 
-/// Apply edits to `buf`, producing x′ for the content part `buf[from..]`.
-pub fn apply(buf: &[u8], from: usize, edits: Edits, streams: &[Stream]) -> Vec<u8> {
-    splice(buf, from, collect(from, edits, streams))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,7 +255,7 @@ mod tests {
         let m = partial(3);
         let mut edits = Edits::default();
         assert!(add(&mut edits, buf, &st, 0, 0, 7, Op::Mask(&m), 0));
-        let out = apply(buf, 0, edits, std::slice::from_ref(&st));
+        let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"**\xEF\xBC\x9134".to_vec());
     }
 
@@ -262,8 +267,27 @@ mod tests {
         let m = partial(2);
         let mut edits = Edits::default();
         assert!(add(&mut edits, buf, &st, 0, 0, 5, Op::Mask(&m), 0));
-        let out = apply(buf, 0, edits, std::slice::from_ref(&st));
+        let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"***12".to_vec());
+    }
+
+    #[test]
+    fn base64_segment_edits_apply_in_one_pass() {
+        // Edits added out of order land at their own offsets in the decoded text before re-encoding.
+        let buf = b"0123456789aGVsbG8gd29ybGQ=";
+        let mut st = Stream::new(SpanKind::Assistant, true, false);
+        st.push(10, 16, Enc::Base64, b"hello world", None);
+        let m = MaskDef {
+            placeholder: "[X]".to_owned(),
+            partial: None,
+        };
+        let mut edits = Edits::default();
+        assert!(add(&mut edits, buf, &st, 0, 6, 11, Op::Mask(&m), 0));
+        assert!(add(&mut edits, buf, &st, 0, 0, 1, Op::Strip, 0));
+        assert!(add(&mut edits, buf, &st, 0, 2, 4, Op::Mask(&m), 0));
+        let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
+        let want = base64::engine::general_purpose::STANDARD.encode(b"e[X]o [X]");
+        assert_eq!(out, [b"0123456789".as_slice(), want.as_bytes()].concat());
     }
 
     #[test]

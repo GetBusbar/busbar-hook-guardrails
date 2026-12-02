@@ -77,14 +77,12 @@ pub fn variants() -> Vec<VariantDef> {
                         condition: r.allow_condition,
                     });
                 }
-                if !GLOBAL_ALLOW.is_empty() {
-                    v.push(AllowlistDef {
-                        regexes: GLOBAL_ALLOW.iter().map(|s| (*s).to_owned()).collect(),
-                        stopwords: Vec::new(),
-                        regex_target: RegexTarget::Secret,
-                        condition: Condition::Or,
-                    });
-                }
+                v.push(AllowlistDef {
+                    regexes: GLOBAL_ALLOW.iter().map(|s| (*s).to_owned()).collect(),
+                    stopwords: Vec::new(),
+                    regex_target: RegexTarget::Secret,
+                    condition: Condition::Or,
+                });
                 v
             },
             secret_group: r.secret_group,

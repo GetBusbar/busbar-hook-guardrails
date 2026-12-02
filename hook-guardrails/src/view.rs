@@ -201,28 +201,26 @@ fn is_default_ignorable(c: char) -> bool {
 }
 
 /// Zero code points of the decimal digit (Nd) blocks folded to ASCII, ascending (fullwidth is handled by
-/// NFKC). Includes the supplementary-plane blocks NFKC leaves alone (Osmanya, Brahmi, Adlam…).
+/// NFKC, and so are the Mathematical digits). Includes the supplementary-plane blocks NFKC leaves alone
+/// (Osmanya, Brahmi, Adlam…). The blocks are disjoint, so a code point is in at most one.
 const DIGIT_ZEROS: &[u32] = &[
     0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66,
     0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90,
     0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0,
     0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0,
     0x11650, 0x116C0, 0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50, 0x11D50,
-    0x11DA0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1D7CE, 0x1D7D8, 0x1D7E2,
-    0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E5F1, 0x1E950,
+    0x11DA0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1E140, 0x1E2F0, 0x1E4F0,
+    0x1E5F1, 0x1E950,
 ];
 
 fn fold_digit(c: char) -> char {
     let u = c as u32;
-    if u < DIGIT_ZEROS[0] {
-        return c;
+    // The table is ascending: only the last block starting at or before `u` can hold it.
+    let i = DIGIT_ZEROS.partition_point(|&z| z <= u);
+    match i.checked_sub(1).map(|i| DIGIT_ZEROS[i]) {
+        Some(z) if u <= z + 9 => char::from(b'0' + (u - z) as u8),
+        _ => c,
     }
-    for &z in DIGIT_ZEROS {
-        if (z..=z + 9).contains(&u) {
-            return char::from(b'0' + (u - z) as u8);
-        }
-    }
-    c
 }
 
 fn build_norm(text: &[u8]) -> Norm {
@@ -300,8 +298,27 @@ mod tests {
         assert_eq!(p.as_slice(), &[(0, 10, 22, 2, 4)]);
     }
 
-    /// Equivalence guard for the binary-searched segment lookup (F284/F365): the output matches the linear scan.
-    /// It is not a red-before-green test; the change is a complexity fix with identical output.
+    #[test]
+    fn digit_fold_matches_a_linear_table_scan() {
+        // The table is ascending and its blocks disjoint, so the binary search finds what a scan would.
+        assert!(DIGIT_ZEROS.windows(2).all(|w| w[0] + 10 <= w[1]));
+        let linear = |u: u32| {
+            DIGIT_ZEROS
+                .iter()
+                .find(|&&z| (z..=z + 9).contains(&u))
+                .map(|&z| u - z)
+        };
+        for u in 0x600..0x1F000u32 {
+            let Some(c) = char::from_u32(u) else { continue };
+            let want = linear(u).map_or(c, |d| char::from(b'0' + d as u8));
+            assert_eq!(fold_digit(c), want, "U+{u:04X}");
+        }
+        // Mathematical digits fold through NFKC.
+        let st = stream("\u{1D7CF}\u{1D7DA}\u{1D7E5}\u{1D7F0}\u{1D7FB}");
+        assert_eq!(st.scan_text(), (b"12345".as_slice(), true));
+    }
+
+    /// The binary-searched segment lookup returns what a linear scan would.
     #[test]
     fn raw_pieces_skip_segments_outside_the_range() {
         let mut st = Stream::new(SpanKind::User, true, false);

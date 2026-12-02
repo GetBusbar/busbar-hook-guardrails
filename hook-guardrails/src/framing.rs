@@ -108,14 +108,33 @@ fn sse_boundary(tail: &[u8]) -> Option<usize> {
 /// lowest depth reached. When the tail never leaves the structure it starts in, the candidates found there may
 /// still be inner ones; the Gemini adapter then fails the parse closed (an inner array's `]` is not the end of
 /// the stream).
+///
+/// The first candidate may itself sit inside a string (a `},{` in a model's text, such as code): lexed as
+/// structure, every later string would read inverted. Outside strings valid JSON holds only structure,
+/// whitespace, numbers and literals, so when that lex meets anything else the tail is lexed again with the
+/// candidate taken as string content.
 fn array_boundary(tail: &[u8]) -> Option<usize> {
     let first = (0..tail.len()).find(|&i| is_separator(tail, i))?;
+    let (best, valid) = lex_from(tail, first, false);
+    if valid {
+        return best;
+    }
+    match lex_from(tail, first, true) {
+        (inner, true) => inner,
+        _ => best,
+    }
+}
+
+/// Lex `tail` after the candidate separator at `first`, as [`array_boundary`] describes. `in_string`: the
+/// candidate is inside a string. Returns the boundary, and whether every byte outside strings could be JSON.
+fn lex_from(tail: &[u8], first: usize, in_string: bool) -> (Option<usize>, bool) {
     // The last non-whitespace byte: a close before it is not the end of the stream.
     let last = tail.iter().rposition(|c| !is_ws(*c)).unwrap_or(0);
     let mut depth = 0i64;
     let mut lowest = 0i64;
-    let mut best = Some(first);
-    let mut in_str = false;
+    let mut best = if in_string { None } else { Some(first) };
+    let mut valid = true;
+    let mut in_str = in_string;
     let mut esc = false;
     for (k, &b) in tail.iter().enumerate().skip(first + 1) {
         if in_str {
@@ -140,10 +159,14 @@ fn array_boundary(tail: &[u8]) -> Option<usize> {
                 }
             }
             b',' if depth == lowest && best.is_none() && is_separator(tail, k) => best = Some(k),
-            _ => {}
+            // Separators, numbers, and the letters of `true`, `false` and `null`.
+            b',' | b':' | b'0'..=b'9' | b'-' | b'+' | b'.' | b'E' => {}
+            b'a' | b'e' | b'f' | b'l' | b'n' | b'r' | b's' | b't' | b'u' => {}
+            b if is_ws(b) => {}
+            _ => valid = false,
         }
     }
-    best
+    (best, valid)
 }
 
 #[inline]
@@ -342,6 +365,18 @@ mod tests {
         let t = br#"[{"candidates":[{"content":{"parts":[{"text":"a"#;
         assert_eq!(Framing::JsonArray.resync_point(t, false), None);
         assert_eq!(Framing::JsonArray.resync_point(t, true), Some(0));
+    }
+
+    #[test]
+    fn array_resync_when_the_tail_starts_inside_text_holding_a_separator() {
+        // The tail starts inside a model's text that holds code with a raw `},{`. Lexed as structure, that
+        // candidate inverts every later string; the real separator follows the element's close.
+        let t = br#"code: [{a:1},{b:2}] ok"}],"role":"model"}}]}
+,
+{"candidates":[{"content":{"parts":[{"text":"x"#;
+        let s = std::str::from_utf8(t).expect("utf8");
+        let want = s.find("\n,\n").expect("separator") + 1;
+        assert_eq!(Framing::JsonArray.resync_point(t, false), Some(want));
     }
 
     #[test]

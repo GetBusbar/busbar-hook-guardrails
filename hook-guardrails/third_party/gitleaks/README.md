@@ -71,7 +71,8 @@ in `build/gitleaks.rs` (longest rule-id prefix wins):
 
 ### Allowlists
 
-3. **Allowlist targets.** `regexTarget` (`secret`, `match`, `line`) and `condition` are kept. A rule's allowlists
+3. **Allowlist targets.** `regexTarget` (`secret`, `match`, `line`) is kept; every converted allowlist is `OR` (an
+   `AND` allowlist needs a path, item 1, so none is converted). A rule's allowlists
    are folded into one allowlist. `kubernetes-secret-yaml` has two with different targets (`secret`: template and
    empty values; `match`: two YAML documents). Both now run against the **match**, which contains the secret, so a
    template value elsewhere in the match also allows it.

@@ -10,8 +10,10 @@
 //! * Regexes are translated from Go RE2 syntax to regex-automata: ASCII Perl classes (`\s` without `\v`, as in Go),
 //!   ASCII `\b`, positive ASCII classes compiled as `(?-u:[..])`, literal braces escaped, and every unbounded
 //!   repeat capped (see [`cap_for`]).
-//! * Per-rule allowlists keep `regexTarget` and `condition`; path entries are dropped. The global allowlist's
-//!   stopwords are folded into every rule's allowlist (they are checked against the secret, as in Gitleaks).
+//! * Per-rule allowlists keep `regexTarget` (differing targets fold to `match`); path entries are dropped, and so
+//!   is an `AND` allowlist with paths (the build fails on one without), so every row's allowlist is `OR`. The
+//!   global allowlist's stopwords are folded into every rule's allowlist (they are checked against the secret,
+//!   as in Gitleaks).
 //!
 //! The build fails if the vendored file stops matching these counts, so a vendor bump is a deliberate change.
 
