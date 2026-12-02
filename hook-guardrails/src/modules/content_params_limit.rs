@@ -6,13 +6,14 @@
 //! Params: `{"max": {"max_tokens": 4096, "temperature": 1.0}, "deny": ["logit_bias", "tools"]}`.
 //!
 //! A parameter name is looked up at the top level of the body and inside the known nested containers
-//! `generationConfig` (Gemini) and `inferenceConfig` (Bedrock), both under its own name and its camelCase
-//! form, plus these aliases: `max_tokens`, `max_completion_tokens` and `max_output_tokens` also match
-//! `maxOutputTokens` and `maxTokens`; `n` also matches `candidateCount`.
+//! `generationConfig` / `generation_config` (Gemini) and `inferenceConfig` / `inference_config` (Bedrock),
+//! both under its own name and its camelCase form, plus these aliases: `max_tokens`, `max_completion_tokens`
+//! and `max_output_tokens` also match `maxOutputTokens` and `maxTokens`; `n` also matches `candidateCount`.
 //!
 //! A `deny` entry is a finding when the parameter is present with a non-null value. A body that is not JSON is
 //! not checked, except that a JSON Lines body is checked line by line (a line may hold the request under
-//! `body`).
+//! `body`). A body this module can't screen (JSON nested deeper than the parser's limit, or a JSON Lines body
+//! with more than `MAX_LINES` requests) is reported under every configured variant (fail closed).
 
 use serde_json::Value;
 
@@ -22,12 +23,35 @@ use super::{CallCx, ModFinding, ModuleInstance, OpenCx};
 pub const NAME: &str = "content_params_limit";
 
 const MAX_ENTRIES: usize = 256;
+/// Longest parameter name accepted in `max` and `deny`.
+const MAX_NAME_LEN: usize = 128;
+/// Most non-blank lines of a JSON Lines body that are checked.
 const MAX_LINES: usize = 100_000;
-const CONTAINERS: [&str; 2] = ["generationConfig", "inferenceConfig"];
+const CONTAINERS: [&str; 4] = [
+    "generationConfig",
+    "generation_config",
+    "inferenceConfig",
+    "inference_config",
+];
+
+/// A configured parameter and the keys it goes by inside a nested container.
+struct Param {
+    name: String,
+    nested: Vec<String>,
+}
+
+impl Param {
+    fn new(name: &str) -> Param {
+        Param {
+            name: name.to_owned(),
+            nested: nested_keys(name),
+        }
+    }
+}
 
 struct ParamsLimit {
-    max: Vec<(String, f64)>,
-    deny: Vec<String>,
+    max: Vec<(Param, f64)>,
+    deny: Vec<Param>,
 }
 
 /// `max_output_tokens` to `maxOutputTokens`.
@@ -63,29 +87,26 @@ fn nested_keys(name: &str) -> Vec<String> {
     keys
 }
 
-/// Every non-null value of a parameter in one request object.
-fn values<'a>(obj: &'a serde_json::Map<String, Value>, name: &str) -> Vec<&'a Value> {
-    let mut out = Vec::new();
-    if let Some(v) = obj.get(name) {
-        if !v.is_null() {
-            out.push(v);
-        }
+/// Does any non-null value of a parameter in one request object satisfy `f`?
+fn any_value(obj: &serde_json::Map<String, Value>, p: &Param, f: impl Fn(&Value) -> bool) -> bool {
+    if obj.get(&p.name).is_some_and(|v| !v.is_null() && f(v)) {
+        return true;
     }
-    for c in CONTAINERS {
-        if let Some(Value::Object(inner)) = obj.get(c) {
-            for k in nested_keys(name) {
-                if let Some(v) = inner.get(&k) {
-                    if !v.is_null() {
-                        out.push(v);
-                    }
-                }
-            }
-        }
-    }
-    out
+    CONTAINERS.iter().any(|c| match obj.get(*c) {
+        Some(Value::Object(inner)) => p
+            .nested
+            .iter()
+            .any(|k| inner.get(k).is_some_and(|v| !v.is_null() && f(v))),
+        _ => false,
+    })
 }
 
-fn name_list(g: &str, v: &Value) -> Result<Vec<String>, String> {
+/// serde_json refused a document only because it nests deeper than its recursion limit.
+fn too_deep(e: &serde_json::Error) -> bool {
+    e.to_string().starts_with("recursion limit exceeded")
+}
+
+fn name_list(g: &str, v: &Value) -> Result<Vec<Param>, String> {
     let arr = v
         .as_array()
         .ok_or_else(|| format!("{g}: params.deny must be an array of strings"))?;
@@ -99,11 +120,11 @@ fn name_list(g: &str, v: &Value) -> Result<Vec<String>, String> {
     for (i, e) in arr.iter().enumerate() {
         let s = e
             .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_NAME_LEN)
             .ok_or_else(|| {
-                format!("{g}: params.deny[{i}] must be a non-empty string (at most 128 bytes)")
+                format!("{g}: params.deny[{i}] must be a non-empty string (at most {MAX_NAME_LEN} bytes)")
             })?;
-        out.push(s.to_owned());
+        out.push(Param::new(s));
     }
     Ok(out)
 }
@@ -134,14 +155,14 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
                     ));
                 }
                 for (k, v) in m {
-                    if k.is_empty() || k.len() > 128 {
+                    if k.is_empty() || k.len() > MAX_NAME_LEN {
                         return Err(format!("{g}: params.max has an invalid name `{k}`"));
                     }
                     let n = v
                         .as_f64()
                         .filter(|n| n.is_finite())
                         .ok_or_else(|| format!("{g}: params.max.{k} must be a number"))?;
-                    max.push((k.clone(), n));
+                    max.push((Param::new(k), n));
                 }
             }
             if let Some(d) = map.get("deny") {
@@ -156,16 +177,11 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
 impl ParamsLimit {
     /// Check one request object; returns (over_max, denied).
     fn check_obj(&self, obj: &serde_json::Map<String, Value>) -> (bool, bool) {
-        let mut over = false;
-        for (name, limit) in &self.max {
-            if over {
-                break;
-            }
-            over = values(obj, name)
-                .iter()
-                .any(|v| v.as_f64().is_some_and(|n| n > *limit));
-        }
-        let denied = self.deny.iter().any(|name| !values(obj, name).is_empty());
+        let over = self
+            .max
+            .iter()
+            .any(|(p, limit)| any_value(obj, p, |v| v.as_f64().is_some_and(|n| n > *limit)));
+        let denied = self.deny.iter().any(|p| any_value(obj, p, |_| true));
         (over, denied)
     }
 
@@ -190,19 +206,36 @@ impl ModuleInstance for ParamsLimit {
         }
         let (over, denied) = match serde_json::from_slice::<Value>(cx.bytes) {
             Ok(v) => self.check_value(&v),
-            Err(_) => {
+            Err(e) => {
+                // Content that could not be screened: valid JSON nested too deeply to read, or JSON Lines
+                // past the line cap.
+                let mut unscreened = too_deep(&e);
                 let (mut over, mut denied) = (false, false);
-                for line in cx.bytes.split(|&b| b == b'\n').take(MAX_LINES) {
+                let mut lines = 0usize;
+                for line in cx.bytes.split(|&b| b == b'\n') {
                     if line.iter().all(|b| b.is_ascii_whitespace()) {
                         continue;
                     }
-                    if let Ok(v) = serde_json::from_slice::<Value>(line) {
-                        let (o, d) = self.check_value(&v);
-                        over |= o;
-                        denied |= d;
+                    if lines == MAX_LINES {
+                        unscreened = true;
+                        break;
+                    }
+                    lines += 1;
+                    match serde_json::from_slice::<Value>(line) {
+                        Ok(v) => {
+                            let (o, d) = self.check_value(&v);
+                            over |= o;
+                            denied |= d;
+                        }
+                        Err(e) => unscreened |= too_deep(&e),
                     }
                 }
-                (over, denied)
+                if unscreened {
+                    // Fail closed: report every configured variant.
+                    (!self.max.is_empty(), !self.deny.is_empty())
+                } else {
+                    (over, denied)
+                }
             }
         };
         for (hit, id) in [(over, "over-max"), (denied, "denied-param")] {
@@ -374,6 +407,57 @@ mod tests {
         assert!(open_err(json!({"deny": [""]})).contains("params.deny[0]"));
         assert!(open_err(json!({"limits": {}})).contains("unknown params key"));
         assert!(open_err(json!(5)).contains("params must be an object"));
+    }
+
+    #[test]
+    fn snake_case_containers() {
+        let p = json!({"max": {"max_output_tokens": 1024}, "deny": ["top_k"]});
+        assert_eq!(
+            run(
+                p.clone(),
+                r#"{"generation_config": {"max_output_tokens": 1000000}}"#
+            ),
+            ["over-max"]
+        );
+        assert_eq!(
+            run(p.clone(), r#"{"generation_config": {"top_k": 40}}"#),
+            ["denied-param"]
+        );
+        assert_eq!(
+            run(p.clone(), r#"{"inference_config": {"maxTokens": 4096}}"#),
+            ["over-max"]
+        );
+        assert!(run(p, r#"{"generation_config": {"max_output_tokens": 10}}"#).is_empty());
+    }
+
+    #[test]
+    fn too_deep_body_fails_closed() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let body = format!(r#"{{"max_tokens": 9999999, "messages": {deep}}}"#);
+        let p = json!({"max": {"max_tokens": 4096}, "deny": ["logit_bias"]});
+        assert_eq!(run(p, &body), ["over-max", "denied-param"]);
+        let p = json!({"max": {"max_tokens": 4096}});
+        assert_eq!(run(p.clone(), &body), ["over-max"]);
+        // The same in one line of a JSON Lines body.
+        let jsonl = format!("{{\"body\":{{\"max_tokens\":1}}}}\n{body}\n");
+        assert_eq!(run(p.clone(), &jsonl), ["over-max"]);
+        // Shallow nesting is read normally.
+        assert!(run(p, r#"{"max_tokens": 1, "messages": [[[[]]]]}"#).is_empty());
+    }
+
+    #[test]
+    fn jsonl_past_the_line_cap_fails_closed() {
+        let p = json!({"deny": ["logit_bias"]});
+        // Blank lines do not use up the cap.
+        let mut body = "{\"model\":\"m\"}\n".to_owned();
+        body.push_str(&"\n".repeat(MAX_LINES + 10));
+        body.push_str("{\"logit_bias\":{\"1\":1}}\n");
+        assert_eq!(run(p.clone(), &body), ["denied-param"]);
+        // More requests than the cap: the rest can't be screened.
+        let mut body = "{\"model\":\"m\"}\n".repeat(MAX_LINES);
+        assert!(run(p.clone(), &body).is_empty());
+        body.push_str("{\"model\":\"m\"}\n");
+        assert_eq!(run(p, &body), ["denied-param"]);
     }
 
     #[test]

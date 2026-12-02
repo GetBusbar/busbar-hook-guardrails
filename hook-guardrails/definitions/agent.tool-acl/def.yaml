@@ -22,8 +22,9 @@ threshold: 0.8
 rank: 80
 guarantee: >
   Tool names are read from the response or request body itself (OpenAI chat and Responses, Anthropic, Gemini,
-  MCP tools/call; streamed events included), compared case-sensitively against the configured globs. Blocks
-  the whole call; nothing is masked. Without allow or deny params the guardrail does nothing. Names that
+  Bedrock Converse JSON, MCP tools/call; streamed events included), compared case-sensitively against the
+  configured globs. Blocks the whole call; nothing is masked. Without allow or deny params the guardrail does nothing. Names that
   appear only inside tool arguments or tool definitions are not treated as calls, and bodies that cannot be
-  parsed as JSON or event streams are not checked.
+  parsed as JSON or event streams are not checked. Valid JSON nested deeper than the parser limit (128 levels)
+  cannot be read and blocks the call.
 corpus: corpus/agent.tool-acl/

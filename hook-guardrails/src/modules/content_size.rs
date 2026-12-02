@@ -55,10 +55,10 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
         }
     };
     let s = Size {
-        max_body_bytes: get(KEYS[0])?,
-        max_messages: get(KEYS[1])?,
-        max_message_chars: get(KEYS[2])?,
-        max_total_chars: get(KEYS[3])?,
+        max_body_bytes: get("max_body_bytes")?,
+        max_messages: get("max_messages")?,
+        max_message_chars: get("max_message_chars")?,
+        max_total_chars: get("max_total_chars")?,
     };
     if s.max_body_bytes.is_none()
         && s.max_messages.is_none()
