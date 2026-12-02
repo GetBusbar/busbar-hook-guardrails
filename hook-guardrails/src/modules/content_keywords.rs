@@ -75,7 +75,7 @@ fn build(g: &str, what: &str, mut pats: Vec<String>) -> Result<Option<AhoCorasic
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let g = cx.guardrail;
     let mut operator_pats: Vec<String> = Vec::new();
-    let mut words = 0usize;
+    let mut total_words = 0usize;
     let mut want_starter = false;
     if !cx.params.is_null() {
         let obj = cx
@@ -123,8 +123,8 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
                                 return Err(format!("{g}: params.lists.{id}[{i}] is empty"));
                             }
                             operator_pats.extend(t);
-                            words += 1;
-                            if words > MAX_WORDS {
+                            total_words += 1;
+                            if total_words > MAX_WORDS {
                                 return Err(format!(
                                     "{g}: params.lists has more than {MAX_WORDS} words in total"
                                 ));
