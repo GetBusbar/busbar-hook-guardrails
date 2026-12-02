@@ -34,6 +34,8 @@ guarantee: >
   position, so the action is block (masking is not meaningful). At output the check needs `whole`; when the
   content is not seen whole (windowed streaming) it is not run. Streamed SSE is checked only for events that
   carry a complete call; calls assembled from argument deltas (Anthropic input_json_delta, OpenAI chat
-  deltas) are not reassembled. At send only MCP tools/call is checked; model tool calls in conversation
-  history are not. Without configured tools the guardrail refuses to open.
+  deltas) are not reassembled; start events and deltas are checked for the tool name only, unless a delta
+  carries complete arguments. Content nested too deeply to parse is reported as args-invalid. At send only
+  MCP tools/call is checked; model tool calls in conversation history are not.
+  Without configured tools the guardrail refuses to open.
 corpus: corpus/content.tool-args-schema/

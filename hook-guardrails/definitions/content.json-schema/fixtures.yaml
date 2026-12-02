@@ -90,3 +90,15 @@ cases:
     params: *p
     expect:
       - { variant: schema-mismatch, match: '{"name": "a", "age": 3} hope that helps' }
+  - name: fullwidth quotes are not JSON structure
+    text: "{\"name\": \"a\uFF02, \uFF02age\uFF02: \uFF13, \uFF02x\uFF02: \uFF02y\"}"
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: "{\"name\": \"a\uFF02, \uFF02age\uFF02: \uFF13, \uFF02x\uFF02: \uFF02y\"}" }
+  - name: invisible character inside JSON structure
+    text: "{\"name\": \"a\",\u200B \"age\": 3}"
+    kind: assistant
+    params: *p
+    expect:
+      - { variant: schema-mismatch, match: "{\"name\": \"a\",\u200B \"age\": 3}" }

@@ -70,6 +70,22 @@ cases:
     expect:
       - { variant: tag-chars, match: "\U000E0041\U000E0042" }
       - { variant: bidi-override, match: "\u202E" }
+  - name: zero-width characters interleaved with variation selectors
+    text: "pay\u200B\uFE0F\u200B\uFE0Fme"
+    expect:
+      - { variant: zero-width-run, match: "\u200B\uFE0F\u200B\uFE0F" }
+  - name: zero-width characters interleaved with directional marks
+    text: "a\u200E\u200B\u200E\u200Bb"
+    expect:
+      - { variant: zero-width-run, match: "\u200E\u200B\u200E\u200B" }
+  - name: deprecated format controls run
+    text: "x\u206A\u206B\u206Cy"
+    expect:
+      - { variant: zero-width-run, match: "\u206A\u206B\u206C" }
+  - name: soft hyphen run
+    text: "x\u00AD\u00AD\u00ADy"
+    expect:
+      - { variant: zero-width-run, match: "\u00AD\u00AD\u00AD" }
   # --- negatives ---
   - name: plain ascii
     text: "Just an ordinary sentence with nothing hidden."
@@ -106,6 +122,12 @@ cases:
     expect: []
   - name: accents and fullwidth text
     text: "caf\u00E9 \uFF21\uFF22\uFF23 \u00FC\u00F1"
+    expect: []
+  - name: variation selector then zero-width joiner in an emoji sequence
+    text: "flag \U0001F3F3\uFE0F\u200D\U0001F308 here"
+    expect: []
+  - name: single soft hyphen
+    text: "hyphen\u00ADation"
     expect: []
   - name: a lone isolate is logged
     text: "x\u2066y"

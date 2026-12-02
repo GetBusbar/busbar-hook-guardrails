@@ -22,7 +22,8 @@ mask:
   placeholder: '[REDACTED]'
 guarantee: >
   Every non-overlapping match of each configured pattern is reported, on the text after normalisation (NFKC,
-  digits folded to ASCII, invisible characters dropped). Patterns that fail to compile, are unbounded, can
+  digits folded to ASCII, invisible characters dropped); past 1024 matches of one pattern in one text, the
+  rest of the text from its next match is reported as one finding. Patterns that fail to compile, are unbounded, can
   match more than 4096 bytes or can match the empty string are refused at open, as is an empty pattern list.
   Matches split across separate streamed deltas beyond the stream holdback are not detected. There is no
   built-in action: the operator chooses; the default is log.

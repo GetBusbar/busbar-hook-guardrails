@@ -5,8 +5,8 @@
 //! tokenising, JSON Schema, hidden-Unicode runs, markdown image exfiltration, size and parameter limits…).
 //!
 //! One file per module, each exporting `pub const NAME: &str` and `pub fn open(cx: &OpenCx) -> Result<Box<dyn
-//! ModuleInstance>, String>`. `build.rs` lists the files. A definition variant names its module with
-//! `module: <NAME>`; the module reports findings by variant id.
+//! ModuleInstance>, String>`. `build.rs` finds the files by scanning this directory. A definition
+//! variant names its module with `module: <NAME>`; the module reports findings by variant id.
 //!
 //! Rules every module follows:
 //! * no I/O, no clocks, no randomness, no global state; deterministic for the same input and settings;

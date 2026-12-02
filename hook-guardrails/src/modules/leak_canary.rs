@@ -6,6 +6,7 @@
 //! Variations matched (the canary and the text are both reduced the same way before matching):
 //! * case: Unicode lowercase folding (the text has already been NFKC-normalised by the engine, and the
 //!   canaries are NFKC-normalised here);
+//! * accents: both sides are canonically decomposed, so a composed and a decomposed accent agree;
 //! * whitespace: every whitespace character (ASCII, line breaks, Unicode spaces) is ignored, so a canary split
 //!   by spaces, tabs or newlines still matches, and a canary configured with spaces matches without them.
 //!
@@ -27,38 +28,47 @@ struct Canary {
     ac: AhoCorasick,
 }
 
-/// Reduce text: lowercase, whitespace dropped. Returns the reduced bytes and, per reduced byte, the original
-/// (start, end) byte range of the character it came from.
-fn reduce(text: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+/// Reduce text: lowercase, canonically decomposed (so composed and decomposed accents agree), whitespace
+/// dropped. Invalid bytes (a character cut at the window edge) are kept as they are, so the valid text around
+/// them is still reduced with Unicode rules. With `map`, records per reduced byte the original (start, end)
+/// byte range of the character it came from.
+fn reduce(text: &[u8], mut map: Option<&mut Vec<(usize, usize)>>) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
-    let mut map = Vec::with_capacity(text.len());
-    match std::str::from_utf8(text) {
-        Ok(s) => {
-            let mut buf = [0u8; 4];
-            for (i, c) in s.char_indices() {
-                if c.is_whitespace() {
-                    continue;
+    let mut buf = [0u8; 4];
+    let mut src = 0usize;
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let end = src + c.len_utf8();
+            if c.is_ascii() {
+                if !c.is_whitespace() {
+                    out.push(c.to_ascii_lowercase() as u8);
+                    if let Some(m) = map.as_deref_mut() {
+                        m.push((src, end));
+                    }
                 }
-                let end = i + c.len_utf8();
+            } else if !c.is_whitespace() {
                 for lc in c.to_lowercase() {
-                    for &b in lc.encode_utf8(&mut buf).as_bytes() {
-                        out.push(b);
-                        map.push((i, end));
+                    for d in std::iter::once(lc).nfd() {
+                        for &b in d.encode_utf8(&mut buf).as_bytes() {
+                            out.push(b);
+                            if let Some(m) = map.as_deref_mut() {
+                                m.push((src, end));
+                            }
+                        }
                     }
                 }
             }
+            src = end;
         }
-        Err(_) => {
-            for (i, &b) in text.iter().enumerate() {
-                if b.is_ascii_whitespace() {
-                    continue;
-                }
-                out.push(b.to_ascii_lowercase());
-                map.push((i, i + 1));
+        for &b in chunk.invalid() {
+            out.push(b);
+            if let Some(m) = map.as_deref_mut() {
+                m.push((src, src + 1));
             }
+            src += 1;
         }
     }
-    (out, map)
+    out
 }
 
 /// Open the module from `params`: `{"canaries": ["…", …]}`.
@@ -94,7 +104,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
             ));
         }
         let norm: String = s.nfkc().collect();
-        let (reduced, _) = reduce(norm.as_bytes());
+        let reduced = reduce(norm.as_bytes(), None);
         if reduced.len() < MIN_BYTES {
             return Err(format!(
                 "{g}: params.canaries[{i}] is shorter than {MIN_BYTES} bytes once whitespace is ignored"
@@ -113,7 +123,13 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
 
 impl ModuleInstance for Canary {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
-        let (reduced, map) = reduce(text);
+        // The offset map is only built when a canary is there.
+        let reduced = reduce(text, None);
+        if !self.ac.is_match(&reduced) {
+            return;
+        }
+        let mut map = Vec::with_capacity(reduced.len());
+        let reduced = reduce(text, Some(&mut map));
         for m in self.ac.find_iter(&reduced) {
             if m.start() >= m.end() || m.end() > map.len() {
                 continue;
@@ -126,5 +142,57 @@ impl ModuleInstance for Canary {
                 decoded: false,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Scope, ScopeSettings};
+    use crate::types::{Direction, SpanKind};
+
+    fn found(canary: &str, text: &[u8]) -> Vec<(usize, usize)> {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let params = serde_json::json!({ "canaries": [canary] });
+        let m = open(&OpenCx {
+            guardrail: "leak.canary",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            decoded: text,
+        };
+        let mut out = Vec::new();
+        m.scan(text, &cx, &mut out);
+        out.into_iter().map(|f| (f.start, f.end)).collect()
+    }
+
+    #[test]
+    fn found_beside_an_invalid_byte() {
+        // A window cut mid-character: the valid text is still lowercased with Unicode rules.
+        let mut text = "leak ÄBCDEF-SECRET now ".as_bytes().to_vec();
+        text.push(0xE2);
+        assert_eq!(found("äbcdef-secret", &text), vec![(5, 19)]);
+    }
+
+    #[test]
+    fn composed_and_decomposed_accents_agree() {
+        let decomposed = "x cafe\u{301}-secret-42 y";
+        let end = decomposed.len() - 2;
+        assert_eq!(
+            found("café-secret-42", decomposed.as_bytes()),
+            vec![(2, end)]
+        );
+        let composed = "x café-secret-42 y";
+        let end = composed.len() - 2;
+        assert_eq!(
+            found("cafe\u{301}-secret-42", composed.as_bytes()),
+            vec![(2, end)]
+        );
     }
 }

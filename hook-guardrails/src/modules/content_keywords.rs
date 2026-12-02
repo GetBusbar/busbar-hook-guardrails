@@ -40,7 +40,9 @@ struct Keywords {
 /// Normalise a term: NFKC, lowercase, whitespace runs collapsed to one space, trimmed.
 fn norm_term(s: &str) -> String {
     let n: String = s.nfkc().collect();
-    let lower = n.to_lowercase();
+    // Per character, as the text is lowered in `lower_with_map` (`str::to_lowercase` would give a word-final
+    // capital sigma a different form).
+    let lower: String = n.chars().flat_map(fold).collect();
     lower.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -172,25 +174,47 @@ fn char_at(text: &[u8], start: usize) -> Option<char> {
     valid.chars().next()
 }
 
-/// Lowercase `text` (valid UTF-8, not all ASCII), mapping each lowered byte to its source character's range.
-fn lower_with_map(s: &str) -> (Vec<u8>, Vec<(usize, usize)>) {
-    let mut out = Vec::with_capacity(s.len());
-    let mut map = Vec::with_capacity(s.len());
+/// Lowercase one character for matching. Per character (no context), with the final sigma folded to `σ`, so a
+/// term and the text agree whatever their case and word position.
+fn fold(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase()
+        .map(|l| if l == '\u{3C2}' { '\u{3C3}' } else { l })
+}
+
+/// Lowercase `text` (not all ASCII), mapping each lowered byte to its source character's range. Invalid bytes
+/// (a character cut at the window edge) pass through unchanged, so the valid text around them is still folded.
+fn lower_with_map(text: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut out = Vec::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len());
     let mut buf = [0u8; 4];
-    for (i, c) in s.char_indices() {
-        let end = i + c.len_utf8();
-        for lc in c.to_lowercase() {
-            for &b in lc.encode_utf8(&mut buf).as_bytes() {
-                out.push(b);
-                map.push((i, end));
+    let mut src = 0usize;
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let end = src + c.len_utf8();
+            for lc in fold(c) {
+                for &b in lc.encode_utf8(&mut buf).as_bytes() {
+                    out.push(b);
+                    map.push((src, end));
+                }
             }
+            src = end;
+        }
+        for &b in chunk.invalid() {
+            out.push(b);
+            map.push((src, src + 1));
+            src += 1;
         }
     }
     (out, map)
 }
 
-/// Whole-word matches of `ac` in `text`, as byte ranges of `text`, earliest-longest, non-overlapping.
-fn find_words(ac: &AhoCorasick, text: &[u8]) -> Vec<(usize, usize)> {
+/// Whole-word matches of `ac` in `text`, as byte ranges of `text`, earliest-longest, non-overlapping. `lowered`
+/// is `lower_with_map(text)` when the text is not all ASCII.
+fn find_words(
+    ac: &AhoCorasick,
+    text: &[u8],
+    lowered: Option<&(Vec<u8>, Vec<(usize, usize)>)>,
+) -> Vec<(usize, usize)> {
     let mut hits: Vec<(usize, usize)> = Vec::new();
     let mut check = |s: usize, e: usize| {
         if s >= e || e > text.len() {
@@ -206,16 +230,15 @@ fn find_words(ac: &AhoCorasick, text: &[u8]) -> Vec<(usize, usize)> {
         }
         hits.push((s, e));
     };
-    match std::str::from_utf8(text) {
-        Ok(s) if !text.is_ascii() => {
-            let (low, map) = lower_with_map(s);
-            for m in ac.find_overlapping_iter(&low) {
+    match lowered {
+        Some((low, map)) => {
+            for m in ac.find_overlapping_iter(low) {
                 if m.start() < m.end() && m.end() <= map.len() {
                     check(map[m.start()].0, map[m.end() - 1].1);
                 }
             }
         }
-        _ => {
+        None => {
             for m in ac.find_overlapping_iter(text) {
                 check(m.start(), m.end());
             }
@@ -236,9 +259,14 @@ fn find_words(ac: &AhoCorasick, text: &[u8]) -> Vec<(usize, usize)> {
 
 impl ModuleInstance for Keywords {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        if self.operator.is_none() && self.starter.is_none() {
+            return;
+        }
+        // Lowered once, shared by both matchers.
+        let lowered = (!text.is_ascii()).then(|| lower_with_map(text));
         for (variant, ac) in [("operator", &self.operator), ("starter", &self.starter)] {
             let Some(ac) = ac else { continue };
-            for (start, end) in find_words(ac, text) {
+            for (start, end) in find_words(ac, text, lowered.as_ref()) {
                 out.push(ModFinding {
                     variant: variant.to_owned(),
                     start,
@@ -248,5 +276,56 @@ impl ModuleInstance for Keywords {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Scope, ScopeSettings};
+    use crate::types::{Direction, SpanKind};
+
+    fn found(terms: &[&str], text: &[u8]) -> Vec<(usize, usize)> {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let params = serde_json::json!({ "lists": { "l": terms } });
+        let m = open(&OpenCx {
+            guardrail: "content.keywords",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let cx = ScanCx {
+            kind: SpanKind::User,
+            direction: Direction::Send,
+            path: "/",
+            history: false,
+            decoded: text,
+        };
+        let mut out = Vec::new();
+        m.scan(text, &cx, &mut out);
+        out.into_iter().map(|f| (f.start, f.end)).collect()
+    }
+
+    #[test]
+    fn greek_final_sigma_matches_in_any_case() {
+        let text = "ΟΔΟΣ οδος Οδος";
+        let want: Vec<(usize, usize)> = text
+            .split(' ')
+            .scan(0usize, |at, w| {
+                let s = *at;
+                *at += w.len() + 1;
+                Some((s, s + w.len()))
+            })
+            .collect();
+        assert_eq!(found(&["ΟΔΟΣ"], text.as_bytes()), want);
+        assert_eq!(found(&["οδος"], text.as_bytes()), want);
+    }
+
+    #[test]
+    fn non_ascii_term_found_beside_an_invalid_byte() {
+        // A window cut mid-character leaves invalid bytes; the valid text is still lowered.
+        let mut text = "our ZÜRICH office ".as_bytes().to_vec();
+        text.push(0xC3);
+        assert_eq!(found(&["Zürich"], &text), vec![(4, 11)]);
     }
 }

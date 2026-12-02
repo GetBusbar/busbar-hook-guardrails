@@ -54,7 +54,11 @@ fn classify(c: char) -> Class {
         0x200E | 0x200F | 0x061C => Class::Mark,
         0xFE00..=0xFE0F | 0xE0100..=0xE01EF | 0x180B..=0x180D | 0x180F => Class::VarSel,
         0x200B..=0x200D
-        | 0x2060..=0x2064
+        | 0x2060..=0x2065
+        | 0x206A..=0x206F
+        | 0x00AD
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A
         | 0xFEFF
         | 0x180E
         | 0x034F
@@ -66,6 +70,11 @@ fn classify(c: char) -> Class {
         | 0x17B5 => Class::ZeroWidth,
         _ => Class::Other,
     }
+}
+
+/// Invisible classes that form one run when interleaved.
+fn invisible(c: Class) -> bool {
+    matches!(c, Class::ZeroWidth | Class::VarSel | Class::Mark)
 }
 
 /// One tag character of a valid emoji tag specification: a digit or a lowercase letter.
@@ -113,17 +122,29 @@ impl ModuleInstance for HiddenText {
                 i += 1;
                 continue;
             }
+            // Zero-width characters, variation selectors and directional marks interleaved are one invisible run.
+            let mut mixed = false;
             let mut j = i + 1;
-            while j < chars.len()
-                && classify(chars[j].1) == class
-                // Adjacent in the bytes: an invalid byte between two characters splits the run.
-                && chars[j].0 == chars[j - 1].0 + chars[j - 1].1.len_utf8()
-            {
+            // Adjacent in the bytes: an invalid byte between two characters splits the run.
+            while j < chars.len() && chars[j].0 == chars[j - 1].0 + chars[j - 1].1.len_utf8() {
+                let k = classify(chars[j].1);
+                let joins = k == class || (invisible(class) && invisible(k));
+                if !joins {
+                    break;
+                }
+                mixed |= k != class;
                 j += 1;
             }
             let run = &chars[i..j];
             let len = run.len();
             let (variant, confidence) = match class {
+                _ if mixed => {
+                    if len >= 3 {
+                        ("zero-width-run", 0.9)
+                    } else {
+                        ("", 0.0)
+                    }
+                }
                 Class::Tag => {
                     let prev = if i > 0 { Some(chars[i - 1].1) } else { None };
                     if valid_emoji_tags(prev, run) {

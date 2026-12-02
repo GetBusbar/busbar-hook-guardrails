@@ -72,6 +72,15 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
         .ok_or_else(|| {
             format!("{g}: params.tools must be an object of tool name to JSON Schema")
         })?;
+    if let Some(obj) = cx.params.as_object() {
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "tools" | "unknown_tools") {
+                return Err(format!(
+                    "{g}: unknown param {k:?} (expected \"tools\" and \"unknown_tools\")"
+                ));
+            }
+        }
+    }
     if tools.is_empty() {
         return Err(format!("{g}: params.tools needs at least one tool"));
     }
@@ -117,15 +126,45 @@ fn finding(variant: &str) -> ModFinding {
     }
 }
 
+/// Whether `e` is serde_json's nesting limit: the document may be valid JSON that is too deep to read, so a
+/// call inside it cannot be checked.
+fn too_deep(e: &serde_json::Error) -> bool {
+    e.to_string().starts_with("recursion limit exceeded")
+}
+
+/// A streamed event that opens a call before its arguments arrive (Anthropic `content_block_start` with
+/// `input: {}`, Responses `response.output_item.added` with `arguments: ""`): its arguments are a
+/// placeholder, so only the tool name is checked.
+fn is_start_event(v: &Value) -> bool {
+    matches!(
+        v.get("type").and_then(|x| x.as_str()),
+        Some("content_block_start") | Some("response.output_item.added")
+    )
+}
+
 impl Instance {
-    /// Check one call. `args` is the raw arguments value (a JSON string, a value, or absent).
-    fn judge(&self, name: &str, args: Option<&Value>, out: &mut Vec<ModFinding>) {
+    /// Check one call. `args` is the raw arguments value (a JSON string, a value, or absent). `partial`: the
+    /// call is a streamed start event or delta, so arguments that are absent, empty or not yet complete JSON
+    /// are a placeholder or a fragment, not the call's arguments, and are not judged (the name still is).
+    fn judge(&self, name: &str, args: Option<&Value>, partial: bool, out: &mut Vec<ModFinding>) {
         let Some(validator) = self.tools.get(name) else {
             if self.block_unknown {
                 out.push(finding("unknown-tool"));
             }
             return;
         };
+        if partial {
+            match args {
+                None | Some(Value::Null) => return,
+                Some(Value::Object(m)) if m.is_empty() => return,
+                Some(Value::String(s))
+                    if s.trim().is_empty() || serde_json::from_str::<Value>(s).is_err() =>
+                {
+                    return
+                }
+                _ => {}
+            }
+        }
         let empty = Value::Object(serde_json::Map::new());
         let ok = match args {
             None | Some(Value::Null) => validator.is_valid(&empty),
@@ -146,14 +185,22 @@ impl Instance {
         }
     }
 
-    fn walk(&self, v: &Value, dir: Direction, depth: usize, out: &mut Vec<ModFinding>) {
+    /// Walk `v` for calls. `partial`: inside a streamed start event or a `delta` (see `judge`).
+    fn walk(
+        &self,
+        v: &Value,
+        dir: Direction,
+        depth: usize,
+        partial: bool,
+        out: &mut Vec<ModFinding>,
+    ) {
         if depth > MAX_DEPTH || out.len() >= MAX_CALLS {
             return;
         }
         match v {
             Value::Array(a) => {
                 for x in a {
-                    self.walk(x, dir, depth + 1, out);
+                    self.walk(x, dir, depth + 1, partial, out);
                 }
             }
             Value::Object(m) => {
@@ -161,7 +208,7 @@ impl Instance {
                     if m.get("method").and_then(|x| x.as_str()) == Some("tools/call") {
                         if let Some(p) = m.get("params").and_then(|x| x.as_object()) {
                             if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
-                                self.judge(name, p.get("arguments"), out);
+                                self.judge(name, p.get("arguments"), partial, out);
                                 return;
                             }
                         }
@@ -171,22 +218,21 @@ impl Instance {
                     if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
                         if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
                             if f.contains_key("arguments") {
-                                self.judge(name, f.get("arguments"), out);
+                                self.judge(name, f.get("arguments"), partial, out);
                                 return;
                             }
                         }
                     }
                     let ty = m.get("type").and_then(|x| x.as_str());
                     if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
+                        // A typed call block is a call even when its arguments key is missing (judged as `{}`).
                         match ty {
-                            Some("tool_use") | Some("server_tool_use")
-                                if m.contains_key("input") =>
-                            {
-                                self.judge(name, m.get("input"), out);
+                            Some("tool_use") | Some("server_tool_use") => {
+                                self.judge(name, m.get("input"), partial, out);
                                 return;
                             }
-                            Some("function_call") if m.contains_key("arguments") => {
-                                self.judge(name, m.get("arguments"), out);
+                            Some("function_call") => {
+                                self.judge(name, m.get("arguments"), partial, out);
                                 return;
                             }
                             _ => {}
@@ -195,33 +241,56 @@ impl Instance {
                     for key in ["functionCall", "function_call"] {
                         if let Some(f) = m.get(key).and_then(|x| x.as_object()) {
                             if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                                self.judge(name, f.get("args").or_else(|| f.get("arguments")), out);
+                                self.judge(
+                                    name,
+                                    f.get("args").or_else(|| f.get("arguments")),
+                                    partial,
+                                    out,
+                                );
                                 return;
                             }
                         }
                     }
                 }
-                for x in m.values() {
-                    self.walk(x, dir, depth + 1, out);
+                for (k, x) in m {
+                    self.walk(x, dir, depth + 1, partial || k == "delta", out);
                 }
             }
             _ => {}
         }
     }
+
+    /// Walk one parsed document or streamed event.
+    fn event(&self, v: &Value, dir: Direction, out: &mut Vec<ModFinding>) {
+        self.walk(v, dir, 0, is_start_event(v), out);
+    }
 }
 
 impl ModuleInstance for Instance {
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
-        if let Ok(v) = serde_json::from_slice::<Value>(cx.bytes) {
-            self.walk(&v, cx.direction, 0, out);
-            return;
+        match serde_json::from_slice::<Value>(cx.bytes) {
+            Ok(v) => {
+                self.event(&v, cx.direction, out);
+                return;
+            }
+            // Too deeply nested to read: a call inside cannot be checked, so the gate does not pass it.
+            Err(e) if too_deep(&e) => {
+                out.push(finding("args-invalid"));
+                return;
+            }
+            Err(_) => {}
         }
         // SSE or NDJSON: each line (after an optional `data:` prefix) that is a JSON document.
         for line in cx.bytes.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let line = line.strip_prefix(b"data:").unwrap_or(line);
-            if let Ok(v) = serde_json::from_slice::<Value>(line) {
-                self.walk(&v, cx.direction, 0, out);
+            match serde_json::from_slice::<Value>(line) {
+                Ok(v) => self.event(&v, cx.direction, out),
+                Err(e) if too_deep(&e) => {
+                    out.push(finding("args-invalid"));
+                    break;
+                }
+                Err(_) => {}
             }
             if out.len() >= MAX_CALLS {
                 break;
@@ -376,5 +445,62 @@ mod tests {
         let sse = b"event: response.output_item.done\ndata: {\"item\":{\"type\":\"function_call\",\"name\":\"get_weather\",\"arguments\":\"{}\"}}\n\ndata: [DONE]\n";
         assert_eq!(run_bytes(&*m, Direction::Output, sse), ["args-invalid"]);
         assert!(run_bytes(&*m, Direction::Output, b"not json").is_empty());
+    }
+
+    #[test]
+    fn streamed_start_events_and_deltas_are_not_judged_as_calls() {
+        let m = inst(params("allow")).unwrap();
+        // OpenAI chat: the first chunk names the call with empty arguments, later chunks carry fragments.
+        let chat = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"ci\"}}]}}]}\n\ndata: [DONE]\n";
+        assert!(run_bytes(&*m, Direction::Output, chat).is_empty());
+        // Anthropic: content_block_start carries `input: {}` before the input_json_delta events.
+        let anth = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"get_weather\",\"input\":{}}}\n\n";
+        assert!(run_bytes(&*m, Direction::Output, anth).is_empty());
+        // Responses: output_item.added carries `arguments: ""`; output_item.done the complete call.
+        let resp = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"get_weather\",\"arguments\":\"\"}}\n\n";
+        assert!(run_bytes(&*m, Direction::Output, resp).is_empty());
+        // A delta that carries a complete call is still judged.
+        let whole = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":5}\"}}]}}]}\n\n";
+        assert_eq!(run_bytes(&*m, Direction::Output, whole), ["args-invalid"]);
+        // The name is still checked in a start event.
+        let block = inst(params("block")).unwrap();
+        let unknown = b"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"rm_rf\",\"input\":{}}}\n\n";
+        assert_eq!(
+            run_bytes(&*block, Direction::Output, unknown),
+            ["unknown-tool"]
+        );
+    }
+
+    #[test]
+    fn typed_call_without_arguments_key_is_judged() {
+        let m = inst(params("allow")).unwrap();
+        let call = json!({"content": [{"type": "tool_use", "id": "t", "name": "get_weather"}]});
+        assert_eq!(run(&*m, Direction::Output, &call), ["args-invalid"]);
+        let call =
+            json!({"output": [{"type": "function_call", "call_id": "c", "name": "get_weather"}]});
+        assert_eq!(run(&*m, Direction::Output, &call), ["args-invalid"]);
+    }
+
+    #[test]
+    fn too_deep_to_parse_is_not_passed() {
+        let m = inst(params("allow")).unwrap();
+        let body = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"get_weather\",\"arguments\":{{\"city\":{}{}}}}}}}",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert_eq!(
+            run_bytes(&*m, Direction::Send, body.as_bytes()),
+            ["args-invalid"]
+        );
+    }
+
+    #[test]
+    fn unknown_param_refused() {
+        let mut p = params("allow");
+        p.as_object_mut()
+            .unwrap()
+            .insert("unknown_tool".to_owned(), json!("block"));
+        assert!(inst(p).is_err());
     }
 }
