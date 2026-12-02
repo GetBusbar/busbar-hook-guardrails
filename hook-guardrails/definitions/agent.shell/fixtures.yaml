@@ -263,7 +263,7 @@ cases:
       - { variant: destructive, match: 'rm -rf /' }
   - name: substitutions nested past the depth limit
     kind: tool_call
-    text: 'echo $(echo $(echo $(echo $(echo $(rm -rf /)))))'
+    text: 'echo $(echo $(echo $(echo $(echo $(echo $(rm -rf /))))))'
     expect:
       - { variant: destructive, match: 'rm -rf /' }
   - name: setuid in every mode form
