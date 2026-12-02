@@ -332,9 +332,12 @@ impl ModuleInstance for Instance {
         }
         // A `text/*` body that fails to parse is text, whatever it starts with; SSE `data:` lines are JSON events.
         let strict = !ct.starts_with("text/") || ct.starts_with("text/event-stream");
+        // A leading UTF-8 byte order mark is dropped, as a UTF-8 decoding receiver drops it (WHATWG decode, Python's
+        // `utf-8-sig`), for the whole document and for its lines alike.
+        let body = cx.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cx.bytes);
         // Released context ahead of the window means a resynced stream, never one document.
         if cx.prefix_len == 0 {
-            match serde_json::from_slice::<Value>(cx.bytes) {
+            match serde_json::from_slice::<Value>(body) {
                 Ok(v) => {
                     self.event(&v, cx.direction, out);
                     return;
@@ -342,7 +345,7 @@ impl ModuleInstance for Instance {
                 // Too deeply nested to read, or refused by serde_json but read by a lenient receiver (a lone
                 // surrogate, `NaN`, a raw control character): a call inside cannot be checked, so the gate does
                 // not pass it.
-                Err(e) if json_fail(&e, cx.bytes, true, strict) == JsonFail::Unread => {
+                Err(e) if json_fail(&e, body, true, strict) == JsonFail::Unread => {
                     out.push(finding("args-invalid"));
                     return;
                 }
@@ -351,10 +354,8 @@ impl ModuleInstance for Instance {
         }
         // SSE or NDJSON: each line (after an optional `data:` prefix) that is a JSON document. A line that ends within
         // the released context was read with an earlier window; one straddling the window start is read whole. SSE
-        // lines end in LF, CRLF or a bare CR (WHATWG SSE, as `adapters::sse_events` reads them); a leading UTF-8 byte
-        // order mark is dropped, as an SSE client drops it.
+        // lines end in LF, CRLF or a bare CR (WHATWG SSE, as `adapters::sse_events` reads them).
         let sse = ct.starts_with("text/event-stream");
-        let body = cx.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cx.bytes);
         let mut at = cx.bytes.len() - body.len();
         for line in body.split(|&b| b == b'\n' || (sse && b == b'\r')) {
             let end = at + line.len();
@@ -555,6 +556,21 @@ mod tests {
             run_typed(&*m, Direction::Output, "text/event-stream", &bom),
             ["args-invalid"]
         );
+    }
+
+    #[test]
+    fn r5_bom_prefixed_pretty_printed_document_is_read() {
+        let m = inst(params("block")).unwrap();
+        let mut doc = b"\xEF\xBB\xBF".to_vec();
+        doc.extend_from_slice(
+            b"{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"method\": \"tools/call\",\n  \"params\": {\"name\": \"get_weather\", \"arguments\": {\"city\": 5}}\n}",
+        );
+        assert_eq!(run_bytes(&*m, Direction::Send, &doc), ["args-invalid"]);
+        let mut unknown = b"\xEF\xBB\xBF".to_vec();
+        unknown.extend_from_slice(
+            b"{\n  \"method\": \"tools/call\",\n  \"params\": {\"name\": \"rm_rf\", \"arguments\": {}}\n}",
+        );
+        assert_eq!(run_bytes(&*m, Direction::Send, &unknown), ["unknown-tool"]);
     }
 
     #[test]
