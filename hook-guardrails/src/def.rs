@@ -399,7 +399,7 @@ mask:
     fn a_del_placeholder_is_refused() {
         let mut d = with_fill("*");
         assert!(validate(&d).is_ok());
-        d.mask.placeholder = "[X\u{7f}]".to_owned();
+        d.mask.placeholder = String::from("[X\u{7f}]");
         assert!(validate(&d).is_err());
     }
 
