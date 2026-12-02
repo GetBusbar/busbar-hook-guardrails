@@ -4,14 +4,15 @@ version: 1
 title: Payment card numbers (PAN)
 description: >
   Primary account numbers of the major card networks, validated by Luhn and by network prefix and length.
-  Separators (space, dash) inside the number are allowed.
+  Written unseparated, or grouped with single spaces or dashes as 4-4-4-4 (last group 1 to 7 digits) or 4-6-5
+  and 4-6-4 (American Express, Diners).
 applies_to:
   directions: [send, output]
-  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+  kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
 variants:
   - id: pan
     class: checksum
-    pattern: '(?-u:\b)[0-9](?:[ -]?[0-9]){11,18}(?-u:\b)'
+    pattern: '(?-u:\b)(?:[0-9]{12,19}|[0-9]{4}[ -][0-9]{4}[ -][0-9]{4}[ -][0-9]{1,7}|[0-9]{4}[ -][0-9]{6}[ -][0-9]{4,5})(?-u:\b)'
     validators: [luhn, pan_prefix_length]
     context:
       words: [card, visa, mastercard, amex, "american express", discover, credit, debit, cc, pan, cvv, expiry, exp]
@@ -25,5 +26,7 @@ mask:
   partial: { keep_last: 4, fill: '*' }
 guarantee: >
   Luhn and network-prefix checked. Masked whole when the number fits the holdback (streamed) or the body
-  (non-streamed). Card numbers written as words or with other separators are not detected.
+  (non-streamed). Card numbers written as words, with other separators or in other groupings are not
+  detected. A short digit group next to the number (a CVV after it, a reference before it) is not taken into
+  the candidate; as a consequence a 19-digit number grouped 4-4-4-4-3 is read as 16 digits and missed.
 corpus: corpus/pii.payment-card/

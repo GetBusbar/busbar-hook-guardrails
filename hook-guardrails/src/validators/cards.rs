@@ -13,7 +13,7 @@ pub fn pan_prefix_length(b: &[u8]) -> bool {
     let Some(d) = digits(b) else { return false };
     let n = d.len();
     let p = |k: usize| -> u32 { d.iter().take(k).fold(0u32, |a, &x| a * 10 + x as u32) };
-    if n < 12 || n > 19 {
+    if !(12..=19).contains(&n) {
         return false;
     }
     // Visa.
@@ -29,7 +29,11 @@ pub fn pan_prefix_length(b: &[u8]) -> bool {
         return n == 15;
     }
     // Discover 6011, 644–649, 65; also 622126–622925.
-    if p(4) == 6011 || (644..=649).contains(&p(3)) || p(2) == 65 || (622126..=622925).contains(&p(6)) {
+    if p(4) == 6011
+        || (644..=649).contains(&p(3))
+        || p(2) == 65
+        || (622126..=622925).contains(&p(6))
+    {
         return (16..=19).contains(&n);
     }
     // JCB 3528–3589.
@@ -42,6 +46,10 @@ pub fn pan_prefix_length(b: &[u8]) -> bool {
     }
     // UnionPay 62.
     if p(2) == 62 {
+        return (16..=19).contains(&n);
+    }
+    // Mir 2200–2204.
+    if (2200..=2204).contains(&p(4)) {
         return (16..=19).contains(&n);
     }
     // Maestro 50, 56–69 (not caught above).
@@ -62,6 +70,9 @@ mod tests {
         assert!(pan_prefix_length(b"378282246310005"));
         assert!(pan_prefix_length(b"6011111111111117"));
         assert!(!pan_prefix_length(b"1234567812345678"));
+        // Mir 2200–2204.
+        assert!(pan_prefix_length(b"2200 7001 2345 6787"));
+        assert!(!pan_prefix_length(b"2205700123456787"));
         assert!(!pan_prefix_length(b"41111111111111"));
     }
 }

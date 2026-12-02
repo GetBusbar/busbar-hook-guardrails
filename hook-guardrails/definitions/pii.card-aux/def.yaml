@@ -8,7 +8,7 @@ description: >
   and a Luhn-checked PAN). Only the code or date is reported for CVV and expiry; a track is reported whole.
 applies_to:
   directions: [send, output]
-  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+  kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
 variants:
   - id: cvv
     class: context

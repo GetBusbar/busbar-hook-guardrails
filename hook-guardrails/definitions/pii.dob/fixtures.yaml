@@ -113,3 +113,12 @@ cases:
   - name: dob inside another word
     text: "Adobe Acrobat released 1993-06-15"
     expect: []
+  - name: iso 8601 date-time in a json tool result
+    kind: tool_result
+    text: "{\"birthDate\": \"1985-05-06T00:00:00Z\"}"
+    expect:
+      - { variant: dob, match: "1985-05-06" }
+  - name: iso 8601 date-time with fraction and offset
+    text: "dob: 1985-05-06T08:30:00.000+01:00"
+    expect:
+      - { variant: dob, match: "1985-05-06" }

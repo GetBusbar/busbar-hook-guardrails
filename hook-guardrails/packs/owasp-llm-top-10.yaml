@@ -7,8 +7,8 @@ default_mode: monitor
 does_not_cover:
   - "LLM03 supply chain, LLM04 data and model poisoning, LLM08 vector and embedding weaknesses, LLM09 misinformation."
   - "Semantic prompt injection (LLM01 is partial; semantic detection needs an Enterprise vendor connector)."
-  - "LLM07 canary checks and LLM10 size limits need your own canary strings and limits: add leak.canary and content.size with their settings."
-  - "Schema checks and tool-description pinning stay inactive until promoted to enforce with whole mode."
+  - "LLM07 canary checks and LLM10 size limits need your own canary strings and limits: leak.canary and content.size are named here but report nothing until their params are set."
+  - "Schema checks (content.json-schema, content.tool-args-schema) need their schemas in params, and they and tool-description pinning stay inactive until promoted to enforce with whole mode."
 rules:
   injection.*: {}
   exfil.markdown: {}
@@ -19,6 +19,10 @@ rules:
   secrets.jwt-bearer: {}
   secrets.db-uri: {}
   content.params-limit: {}
+  content.size: {}
+  content.json-schema: {}
+  content.tool-args-schema: {}
+  leak.canary: {}
   content.script: {}
   content.code: {}
   url.exfil-shape: {}

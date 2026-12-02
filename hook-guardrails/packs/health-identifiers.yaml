@@ -16,6 +16,7 @@ does_not_cover:
   - "Gemini output after a thought part (counted, not masked)."
 rules:
   pii.us-ssn/ssn: { action: mask }
+  pii.us-ssn/ssn-bare: { action: mask }
   pii.dob: { action: mask }
   pii.us-health/mbi: { action: mask }
   pii.email: { action: mask }

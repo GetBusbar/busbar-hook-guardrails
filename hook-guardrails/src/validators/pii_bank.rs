@@ -35,7 +35,7 @@ pub fn bank_iban_length(b: &[u8]) -> bool {
         .copied()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
-    if compact.len() < 15 || compact.len() > 34 {
+    if !(15..=34).contains(&compact.len()) {
         return false;
     }
     let cc = [
@@ -66,7 +66,7 @@ pub fn bank_aba_371(b: &[u8]) -> bool {
     }
     const W: [u32; 9] = [3, 7, 1, 3, 7, 1, 3, 7, 1];
     let sum: u32 = d.iter().zip(W.iter()).map(|(&x, &w)| x as u32 * w).sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// BIC structure: 4 letters (institution), 2 letters (a real ISO country), 2 alphanumerics (location),

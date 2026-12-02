@@ -9,7 +9,7 @@ description: >
   phrase because their formats collide with the US and Indian ones. MRZ lines are covered by pii.passport-mrz.
 applies_to:
   directions: [send, output]
-  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+  kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
 variants:
   - id: us
     class: context

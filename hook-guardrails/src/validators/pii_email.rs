@@ -48,9 +48,7 @@ pub fn email_shape(b: &[u8]) -> bool {
     if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
         return false;
     }
-    if domain.len() > 253 {
-        return false;
-    }
+    // The 254-character total above already holds the domain to at most 252, inside RFC 1035's 253.
     let labels: Vec<&str> = domain.split('.').collect();
     if labels.len() < 2 {
         return false;

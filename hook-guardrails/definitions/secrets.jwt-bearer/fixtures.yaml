@@ -53,6 +53,14 @@ cases:
     text: "DATA{-}BASE_URL=postgres://admin:s3cr3tPass@db.internal:5432/app"
     expect:
       - { variant: url-credentials, match: "s3cr3tPass" }
+  - name: url password with a colon
+    text: "deploy from https://deploy:p4ss:w0{-}rd@internal.example.com/x"
+    expect:
+      - { variant: url-credentials, match: "p4ss:w0{-}rd" }
+  - name: url password with parentheses
+    text: "ftp://u:s3cr(e{-})t9@files.example.com/"
+    expect:
+      - { variant: url-credentials, match: "s3cr(e{-})t9" }
   - name: url credentials over https
     text: "git clone https://deploy:gh_A{-}bC123xyz@git.{-}example.org/team/repo.git"
     expect:

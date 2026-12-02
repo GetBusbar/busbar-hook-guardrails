@@ -3,7 +3,7 @@
 
 //! Validators: deterministic checks on a candidate's bytes (checksums, prefixes, lengths, calendar dates).
 //!
-//! One file per family (`checksums.rs`, `cards.rs`, `national_ids.rs`…), each exporting
+//! One file per family (`checksums.rs`, `cards.rs`, `pii_eu.rs`…), each exporting
 //! `pub const VALIDATORS: &[(&str, ValidatorFn)]`. `build.rs` lists the files, so a family is added by adding
 //! a file. Every validator ships with official test vectors in its own `#[cfg(test)]` module.
 
@@ -26,7 +26,7 @@ pub fn get(name: &str) -> Option<ValidatorFn> {
         .map(|(_, f)| *f)
 }
 
-/// Every validator name (for the schema and duplicate checks).
+/// Every validator name (the duplicate-name check in this module's tests uses it).
 pub fn names() -> impl Iterator<Item = &'static str> {
     generated::FAMILIES
         .iter()
@@ -34,7 +34,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
         .map(|(n, _)| *n)
 }
 
-/// The ASCII digits of a candidate, ignoring spaces, dashes and dots. `None` if anything else appears.
+/// The ASCII digits of a candidate, ignoring spaces, tabs, dashes and dots. `None` if anything else appears.
 pub fn digits(b: &[u8]) -> Option<smallvec::SmallVec<[u8; 32]>> {
     let mut out = smallvec::SmallVec::new();
     for &c in b {
@@ -45,4 +45,17 @@ pub fn digits(b: &[u8]) -> Option<smallvec::SmallVec<[u8; 32]>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn validator_names_are_unique() {
+        // `get` returns the first match, so a name reused in another family file would silently shadow it.
+        let mut seen = std::collections::BTreeSet::new();
+        for n in super::names() {
+            assert!(seen.insert(n), "duplicate validator name {n}");
+        }
+        assert!(!seen.is_empty());
+    }
 }

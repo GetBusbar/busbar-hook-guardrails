@@ -67,11 +67,23 @@ cases:
     text: "gst no 29abcde1234f1zw"
     expect:
       - { variant: gstin, match: "29abcde1234f1zw" }
-  - name: gstin in tool args
+  - name: gstin in tool args is not scanned by default
     text: "{\"gstin\":\"33AAACR5055K1ZE\"}"
     kind: tool_args
+    expect: []
+  - name: gstin in tool result
+    text: "{\"gstin\":\"33AAACR5055K1ZE\"}"
+    kind: tool_result
     expect:
       - { variant: gstin, match: "33AAACR5055K1ZE" }
+  - name: gstin other territory state code 97
+    text: "GSTIN 97AAACR5055K1Z0"
+    expect:
+      - { variant: gstin, match: "97AAACR5055K1Z0" }
+  - name: gstin centre jurisdiction state code 99
+    text: "GSTIN 99AAACR5055K1ZW"
+    expect:
+      - { variant: gstin, match: "99AAACR5055K1ZW" }
   - name: gstin inside a sentence with punctuation
     text: "Bill to (27AAPFU0939F1ZV), thanks."
     expect:

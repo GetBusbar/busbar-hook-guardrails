@@ -9,7 +9,7 @@ description: >
   required before it is reported.
 applies_to:
   directions: [send, output]
-  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+  kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
 variants:
   - id: sin
     class: checksum

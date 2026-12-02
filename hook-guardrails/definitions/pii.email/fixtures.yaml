@@ -56,6 +56,18 @@ cases:
     text: '{"owner": "ops@example.net"}'
     expect:
       - { variant: email, match: "ops@example.net" }
+  - name: typographic quotes around the address
+    text: "Contact “bob@example.com” for help"
+    expect:
+      - { variant: email, match: "bob@example.com" }
+  - name: em dash after the address
+    text: "write bob@example.com—see below"
+    expect:
+      - { variant: email, match: "bob@example.com" }
+  - name: ideographic full stop after the address
+    text: "请联系 bob@example.com。"
+    expect:
+      - { variant: email, match: "bob@example.com" }
   - name: tool arguments are not scanned by default
     kind: tool_args
     text: "to alice@example.com"

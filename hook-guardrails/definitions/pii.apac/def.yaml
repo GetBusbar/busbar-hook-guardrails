@@ -8,7 +8,7 @@ description: >
   identifiers have a single check digit and are short, so every variant needs a nearby context word.
 applies_to:
   directions: [send, output]
-  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+  kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
 variants:
   - id: au-tfn
     class: checksum

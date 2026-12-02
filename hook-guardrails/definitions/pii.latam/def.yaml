@@ -8,7 +8,7 @@ description: >
   official check digits; CURP also by state code and calendar date, RFC also by calendar date.
 applies_to:
   directions: [send, output]
-  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, agent_message, transcript]
+  kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
 variants:
   - id: br-cpf
     class: checksum

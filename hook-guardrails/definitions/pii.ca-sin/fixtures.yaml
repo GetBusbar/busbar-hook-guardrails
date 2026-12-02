@@ -34,11 +34,10 @@ cases:
     text: "{name: 'x', sin: 130 692 544}"
     expect:
       - { variant: sin, match: "130 692 544" }
-  - name: tool args kind
+  - name: tool args are not scanned by default
     kind: tool_args
     text: "{\"note\": \"SIN no 193456787\"}"
-    expect:
-      - { variant: sin, match: "193456787" }
+    expect: []
   - name: two sins
     text: "SIN: 193 456 787, spouse SIN: 130 692 544"
     expect:
@@ -51,8 +50,12 @@ cases:
     text: "using 193 456 787 for the test"
     expect: []
   - name: context too far away
-    text: "SIN                                                  193 456 787"
+    text: "SIN:                                             193 456 787"
     expect: []
+  - name: context just inside the window
+    text: "SIN:                              193 456 787"
+    expect:
+      - { variant: sin, match: "193 456 787" }
   - name: luhn failure
     text: "SIN: 193 456 788"
     expect: []

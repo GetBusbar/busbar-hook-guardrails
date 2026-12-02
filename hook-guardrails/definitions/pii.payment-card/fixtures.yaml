@@ -27,3 +27,32 @@ cases:
   - name: inside a longer number
     text: "id 941111111111111119"
     expect: []
+  - name: diners grouped 4-6-4
+    text: "card 3056 930902 5904"
+    expect:
+      - { variant: pan, match: "3056 930902 5904" }
+  - name: cvv after the number is not absorbed
+    text: "card 4111 1111 1111 1111 123"
+    expect:
+      - { variant: pan, match: "4111 1111 1111 1111" }
+  - name: short group before the number is not absorbed
+    text: "ref 12 4111 1111 1111 1111"
+    expect:
+      - { variant: pan, match: "4111 1111 1111 1111" }
+  - name: hyphenated prefix before an unseparated number
+    text: "order-55-4111111111111111"
+    expect:
+      - { variant: pan, match: "4111111111111111" }
+  - name: amex followed by a four digit cid
+    text: "amex 378282246310005 1234"
+    expect:
+      - { variant: pan, match: "378282246310005" }
+  - name: tool call is not scanned by default
+    kind: tool_call
+    direction: output
+    text: "{\"card_number\": \"4111111111111111\"}"
+    expect: []
+  - name: tool arguments are not scanned by default
+    kind: tool_args
+    text: "charge 4111111111111111"
+    expect: []

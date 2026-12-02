@@ -57,7 +57,7 @@ fn gst_val(c: u8) -> Option<u32> {
     }
 }
 
-/// GSTIN: 15 characters, state code 01-38, an embedded PAN shape (5 letters, 4 digits, 1 letter), an entity
+/// GSTIN: 15 characters, state code 01-38, 97 or 99, an embedded PAN shape (5 letters, 4 digits, 1 letter), an entity
 /// number 1-9/A-Z, and a mod-36 check character over the first 14 (weights 1, 2, 1, 2, ...). Case-insensitive.
 pub fn mod36_gstin(b: &[u8]) -> bool {
     if b.len() != 15 {
@@ -71,7 +71,8 @@ pub fn mod36_gstin(b: &[u8]) -> bool {
         (a @ b'0'..=b'9', c @ b'0'..=b'9') => (a - b'0') * 10 + (c - b'0'),
         _ => return false,
     };
-    if !(1..=38).contains(&state) {
+    // 01-38 are the states and union territories; 97 is Other Territory and 99 Centre Jurisdiction.
+    if !(1..=38).contains(&state) && state != 97 && state != 99 {
         return false;
     }
     let shape_ok = s[2..7].iter().all(u8::is_ascii_uppercase)
@@ -85,7 +86,7 @@ pub fn mod36_gstin(b: &[u8]) -> bool {
     let mut sum = 0u32;
     for (i, &c) in s[..14].iter().enumerate() {
         let Some(v) = gst_val(c) else { return false };
-        let p = v * if i % 2 == 0 { 1 } else { 2 };
+        let p = v * if i.is_multiple_of(2) { 1 } else { 2 };
         sum += p / 36 + p % 36;
     }
     let check = (36 - sum % 36) % 36;
@@ -119,6 +120,10 @@ mod tests {
         assert!(mod36_gstin(b"07AABCU9603R1ZP"));
         assert!(mod36_gstin(b"33AAACR5055K1ZE"));
         assert!(!mod36_gstin(b"27AAPFU0939F1ZW"));
+        // State 97 (Other Territory) and 99 (Centre Jurisdiction); check characters computed by hand.
+        assert!(mod36_gstin(b"97AAACR5055K1Z0"));
+        assert!(mod36_gstin(b"99AAACR5055K1ZW"));
+        assert!(!mod36_gstin(b"98AAACR5055K1Z0")); // state 98
         assert!(!mod36_gstin(b"39AAACR5055K1Z2")); // state 39
         assert!(!mod36_gstin(b"00AAACR5055K1ZN")); // state 00
         assert!(!mod36_gstin(b"27AAPFU0939F1Z"));

@@ -58,6 +58,14 @@ cases:
     text: "private key material Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga here"
     expect:
       - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga" }
+  - name: random token ending in null is not allowlisted
+    text: "private key material Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ganull here"
+    expect:
+      - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ganull" }
+  - name: random token containing false is not allowlisted
+    text: "private key material Vq7Z{-}k2Lm9Xpfalse4Rt8Ws3Yb6Nc1Hd5Jf0Ga here"
+    expect:
+      - { variant: high-entropy, match: "Vq7Z{-}k2Lm9Xpfalse4Rt8Ws3Yb6Nc1Hd5Jf0Ga" }
   - name: context word after the token
     text: "Vq7Z{-}k2Lm9Xp4Rt8Ws3Yb6Nc1Hd5Jf0Ga is the bearer value"
     expect:
