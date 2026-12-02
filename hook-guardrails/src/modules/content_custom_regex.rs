@@ -40,6 +40,12 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
         // Not configured yet: report nothing until the operator sets this guardrail's params.
         return Ok(Box::new(super::Inert));
     }
+    // A misplaced option (a per-pattern key at the top level) is refused, not silently ignored.
+    if let Some(obj) = cx.params.as_object() {
+        if let Some(k) = obj.keys().find(|k| k.as_str() != "patterns") {
+            return Err(format!("{g}: unknown param `{k}` (expected \"patterns\")"));
+        }
+    }
     let list = cx
         .params
         .get("patterns")
@@ -184,6 +190,27 @@ mod tests {
     use super::*;
     use crate::settings::{Scope, ScopeSettings};
     use crate::types::Direction;
+
+    #[test]
+    fn r4_unknown_top_level_param_refused() {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let open_with = |params: serde_json::Value| {
+            open(&OpenCx {
+                guardrail: "content.custom-regex",
+                params: &params,
+                scope: &scope,
+            })
+            .is_ok()
+        };
+        let pats = serde_json::json!([{"id": "a", "regex": "secret"}]);
+        assert!(open_with(serde_json::json!({ "patterns": pats })));
+        assert!(!open_with(
+            serde_json::json!({ "patterns": pats, "case_insensitive": true })
+        ));
+        assert!(!open_with(
+            serde_json::json!({ "patterns": pats, "kinds": ["assistant"] })
+        ));
+    }
 
     #[test]
     fn findings_cap_keeps_covering_later_matches_and_patterns() {

@@ -220,9 +220,12 @@ fn fold(c: char) -> impl Iterator<Item = char> {
         .map(|l| if l == '\u{3C2}' { '\u{3C3}' } else { l })
 }
 
+/// Lowered text and, per lowered byte, its source character's byte range.
+type Lowered = (Vec<u8>, Vec<(usize, usize)>);
+
 /// Lowercase `text` (not all ASCII), mapping each lowered byte to its source character's range. Invalid bytes
 /// (a character cut at the window edge) pass through unchanged, so the valid text around them is still folded.
-fn lower_with_map(text: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+fn lower_with_map(text: &[u8]) -> Lowered {
     let mut out = Vec::with_capacity(text.len());
     let mut map = Vec::with_capacity(text.len());
     let mut buf = [0u8; 4];
@@ -249,11 +252,7 @@ fn lower_with_map(text: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
 
 /// Whole-word matches of `ac` in `text`, as byte ranges of `text`, earliest-longest, non-overlapping. `lowered`
 /// is `lower_with_map(text)` when the text is not all ASCII.
-fn find_words(
-    ac: &AhoCorasick,
-    text: &[u8],
-    lowered: Option<&(Vec<u8>, Vec<(usize, usize)>)>,
-) -> Vec<(usize, usize)> {
+fn find_words(ac: &AhoCorasick, text: &[u8], lowered: Option<&Lowered>) -> Vec<(usize, usize)> {
     let mut hits: Vec<(usize, usize)> = Vec::new();
     let mut check = |s: usize, e: usize| {
         if s >= e || e > text.len() {

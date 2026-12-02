@@ -115,6 +115,12 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
         // Not configured yet: report nothing until the operator sets this guardrail's params.
         return Ok(Box::new(super::Inert));
     }
+    // A misspelt or misplaced key is refused: a canary list it held would otherwise never be loaded.
+    if let Some(obj) = cx.params.as_object() {
+        if let Some(k) = obj.keys().find(|k| k.as_str() != "canaries") {
+            return Err(format!("{g}: unknown param `{k}` (expected \"canaries\")"));
+        }
+    }
     let list = cx
         .params
         .get("canaries")
@@ -209,6 +215,26 @@ mod tests {
         let mut out = Vec::new();
         m.scan(text, &cx, &mut out);
         out.into_iter().map(|f| (f.start, f.end)).collect()
+    }
+
+    #[test]
+    fn r4_unknown_top_level_param_refused() {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let open_with = |params: serde_json::Value| {
+            open(&OpenCx {
+                guardrail: "leak.canary",
+                params: &params,
+                scope: &scope,
+            })
+            .is_ok()
+        };
+        assert!(open_with(
+            serde_json::json!({ "canaries": ["CANARY-7f3a9c21"] })
+        ));
+        assert!(!open_with(serde_json::json!({
+            "canaries": ["CANARY-7f3a9c21"],
+            "canary": ["SECOND-CANARY-88"]
+        })));
     }
 
     #[test]
