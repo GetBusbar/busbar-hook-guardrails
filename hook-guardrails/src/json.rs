@@ -13,7 +13,9 @@ use memchr::memchr2;
 /// One step of a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathSeg<'a> {
-    /// An object key (raw bytes, escapes not decoded; keys in the formats we read carry none).
+    /// An object key (raw bytes, escapes not decoded; keys in the formats we read carry none). An escaped key
+    /// that decodes to a plain name (ASCII letters, digits, `_`) is refused as malformed: matched raw, it would
+    /// hide its field from every adapter.
     Key(&'a [u8]),
     /// An array position.
     Index(u32),
@@ -143,7 +145,11 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
                         if !k.complete {
                             return Ok(End::Truncated);
                         }
-                        path.push(PathSeg::Key(&b[k.raw_start..k.raw_end]));
+                        let key = &b[k.raw_start..k.raw_end];
+                        if k.escaped && escaped_plain_key(key) {
+                            return Err(Malformed(i));
+                        }
+                        path.push(PathSeg::Key(key));
                         f.has_key = true;
                         i = skip_ws(b, k.raw_end + 1);
                         if i >= b.len() {
@@ -240,44 +246,57 @@ fn after_value<'a>(
     path: &mut Vec<PathSeg<'a>>,
     frames: &mut Vec<Frame>,
 ) -> Option<Result<End, Malformed>> {
-    loop {
-        let Some(f) = frames.last_mut() else {
-            return Some(Ok(End::Complete(*i)));
-        };
-        *i = skip_ws(b, *i);
-        if *i >= b.len() {
-            return Some(Ok(End::Truncated));
+    let Some(f) = frames.last_mut() else {
+        return Some(Ok(End::Complete(*i)));
+    };
+    *i = skip_ws(b, *i);
+    if *i >= b.len() {
+        return Some(Ok(End::Truncated));
+    }
+    if f.is_obj {
+        if f.has_key {
+            path.pop();
+            f.has_key = false;
         }
-        if f.is_obj {
-            if f.has_key {
-                path.pop();
-                f.has_key = false;
+        match b[*i] {
+            b',' => {
+                *i += 1;
+                None
             }
-            match b[*i] {
-                b',' => {
-                    *i += 1;
-                    return None;
+            // Let the main loop close it (it reports `leave`).
+            b'}' => None,
+            _ => Some(Err(Malformed(*i))),
+        }
+    } else {
+        match b[*i] {
+            b',' => {
+                if let Some(PathSeg::Index(n)) = path.last_mut() {
+                    *n += 1;
                 }
-                b'}' => {
-                    // Let the main loop close it (it reports `leave`).
-                    return None;
-                }
-                _ => return Some(Err(Malformed(*i))),
+                *i += 1;
+                None
             }
-        } else {
-            match b[*i] {
-                b',' => {
-                    if let Some(PathSeg::Index(n)) = path.last_mut() {
-                        *n += 1;
-                    }
-                    *i += 1;
-                    return None;
-                }
-                b']' => return None,
-                _ => return Some(Err(Malformed(*i))),
-            }
+            b']' => None,
+            _ => Some(Err(Malformed(*i))),
         }
     }
+}
+
+/// Whether an escaped key decodes to a plain name (ASCII letters, digits, `_`). No serializer escapes those
+/// characters, and keys are matched raw, so such a key could only hide a field (`"c\u006fntent"`).
+fn escaped_plain_key(raw: &[u8]) -> bool {
+    let (text, _, _) = decode(raw);
+    !text.is_empty() && text.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// Whether `r`, shorter than a whole `\uXXXX`, could be the start of one cut off by the end of the buffer.
+fn cut_escape(r: &[u8]) -> bool {
+    r.len() < 6
+        && r.iter().enumerate().all(|(k, &c)| match k {
+            0 => c == b'\\',
+            1 => c == b'u',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 /// Decode the inside of a JSON string. Returns the text, the decoded→raw map (only when there were escapes),
@@ -326,14 +345,24 @@ pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[u32]>>, usize) {
             i += 1;
             continue;
         }
-        let Some(hi) = hex4(raw, i + 2) else { break };
+        let Some(hi) = hex4(raw, i + 2) else {
+            if cut_escape(&raw[i..]) {
+                break;
+            }
+            // Invalid `\u` escape: keep it literally, like any other invalid escape.
+            out.push(b);
+            map.push(i as u32);
+            i += 1;
+            continue;
+        };
         let mut cp = hi as u32;
         let mut len = 6;
         if (0xD800..0xDC00).contains(&hi) {
-            if i + 12 > raw.len() {
+            // Its low half may be cut off at the end of the buffer; otherwise a lone high surrogate is U+FFFD.
+            if cut_escape(&raw[i + 6..]) {
                 break;
             }
-            if raw[i + 6] == b'\\' && raw[i + 7] == b'u' {
+            if raw.get(i + 6..i + 8) == Some(b"\\u".as_slice()) {
                 if let Some(lo) = hex4(raw, i + 8) {
                     if (0xDC00..0xE000).contains(&lo) {
                         cp = 0x10000 + (((hi as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00);
@@ -396,6 +425,63 @@ pub fn index_at(path: &[PathSeg<'_>], pos: usize) -> Option<u32> {
 }
 
 /// Unquote a scalar that is a JSON string, for small fields like `role` and `type` (no escapes expected).
-pub fn str_value<'a>(b: &'a [u8], s: JStr) -> &'a [u8] {
+pub fn str_value(b: &[u8], s: JStr) -> &[u8] {
     &b[s.raw_start..s.raw_end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nop;
+    impl Visitor<'_> for Nop {}
+
+    #[test]
+    fn invalid_unicode_escape_is_kept_and_the_rest_decoded() {
+        let raw = br"\uZZZZ card 4111 1111 1111 1111";
+        let (text, map, consumed) = decode(raw);
+        assert_eq!(text, raw.to_vec());
+        assert_eq!(consumed, raw.len());
+        assert_eq!(map.expect("map").len(), raw.len() + 1);
+    }
+
+    #[test]
+    fn cut_off_unicode_escape_is_left_out() {
+        let (text, _, consumed) = decode(br"ab\u12");
+        assert_eq!(text, b"ab".to_vec());
+        assert_eq!(consumed, 2);
+        let (text, _, consumed) = decode(br"ab\ud83d\ud");
+        assert_eq!(text, b"ab".to_vec());
+        assert_eq!(consumed, 2);
+    }
+
+    #[test]
+    fn lone_high_surrogate_near_the_end_keeps_the_tail() {
+        let (text, _, consumed) = decode(br"ab\ud83d1234");
+        assert_eq!(text, "ab\u{FFFD}1234".as_bytes().to_vec());
+        assert_eq!(consumed, 12);
+    }
+
+    #[test]
+    fn surrogate_pair_still_decodes() {
+        let (text, _, consumed) = decode(br"\ud83d\ude00!");
+        assert_eq!(text, "\u{1F600}!".as_bytes().to_vec());
+        assert_eq!(consumed, 13);
+    }
+
+    #[test]
+    fn escaped_plain_key_is_malformed() {
+        let b = br#"{"messages":[{"role":"user","c\u006fntent":"secret"}]}"#;
+        assert!(walk(b, 0, &mut Nop).is_err());
+    }
+
+    #[test]
+    fn escaped_keys_serializers_write_still_walk() {
+        for b in [
+            br#"{"caf\u00e9":"x","a\/b":"y","q\"k":"z"}"#.as_slice(),
+            br#"{"a\u003cb":1}"#.as_slice(),
+        ] {
+            assert_eq!(walk(b, 0, &mut Nop), Ok(End::Complete(b.len())));
+        }
+    }
 }

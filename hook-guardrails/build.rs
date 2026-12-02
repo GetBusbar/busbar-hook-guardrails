@@ -8,16 +8,21 @@
 //! * `packs/<id>.yaml` → `PACKS`
 //! * `src/validators/<family>.rs` (each exporting `VALIDATORS`) → `validators_gen.rs`
 //! * `src/modules/<name>.rs` (each exporting `NAME` and `open`) → `modules_gen.rs`
-//! * `third_party/gitleaks/gitleaks.toml` → `gitleaks_gen.rs` (W0g fills the conversion; until then empty)
+//! * `third_party/gitleaks/gitleaks.toml` → `gitleaks_gen.rs` (W0g conversion; the file is required)
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Every entry of a required directory, sorted. A directory or entry that can't be read is a broken checkout:
+/// the build fails rather than embed an empty table.
 fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = match fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
-        Err(_) => Vec::new(),
-    };
+    let rd = fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    let mut v: Vec<PathBuf> = rd
+        .map(|e| {
+            e.unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+                .path()
+        })
+        .collect();
     v.sort();
     v
 }
@@ -94,18 +99,16 @@ fn main() {
         fs::write(out.join(file), format!("{mods}\n{table}")).expect("write gen");
     }
 
-    // Gitleaks (W0g): the vendored MIT config, converted at build time into variant rows. Until W0g lands the
-    // table is empty and `secrets.gitleaks` runs no rules.
+    // Gitleaks (W0g): the vendored MIT config, converted at build time into variant rows. It is required: a
+    // missing file would leave `secrets.gitleaks` running no rules.
     let gl = root
         .join("third_party")
         .join("gitleaks")
         .join("gitleaks.toml");
     println!("cargo:rerun-if-changed={}", gl.display());
-    let rows = if gl.is_file() {
-        gitleaks::convert(&fs::read_to_string(&gl).expect("read gitleaks.toml"))
-    } else {
-        String::new()
-    };
+    let rows = gitleaks::convert(
+        &fs::read_to_string(&gl).unwrap_or_else(|e| panic!("read {}: {e}", gl.display())),
+    );
     fs::write(
         out.join("gitleaks_gen.rs"),
         format!("/// Gitleaks rules as variant rows.\npub static RULES: &[GitleaksRule] = &[\n{rows}];\n"),
