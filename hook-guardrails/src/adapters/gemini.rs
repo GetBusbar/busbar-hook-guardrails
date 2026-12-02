@@ -12,10 +12,12 @@
 //! `GenerateContentResponse`; text is joined per candidate index and stays open until `finishReason`.
 //!
 //! Part fields: `text` (by role; `thought: true` → `reasoning`), `functionCall.args` strings → `tool_call`,
-//! `functionResponse.response` strings → `tool_result`, `executableCode.code` → `tool_call`,
+//! `functionResponse.response` strings → `tool_result`, server-side `toolCall.args` strings → `tool_call` and
+//! `toolResponse.response` strings → `tool_result`, `executableCode.code` → `tool_call`,
 //! `codeExecutionResult.output` → `tool_result`, base64 `inlineData` with a `text/*` `mimeType` (any
 //! case) → decoded; other `inlineData` and `fileData` → opaque. Keys are matched in camelCase or snake_case
-//! (the REST API takes both).
+//! (the REST API takes both). `contents` and `parts` may each be a single object instead of an array (the API
+//! takes one where the schema repeats a field).
 //!
 //! Signed scope (GUARDRAILS §2, §11a O21): thought parts; any part carrying `thoughtSignature` (on a
 //! `functionCall` part this covers its arguments); and, conservatively, all model text of a turn (content or
@@ -106,6 +108,18 @@ fn at(p: &[PathSeg<'_>], pat: &[&str]) -> bool {
 /// `path_starts` with snake_case tolerance.
 fn starts(p: &[PathSeg<'_>], pat: &[&str]) -> bool {
     p.len() >= pat.len() && at(&p[..pat.len()], pat)
+}
+
+/// The depth of the part object when `p[i]` is a `parts` key: past its index, or right after the key when
+/// `parts` is a single object.
+fn part_depth(p: &[PathSeg<'_>], i: usize) -> Option<usize> {
+    if !p.get(i).is_some_and(|s| seg_is(s, "parts")) {
+        return None;
+    }
+    match p.get(i + 1) {
+        Some(PathSeg::Index(_)) => Some(i + 2),
+        _ => Some(i + 1),
+    }
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -218,26 +232,27 @@ impl<'b> Walk<'b> {
         }
     }
 
-    /// The part a path is inside, and the depth of the part object.
+    /// The part a path is inside, and the depth of the part object. `contents` and `parts` may each be a single
+    /// object instead of an array (the REST API takes one where the schema repeats a field).
     fn part_at(&self, p: &[PathSeg<'_>]) -> Option<(Owner, usize)> {
         match self.mode {
             Mode::Request => {
-                if starts(p, &["contents", "*", "parts", "*"]) {
-                    let m = index_at(p, 1)?;
-                    index_at(p, 3)?;
-                    Some((Owner::Msg(m), 4))
-                } else if starts(p, &["systemInstruction", "parts", "*"]) {
-                    index_at(p, 2)?;
-                    Some((Owner::System, 3))
+                if p.first().is_some_and(|s| seg_is(s, "contents")) {
+                    let (m, parts) = match p.get(1) {
+                        Some(PathSeg::Index(m)) => (*m, 2),
+                        _ => (0, 1),
+                    };
+                    Some((Owner::Msg(m), part_depth(p, parts)?))
+                } else if p.first().is_some_and(|s| seg_is(s, "systemInstruction")) {
+                    Some((Owner::System, part_depth(p, 1)?))
                 } else {
                     None
                 }
             }
             Mode::Chunk => {
-                if starts(p, &["candidates", "*", "content", "parts", "*"]) {
+                if starts(p, &["candidates", "*", "content"]) {
                     let c = index_at(p, 1)?;
-                    index_at(p, 4)?;
-                    Some((Owner::Cand(c), 5))
+                    Some((Owner::Cand(c), part_depth(p, 3)?))
                 } else {
                     None
                 }
@@ -275,7 +290,7 @@ impl<'a> Visitor<'a> for Walk<'a> {
             }
             let Some(cur) = self.cur.as_mut() else { return };
             let rest = &p[d..];
-            if at(rest, &["functionCall"]) {
+            if at(rest, &["functionCall"]) || at(rest, &["toolCall"]) {
                 cur.call = true;
             } else if at(rest, &["fileData"]) {
                 cur.file = true;
@@ -312,10 +327,14 @@ impl<'a> Visitor<'a> for Walk<'a> {
                 cur.texts.push((Field::Text, s));
             } else if at(rest, &["thoughtSignature"]) {
                 cur.sig = true;
-            } else if starts(rest, &["functionCall", "args"]) {
+            } else if starts(rest, &["functionCall", "args"]) || starts(rest, &["toolCall", "args"])
+            {
+                // `toolCall` / `toolResponse`: a server-side (built-in) tool's call and its result.
                 cur.call = true;
                 cur.texts.push((Field::Args, s));
-            } else if starts(rest, &["functionResponse", "response"]) {
+            } else if starts(rest, &["functionResponse", "response"])
+                || starts(rest, &["toolResponse", "response"])
+            {
                 cur.texts.push((Field::FnResponse, s));
             } else if starts(rest, &["functionResponse", "parts"]) {
                 // Multimodal function responses: nested media is opaque.
@@ -342,6 +361,9 @@ impl<'a> Visitor<'a> for Walk<'a> {
                     if let Some(i) = index_at(p, 1) {
                         self.roles.push((i, value(self.buf, s)));
                     }
+                } else if at(p, &["contents", "role"]) {
+                    // `contents` as a single object: content 0.
+                    self.roles.push((0, value(self.buf, s)));
                 } else if at(p, &["systemInstruction"]) || at(p, &["systemInstruction", "text"]) {
                     self.system_plain.push(s);
                 } else if at(
