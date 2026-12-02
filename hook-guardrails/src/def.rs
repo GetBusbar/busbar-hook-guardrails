@@ -120,7 +120,7 @@ pub struct VariantDef {
     /// Narrows the guardrail's kinds for this variant.
     #[serde(default)]
     pub kinds: Option<Vec<SpanKind>>,
-    /// Families this variant belongs to (`@cloud`, `@payment`…).
+    /// Families this variant belongs to (`@cloud`, `@payments`…).
     #[serde(default)]
     pub families: Vec<String>,
     /// Broader keys may only strengthen this variant (GUARDRAILS §3, the private-key header).
@@ -308,7 +308,7 @@ pub fn validate(d: &Definition) -> Result<(), String> {
         ));
     }
     if let Some(p) = d.mask.partial {
-        if !p.fill.is_ascii() || p.fill == '"' || p.fill == '\\' {
+        if !p.fill.is_ascii() || p.fill.is_ascii_control() || p.fill == '"' || p.fill == '\\' {
             return Err(format!("definition {}: fill must be safe ASCII", d.id));
         }
     }
@@ -325,4 +325,35 @@ pub fn validate(d: &Definition) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_fill(fill: &str) -> Definition {
+        let yaml = format!(
+            r#"
+id: test.fill
+version: 1
+title: t
+applies_to: {{ directions: [send], kinds: [user] }}
+variants:
+  - id: v
+    class: format
+    pattern: '[0-9]{{4}}'
+    default_action: mask
+mask:
+  partial: {{ keep_last: 1, fill: "{fill}" }}
+"#
+        );
+        parse_definition("test.fill", &yaml).expect("parse")
+    }
+
+    #[test]
+    fn a_control_character_fill_is_refused() {
+        assert!(validate(&with_fill("*")).is_ok());
+        assert!(validate(&with_fill("\\n")).is_err());
+        assert!(validate(&with_fill("\\t")).is_err());
+    }
 }

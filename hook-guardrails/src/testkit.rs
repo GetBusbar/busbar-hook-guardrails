@@ -102,7 +102,17 @@ pub fn scan_definition(
     let mut scratch = Scratch::default();
     let mut found = Vec::new();
     let mut errors = Vec::new();
-    scan_stream(&c, &st, 0, dir, "/", &mut scratch, &mut found, &mut errors);
+    scan_stream(
+        &c,
+        &st,
+        0,
+        dir,
+        "/",
+        None,
+        &mut scratch,
+        &mut found,
+        &mut errors,
+    );
     if let Some(e) = errors.first() {
         return Err(format!("module panicked in {}", e.gid));
     }
@@ -187,6 +197,7 @@ impl CorpusScanner {
     }
 
     /// The (guardrail, variant, matched text) of every traffic-changing finding in `text` read as `kind`.
+    /// Panics when a module panics on the text, so a broken module can never pass as "no findings".
     pub fn findings(&self, text: &str, kind: SpanKind) -> Vec<(String, String, String)> {
         let mut st = Stream::new(kind, true, false);
         st.push(0, text.len(), Enc::Raw, text.as_bytes(), None);
@@ -200,10 +211,15 @@ impl CorpusScanner {
             0,
             self.dir,
             "/",
+            None,
             &mut scratch,
             &mut found,
             &mut errors,
         );
+        // A module that panicked found nothing on this text: that must fail the corpus run, not pass it.
+        if let Some(e) = errors.first() {
+            panic!("module panicked in {}", e.gid);
+        }
         found
             .iter()
             .filter(|f| {

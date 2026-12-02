@@ -77,9 +77,9 @@ impl Guardrails {
     /// Open from the settings document. Every pattern, validator and module named is compiled here, so a bad
     /// setting fails at open, never on traffic.
     pub fn open(settings_json: &[u8]) -> Result<Guardrails, String> {
-        let settings: Settings =
-            serde_json::from_slice(settings_json).map_err(|e| format!("settings: {e}"))?;
+        let settings = Settings::parse(settings_json)?;
         let cat = registry::catalogue()?;
+        settings.check(&cat.definitions)?;
         let pack = match &settings.pack {
             None => None,
             Some(id) => Some(
@@ -98,9 +98,11 @@ impl Guardrails {
             scope,
             compiled: Default::default(),
         };
-        // Taps compile a superset of gates' patterns: compiling them validates everything.
-        for dir in [Direction::Send, Direction::Output] {
-            g.compiled_for(Role::Tap, dir).map_err(Clone::clone)?;
+        // Every slot is compiled here, so the first call on the request path never pays for it.
+        for role in [Role::Tap, Role::Gate] {
+            for dir in [Direction::Send, Direction::Output] {
+                g.compiled_for(role, dir).map_err(Clone::clone)?;
+            }
         }
         Ok(g)
     }
@@ -254,25 +256,26 @@ impl Guardrails {
             st.normalise();
         }
         for (si, st) in parsed.streams.iter().enumerate() {
-            if let Some(d) = input.deadline {
-                if Instant::now() >= d {
-                    if gate {
-                        return Decision::Fail(FailReason::Deadline);
-                    }
-                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
-                    return Decision::Abstain;
+            // Checked before each stream and, inside it, before each variant's regex and each module.
+            let expired = input.deadline.is_some_and(|d| Instant::now() >= d)
+                || !scan_stream(
+                    c,
+                    st,
+                    si as u32,
+                    dir,
+                    input.path,
+                    input.deadline,
+                    &mut scratch.scan,
+                    &mut scratch.findings,
+                    &mut scratch.errors,
+                );
+            if expired {
+                if gate {
+                    return Decision::Fail(FailReason::Deadline);
                 }
+                count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                return Decision::Abstain;
             }
-            scan_stream(
-                c,
-                st,
-                si as u32,
-                dir,
-                input.path,
-                &mut scratch.scan,
-                &mut scratch.findings,
-                &mut scratch.errors,
-            );
         }
         // Whole-call module checks (size, parameter limits).
         let mut whole: Vec<(u32, Arc<str>)> = Vec::new();
@@ -328,10 +331,12 @@ impl Guardrails {
             count(counts, Metric::Detected, Some(gid));
             match (mode, action) {
                 (Mode::Enforce, a) if a.enforcing() => {
-                    count(counts, Metric::Blocked, Some(gid));
                     if gate {
+                        count(counts, Metric::Blocked, Some(gid));
                         return Decision::Reject(RejectReason::Blocked(gid.clone()));
                     }
+                    // A tap never blocks: it counts what the gate would do.
+                    count(counts, Metric::WouldBlock, Some(gid));
                 }
                 (_, a) => count_soft(counts, dir, mode, a, gid),
             }
@@ -374,26 +379,32 @@ impl Guardrails {
         for g in &groups {
             let st = &parsed.streams[g.stream as usize];
             let kind = st.kind;
-            // Deferral: a match running into the end of a still-growing stream may be truncated; the holdback
-            // (gate) or the next tap window carries it whole.
+            let pieces = st.raw_pieces(g.start, g.end);
+            let first_raw = pieces.first().map_or(0, |p| p.1 as usize);
+            let last_raw = pieces.last().map_or(0, |p| p.2 as usize);
+            // Deferral: a match running into the end of a still-growing stream may be truncated. A gate defers it
+            // only when it lies wholly in the held-back tail, which leads the next window; anything earlier is
+            // released by this call, so it is acted on now. A tap's next window carries it through PRIOR_TAIL.
             let at_end = g.end >= st.text.len() && st.open;
             let defer = at_end
                 && if gate {
-                    holdback_follows
+                    holdback_follows && first_raw >= prefix_len + release_len
                 } else {
                     !input.is_final
                 };
             if defer {
                 continue;
             }
-            // Released context: entirely before the content → already handled; straddling → split.
-            let pieces = st.raw_pieces(g.start, g.end);
-            let first_raw = pieces.first().map_or(0, |p| p.1 as usize);
-            let last_raw = pieces.last().map_or(0, |p| p.2 as usize);
-            if last_raw <= prefix_len && prefix_len > 0 {
+            // Released context: entirely before the content → already handled; straddling → split. A tap counts a
+            // finding that ends at or after the PRIOR_TAIL boundary (O20): one ending exactly there was deferred.
+            if prefix_len > 0 && (last_raw < prefix_len || (gate && last_raw == prefix_len)) {
                 continue;
             }
             let straddles = first_raw < prefix_len;
+            // Counting (GUARDRAILS §2): new spans only (`count: new`). A finding left unedited in the holdback is
+            // counted by the next window, where the holdback is content again (O25).
+            let counted = st.new;
+            let held = holdback_follows && last_raw > prefix_len + release_len;
 
             // Label: highest confidence, then rank.
             let label = g
@@ -419,12 +430,14 @@ impl Guardrails {
                     act = Some((a, m.var));
                 }
             }
-            count(counts, Metric::Detected, Some(&gid));
 
             let Some((mut action, avar)) = act else {
                 // Nothing enforcing: count the label's soft outcome.
-                let (mode, a) = lv.resolved.per_kind[kind.idx()];
-                count_soft(counts, dir, mode, a, &gid);
+                if counted && !held {
+                    count(counts, Metric::Detected, Some(&gid));
+                    let (mode, a) = lv.resolved.per_kind[kind.idx()];
+                    count_soft(counts, dir, mode, a, &gid);
+                }
                 continue;
             };
             let av = &c.variants[avar as usize];
@@ -432,15 +445,23 @@ impl Guardrails {
 
             if !gate {
                 // Taps never act; an enforce-mode variant in a tap is counted as what it would do.
-                count(counts, would(action), Some(&agid));
+                if counted && !held {
+                    count(counts, Metric::Detected, Some(&gid));
+                    count(counts, would(action), Some(&agid));
+                }
                 continue;
             }
             if st.signed {
-                count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
                 if self.scope.signed_finding == SignedFinding::Block {
+                    count(counts, Metric::Detected, Some(&gid));
+                    count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
                     return Decision::Reject(RejectReason::Signed(agid));
                 }
-                count(counts, Metric::Logged, Some(&agid));
+                if counted && !held {
+                    count(counts, Metric::Detected, Some(&gid));
+                    count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                    count(counts, Metric::Logged, Some(&agid));
+                }
                 continue;
             }
             if action == Action::Block
@@ -451,24 +472,29 @@ impl Guardrails {
                 // History: a block would refuse every later turn; mask instead (GUARDRAILS §2).
                 action = Action::Mask;
             }
-            if straddles {
+            if straddles && self.scope.split_finding == SplitFinding::Block {
+                count(counts, Metric::Detected, Some(&gid));
                 count(
                     counts,
                     Metric::Unscreened(Unscreened::SplitUnmasked),
                     Some(&agid),
                 );
-                if self.scope.split_finding == SplitFinding::Block {
-                    return Decision::Reject(RejectReason::Split(agid));
-                }
+                return Decision::Reject(RejectReason::Split(agid));
             }
             match action {
                 Action::Block => {
+                    count(counts, Metric::Detected, Some(&gid));
                     count(counts, Metric::Blocked, Some(&agid));
                     return Decision::Reject(RejectReason::Blocked(agid));
                 }
                 Action::Mask | Action::Strip => {
                     if input.grant == Grant::Ro {
                         return Decision::Fail(FailReason::Grant);
+                    }
+                    // A raw-scanned (degraded) JSON window: an edit that cuts an escape or covers a quote would
+                    // leave invalid JSON, so the gate fails closed instead.
+                    if parsed.degraded && !raw_edit_safe(buf, &pieces) {
+                        return Decision::Fail(FailReason::Malformed);
                     }
                     let op = if action == Action::Mask {
                         Op::Mask(&av.mask)
@@ -478,15 +504,26 @@ impl Guardrails {
                     rewrite::add(
                         &mut edits, buf, st, g.stream, g.start, g.end, op, prefix_len,
                     );
-                    count(
-                        counts,
-                        if action == Action::Mask {
-                            Metric::Masked
-                        } else {
-                            Metric::Stripped
-                        },
-                        Some(&agid),
-                    );
+                    // Edited now, so never seen again: counted now, the holdback included.
+                    if counted {
+                        count(counts, Metric::Detected, Some(&gid));
+                        if straddles {
+                            count(
+                                counts,
+                                Metric::Unscreened(Unscreened::SplitUnmasked),
+                                Some(&agid),
+                            );
+                        }
+                        count(
+                            counts,
+                            if action == Action::Mask {
+                                Metric::Masked
+                            } else {
+                                Metric::Stripped
+                            },
+                            Some(&agid),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -529,8 +566,7 @@ fn count_soft(counts: &mut Vec<Count>, dir: Direction, mode: Mode, a: Action, gi
         (_, Action::Off) => return,
         (_, Action::Log) => Metric::Logged,
         (_, Action::Alert) => Metric::Alerted,
-        (Mode::Monitor, a) => would(a),
-        (Mode::Enforce, a) => would(a),
+        (_, a) => would(a),
     };
     counts.push(Count {
         metric,
@@ -549,4 +585,33 @@ fn is_textual(ct: &str) -> bool {
         || ct.starts_with("application/jsonl")
         || ct.starts_with("application/xml")
         || ct.starts_with("application/x-www-form-urlencoded")
+}
+
+/// Whether editing these raw pieces of a raw-scanned JSON window keeps it valid JSON: no piece may contain a
+/// quote or a backslash (it could cover structure or cut an escape), or start right after a backslash.
+fn raw_edit_safe(buf: &[u8], pieces: &[(usize, u32, u32, u32, u32)]) -> bool {
+    pieces.iter().all(|&(_, rs, re, _, _)| {
+        let (rs, re) = (rs as usize, re as usize);
+        !buf[rs..re].iter().any(|&b| b == b'"' || b == b'\\') && (rs == 0 || buf[rs - 1] != b'\\')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_compiles_every_slot() {
+        let g = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
+            .expect("open");
+        assert!(g.compiled.iter().all(|s| s.get().is_some()));
+    }
+
+    #[test]
+    fn raw_edits_never_cut_an_escape_or_a_quote() {
+        let buf = br#"password=abc\"x and abc"#;
+        assert!(!raw_edit_safe(buf, &[(0, 9, 13, 0, 4)]));
+        assert!(!raw_edit_safe(buf, &[(0, 13, 15, 0, 2)]));
+        assert!(raw_edit_safe(buf, &[(0, 20, 23, 0, 3)]));
+    }
 }

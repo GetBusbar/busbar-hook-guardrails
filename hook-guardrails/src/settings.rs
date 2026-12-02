@@ -101,8 +101,8 @@ pub struct ScopeSettings {
     pub refuse_logprobs: Option<bool>,
 }
 
-/// The instance settings document Console writes. (`flatten` rules out `deny_unknown_fields`; the JSON Schema
-/// in `settings.schema.json` refuses unknown keys at Console and at `check`.)
+/// The instance settings document Console writes. (`flatten` rules out `deny_unknown_fields`, so
+/// `Settings::parse` refuses unknown top-level keys itself.)
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Settings {
     /// The default mode for guardrails no key names.
@@ -120,6 +120,65 @@ pub struct Settings {
     /// Per-guardrail module parameters (lists, schemas, canaries…), keyed by guardrail id.
     #[serde(default)]
     pub params: BTreeMap<String, serde_json::Value>,
+}
+
+/// Every top-level key the settings document may carry.
+const KEYS: [&str; 10] = [
+    "default_mode",
+    "pack",
+    "rules",
+    "params",
+    "opaque",
+    "signed_finding",
+    "split_finding",
+    "block_scope",
+    "default_region",
+    "refuse_logprobs",
+];
+
+impl Settings {
+    /// Parse the settings document, refusing unknown top-level keys (a misspelt key must fail at open, not
+    /// silently leave a guardrail off).
+    pub(crate) fn parse(json: &[u8]) -> Result<Settings, String> {
+        let doc: serde_json::Value =
+            serde_json::from_slice(json).map_err(|e| format!("settings: {e}"))?;
+        if let Some(k) = doc
+            .as_object()
+            .and_then(|o| o.keys().find(|k| !KEYS.contains(&k.as_str())))
+        {
+            return Err(format!("settings: unknown key `{k}`"));
+        }
+        serde_json::from_value(doc).map_err(|e| format!("settings: {e}"))
+    }
+
+    /// Check the operator's keys against the catalogue: every rule key names at least one variant (directly,
+    /// by glob, family, guardrail or prefix), every threshold is in `0..=1`, and every `params` key names a
+    /// guardrail.
+    pub(crate) fn check(&self, defs: &[Definition]) -> Result<(), String> {
+        for (k, r) in &self.rules {
+            let names_one = defs
+                .iter()
+                .any(|d| d.variants.iter().any(|v| key_matches(k, d, v).is_some()));
+            if !names_one {
+                return Err(format!(
+                    "settings: rule key `{k}` names no guardrail, variant or family"
+                ));
+            }
+            if let Some(t) = r.threshold {
+                if !(0.0..=1.0).contains(&t) {
+                    return Err(format!("settings: `{k}` threshold must be in 0..=1"));
+                }
+            }
+        }
+        if let Some(k) = self
+            .params
+            .keys()
+            .find(|k| !defs.iter().any(|d| d.id == **k))
+        {
+            return Err(format!("settings: params key `{k}` names no guardrail"));
+        }
+        Ok(())
+    }
 }
 
 /// Resolved scope settings.
@@ -180,6 +239,14 @@ fn key_matches(key: &str, def: &Definition, v: &VariantDef) -> Option<(Specifici
         if gid != def.id {
             return None;
         }
+        // `secrets.gitleaks/@cloud`: a family inside one guardrail (GUARDRAILS §3, Gitleaks addressing).
+        if let Some(fam) = vpart.strip_prefix('@') {
+            return v
+                .families
+                .iter()
+                .any(|f| f == fam)
+                .then_some((Specificity::Family, 0));
+        }
         if let Some(prefix) = vpart.strip_suffix('*') {
             return v
                 .id
@@ -209,7 +276,7 @@ fn layer_keys<'a>(
         .filter_map(|(k, r)| key_matches(k, def, v).map(|(s, len)| (s, std::cmp::Reverse(len), r)))
         .collect();
     // Longer globs and prefixes are more specific inside their class.
-    hits.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    hits.sort_by_key(|h| (h.0, h.1));
     hits.into_iter().map(|(s, _, r)| (s, r)).collect()
 }
 
@@ -224,11 +291,30 @@ pub fn named(
         || pack.is_some_and(|p| p.rules.keys().any(|k| key_matches(k, def, v).is_some()))
 }
 
+/// The variant's confidence threshold: the first key in the chain (operator, then pack; most specific first)
+/// that sets one, else the definition's.
+pub fn threshold(
+    op: &BTreeMap<String, RuleSettings>,
+    pack: Option<&PackDef>,
+    def: &Definition,
+    v: &VariantDef,
+) -> f32 {
+    let op_keys = layer_keys(op, def, v);
+    let pack_keys = pack
+        .map(|p| layer_keys(&p.rules, def, v))
+        .unwrap_or_default();
+    op_keys
+        .iter()
+        .chain(pack_keys.iter())
+        .find_map(|(_, r)| r.threshold)
+        .unwrap_or(def.threshold)
+}
+
 /// The resolved behaviour of one variant for one direction: a mode and an action per span kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolved {
     /// Per kind: (mode, action). `Action::Off` means not run for that kind.
-    pub per_kind: [(Mode, Action); 11],
+    pub per_kind: [(Mode, Action); SpanKind::ALL.len()],
 }
 
 impl Resolved {
@@ -270,13 +356,18 @@ pub fn resolve(
         .or(pack.map(|p| p.default_mode))
         .unwrap_or(Mode::Monitor);
 
+    // A protected variant's mode can only be weakened (to monitor) by its exact key; broader keys may only
+    // strengthen it (GUARDRAILS §3).
     let mode = op_keys
         .iter()
         .chain(pack_keys.iter())
-        .find_map(|(_, r)| r.mode)
+        .find_map(|(spec, r)| {
+            r.mode
+                .filter(|m| !v.protected || *spec == Specificity::Variant || *m == Mode::Enforce)
+        })
         .unwrap_or(default_mode);
 
-    let mut per_kind = [(mode, Action::Off); 11];
+    let mut per_kind = [(mode, Action::Off); SpanKind::ALL.len()];
     for k in SpanKind::ALL {
         if kinds_allowed & k.bit() == 0 {
             continue;
@@ -304,4 +395,139 @@ pub fn resolve(
         per_kind[k.idx()] = (mode, action);
     }
     Resolved { per_kind }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry;
+
+    fn rules(json: &str) -> BTreeMap<String, RuleSettings> {
+        serde_json::from_str(json).expect("rules")
+    }
+
+    #[test]
+    fn broad_monitor_key_cannot_weaken_the_protected_header() {
+        let cat = registry::catalogue().expect("catalogue");
+        let def = cat
+            .definitions
+            .iter()
+            .find(|d| d.id == "secrets.private-key")
+            .expect("secrets.private-key");
+        let v = def
+            .variants
+            .iter()
+            .find(|v| v.id == "header")
+            .expect("header");
+        assert!(v.protected);
+        let pack = cat
+            .packs
+            .iter()
+            .find(|p| p.id == "coding-agents")
+            .expect("coding-agents");
+        for key in [
+            r#"{"secrets.*": {"mode": "monitor"}}"#,
+            r#"{"secrets.private-key": {"mode": "monitor"}}"#,
+        ] {
+            let r = resolve(
+                &rules(key),
+                None,
+                Some(pack),
+                def,
+                v,
+                Direction::Output,
+                u16::MAX,
+            );
+            assert!(r.any_enforcing(), "{key} weakened the header");
+        }
+        // The exact key may weaken it.
+        let r = resolve(
+            &rules(r#"{"secrets.private-key/header": {"mode": "monitor"}}"#),
+            None,
+            Some(pack),
+            def,
+            v,
+            Direction::Output,
+            u16::MAX,
+        );
+        assert!(!r.any_enforcing());
+    }
+
+    #[test]
+    fn guardrail_scoped_family_key_names_the_family() {
+        let cat = registry::catalogue().expect("catalogue");
+        let def = cat
+            .definitions
+            .iter()
+            .find(|d| d.id == "secrets.gitleaks")
+            .expect("secrets.gitleaks");
+        let v = def
+            .variants
+            .iter()
+            .find(|v| v.id == "aws-access-token")
+            .expect("aws-access-token");
+        assert!(named(
+            &rules(r#"{"secrets.gitleaks/@cloud": {}}"#),
+            None,
+            def,
+            v
+        ));
+        assert!(!named(
+            &rules(r#"{"secrets.gitleaks/@scm": {}}"#),
+            None,
+            def,
+            v
+        ));
+        assert!(!named(
+            &rules(r#"{"secrets.other/@cloud": {}}"#),
+            None,
+            def,
+            v
+        ));
+    }
+
+    #[test]
+    fn threshold_follows_the_resolution_chain() {
+        let cat = registry::catalogue().expect("catalogue");
+        let def = cat
+            .definitions
+            .iter()
+            .find(|d| d.id == "pii.ca-sin")
+            .expect("pii.ca-sin");
+        let v = &def.variants[0];
+        assert!(
+            (threshold(&rules(r#"{"pii.*": {"threshold": 0.4}}"#), None, def, v) - 0.4).abs()
+                < 1e-6
+        );
+        assert!(
+            (threshold(
+                &rules(r#"{"pii.*": {"threshold": 0.4}, "pii.ca-sin/sin": {"threshold": 0.6}}"#),
+                None,
+                def,
+                v
+            ) - 0.6)
+                .abs()
+                < 1e-6
+        );
+        assert!((threshold(&rules("{}"), None, def, v) - def.threshold).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unknown_keys_and_names_fail() {
+        let cat = registry::catalogue().expect("catalogue");
+        assert!(Settings::parse(br#"{"rulez": {}}"#).is_err());
+        assert!(Settings::parse(br#"{"split_findng": "block"}"#).is_err());
+        let ok = Settings::parse(br#"{"split_finding": "block", "rules": {"@cloud": {}}}"#)
+            .expect("parse");
+        assert!(ok.check(&cat.definitions).is_ok());
+        for bad in [
+            r#"{"rules": {"pii.payment_card": {"mode": "enforce"}}}"#,
+            r#"{"rules": {"@nope": {}}}"#,
+            r#"{"rules": {"pii.payment-card": {"threshold": 1.5}}}"#,
+            r#"{"params": {"no.such-guardrail": {}}}"#,
+        ] {
+            let s = Settings::parse(bad.as_bytes()).expect("parse");
+            assert!(s.check(&cat.definitions).is_err(), "{bad}");
+        }
+    }
 }
