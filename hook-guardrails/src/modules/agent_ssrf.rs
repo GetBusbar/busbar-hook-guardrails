@@ -28,6 +28,9 @@ pub const NAME: &str = "agent_ssrf";
 /// Findings reported per text.
 const MAX_FINDINGS: usize = 256;
 
+/// Longest host (before percent-decoding and IDNA) handed to the host parser.
+const MAX_HOST: usize = 1024;
+
 /// Hostnames of cloud metadata services (exact match, lowercase).
 const METADATA_HOSTS: &[&str] = &[
     "metadata.google.internal",
@@ -240,22 +243,6 @@ fn skip_escape(b: &[u8], st: usize, at: usize) -> usize {
     st
 }
 
-/// `scheme:` at the start of `c`: the scheme, the number of `/` and `\` after the colon, and the rest.
-fn split_scheme(c: &str) -> Option<(&str, usize, &str)> {
-    let p = c.find(':')?;
-    let sch = &c[..p];
-    let first = *sch.as_bytes().first()?;
-    if !first.is_ascii_alphabetic() || !sch.bytes().all(is_scheme_byte) {
-        return None;
-    }
-    let rest = &c[p + 1..];
-    let sep = rest
-        .bytes()
-        .take_while(|&x| x == b'/' || x == b'\\')
-        .count();
-    Some((sch, sep, &rest[sep..]))
-}
-
 /// Drop trailing sentence punctuation, and a `]` with no `[`.
 fn trim_tail(c: &str) -> &str {
     let mut c = c.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
@@ -330,6 +317,12 @@ impl Ssrf {
         let t = host_s.trim_end_matches('.');
         if t.is_empty() {
             return false;
+        }
+        // No real host is this long, and IDNA work on a long label grows with its length times its distinct
+        // characters: a URL host this long is reported unread (padding can hide an internal address), a bare
+        // token this long is left alone.
+        if !t.starts_with('[') && t.len() > MAX_HOST {
+            return !bare;
         }
         let Ok(h) = Host::parse(t) else {
             return false;
@@ -449,8 +442,9 @@ impl ModuleInstance for Ssrf {
             if memchr::memmem::find(tok.as_bytes(), b"://").is_some() {
                 continue;
             }
-            // A URL without a literal `://` (`http:\/\/host` in JSON, `http:\\host`, `file:/etc/passwd`).
-            if self.scheme_form(trim_tail(tok), ts, out) {
+            // A URL without a literal `://` (`http:\/\/host` in JSON, `http:\\host`, `file:/etc/passwd`), with
+            // the scheme anywhere in the token (`curl\thttp:\/\/host`, `run;http:\/\/host`, `x=http:\/\/host`).
+            if self.scheme_forms(s, ts, ts + trim_tail(tok).len(), out) {
                 continue;
             }
             // `key=value`: look at the value.
@@ -465,7 +459,7 @@ impl ModuleInstance for Ssrf {
                 cand = rest;
             }
             let c = trim_tail(cand);
-            if c.is_empty() || self.scheme_form(c, cs, out) {
+            if c.is_empty() {
                 continue;
             }
             let auth_len = c.find(['/', '?', '#', '\\']).unwrap_or(c.len());
@@ -480,24 +474,57 @@ impl ModuleInstance for Ssrf {
 }
 
 impl Ssrf {
-    /// A `scheme:` token without a literal `://`: a forbidden scheme followed by `/` or `\`, or a special scheme
-    /// whose authority is internal. Returns true when the token was such a URL (reported or not).
-    fn scheme_form(&self, c: &str, cs: usize, out: &mut Vec<ModFinding>) -> bool {
-        let Some((scheme, sep, rest)) = split_scheme(c) else {
-            return false;
-        };
-        if scheme_in(BAD_SCHEMES, scheme) && sep > 0 {
-            push(out, "scheme", cs, cs + c.len(), 0.95);
-            return true;
+    /// `scheme:` URLs without a literal `://` in the token `ts..te` of `s`. The scheme may follow any
+    /// delimiter-free prefix (a JSON escape, `;`, `key=`). Reports a forbidden scheme followed by `/` or `\`, or a
+    /// special scheme whose authority is internal, and returns true when it reported one. Each authority is read
+    /// once, so the work stays linear in the token.
+    fn scheme_forms(&self, s: &str, ts: usize, te: usize, out: &mut Vec<ModFinding>) -> bool {
+        let b = s.as_bytes();
+        let mut from = ts;
+        while from < te {
+            let Some(rel) = memchr::memchr(b':', &b[from..te]) else {
+                break;
+            };
+            let at = from + rel;
+            from = at + 1;
+            let mut st = at;
+            while st > ts && is_scheme_byte(b[st - 1]) && at - st < 32 {
+                st -= 1;
+            }
+            st = skip_escape(b, st, at);
+            while st < at && !b[st].is_ascii_alphabetic() {
+                st += 1;
+            }
+            if st == at {
+                continue;
+            }
+            let scheme = &s[st..at];
+            let bad = scheme_in(BAD_SCHEMES, scheme);
+            if !bad && !scheme_in(SPECIAL_SCHEMES, scheme) {
+                continue;
+            }
+            let mut a = at + 1;
+            while a < te && matches!(b[a], b'/' | b'\\') {
+                a += 1;
+            }
+            if bad {
+                if a > at + 1 {
+                    push(out, "scheme", st, te, 0.95);
+                    return true;
+                }
+                continue;
+            }
+            let mut a_end = a;
+            while a_end < te && !matches!(b[a_end], b'/' | b'?' | b'#' | b'\\') {
+                a_end += 1;
+            }
+            from = from.max(a_end);
+            if a_end > a && self.flagged(&s[a..a_end], false) {
+                push(out, "url", st, te, 0.95);
+                return true;
+            }
         }
-        if !scheme_in(SPECIAL_SCHEMES, scheme) {
-            return false;
-        }
-        let a = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-        if a > 0 && self.flagged(&rest[..a], false) {
-            push(out, "url", cs, cs + c.len(), 0.95);
-        }
-        true
+        false
     }
 }
 
@@ -626,6 +653,46 @@ mod tests {
         assert!(scan(br#"{"c":"\\nfile://x"}"#)
             .iter()
             .all(|(v, _)| v != "scheme"));
+    }
+
+    #[test]
+    fn scheme_after_a_prefix_in_the_token() {
+        let got = scan(br#"{"cmd":"curl\thttp:\/\/169.254.169.254\/latest\/meta-data"}"#);
+        assert!(
+            has(&got, "url", r"http:\/\/169.254.169.254\/latest\/meta-data"),
+            "{got:?}"
+        );
+        let got = scan(br#"{"c":"see\nfile:\/\/\/etc\/passwd"}"#);
+        assert!(has(&got, "scheme", r"file:\/\/\/etc\/passwd"), "{got:?}");
+        let got = scan(br#"{"c":"run;http:\/\/127.0.0.1\/"}"#);
+        assert!(has(&got, "url", r"http:\/\/127.0.0.1\/"), "{got:?}");
+        // A public URL after a prefix stays clean.
+        assert!(scan(br#"{"c":"curl\thttps:\/\/example.com\/a"}"#).is_empty());
+    }
+
+    #[test]
+    fn unflagged_scheme_form_still_checks_key_value() {
+        let got = scan(br#"{"url":"http:\/\/proxy.example.com\/fetch?target=169.254.169.254"}"#);
+        assert!(has(&got, "host", "169.254.169.254"), "{got:?}");
+    }
+
+    #[test]
+    fn overlong_url_host_is_reported_unread() {
+        let pad = "0".repeat(2000);
+        let t = format!("http://{pad}177.0.0.1/admin");
+        let got = scan(t.as_bytes());
+        assert!(has(&got, "url", &t), "{got:?}");
+        // Longer than any real host: not handed to the host parser, reported.
+        let t = format!("http://{}.example.com/", "a1".repeat(600));
+        let got = scan(t.as_bytes());
+        assert!(has(&got, "url", &t), "{got:?}");
+        // A long non-ASCII host is not handed to IDNA.
+        let label = "中".repeat(400);
+        let t = format!("http://{label}.{label}.localhost/");
+        let got = scan(t.as_bytes());
+        assert!(has(&got, "url", &t), "{got:?}");
+        // A long bare token is left alone.
+        assert!(scan(format!("{pad}1").as_bytes()).is_empty());
     }
 
     #[test]

@@ -101,9 +101,49 @@ fn any_value(obj: &serde_json::Map<String, Value>, p: &Param, f: impl Fn(&Value)
     })
 }
 
-/// serde_json refused a document only because it nests deeper than its recursion limit.
-fn too_deep(e: &serde_json::Error) -> bool {
-    e.to_string().starts_with("recursion limit exceeded")
+/// serde_json refused a document only because it nests deeper than its recursion limit. serde_json stops at the
+/// limit before reading the rest, so the document must also be one balanced array or object: text that merely
+/// starts with many `[` or `{` is not JSON.
+fn too_deep(e: &serde_json::Error, doc: &[u8]) -> bool {
+    e.to_string().starts_with("recursion limit exceeded") && balanced(doc)
+}
+
+/// Is `doc` one JSON array or object whose brackets balance (strings skipped), with only whitespace around it?
+fn balanced(doc: &[u8]) -> bool {
+    let b = doc.trim_ascii();
+    if !matches!(b.first(), Some(b'[' | b'{')) {
+        return false;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &c) in b.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' => stack.push(b']'),
+            b'{' => stack.push(b'}'),
+            b']' | b'}' => {
+                if stack.pop() != Some(c) {
+                    return false;
+                }
+                if stack.is_empty() {
+                    return i + 1 == b.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn name_list(g: &str, v: &Value) -> Result<Vec<Param>, String> {
@@ -209,25 +249,26 @@ impl ModuleInstance for ParamsLimit {
             Err(e) => {
                 // Content that could not be screened: valid JSON nested too deeply to read, or JSON Lines
                 // past the line cap.
-                let mut unscreened = too_deep(&e);
+                let mut unscreened = too_deep(&e, cx.bytes);
                 let (mut over, mut denied) = (false, false);
+                // Only lines that are JSON count toward the cap: a long non-JSON body is not JSON Lines.
                 let mut lines = 0usize;
                 for line in cx.bytes.split(|&b| b == b'\n') {
                     if line.iter().all(|b| b.is_ascii_whitespace()) {
                         continue;
                     }
-                    if lines == MAX_LINES {
-                        unscreened = true;
-                        break;
-                    }
-                    lines += 1;
                     match serde_json::from_slice::<Value>(line) {
                         Ok(v) => {
+                            if lines == MAX_LINES {
+                                unscreened = true;
+                                break;
+                            }
+                            lines += 1;
                             let (o, d) = self.check_value(&v);
                             over |= o;
                             denied |= d;
                         }
-                        Err(e) => unscreened |= too_deep(&e),
+                        Err(e) => unscreened |= too_deep(&e, line),
                     }
                 }
                 if unscreened {
@@ -458,6 +499,33 @@ mod tests {
         assert!(run(p.clone(), &body).is_empty());
         body.push_str("{\"model\":\"m\"}\n");
         assert_eq!(run(p, &body), ["denied-param"]);
+    }
+
+    #[test]
+    fn long_non_json_body_is_not_failed_closed() {
+        let p = json!({"max": {"max_tokens": 4096}, "deny": ["logit_bias"]});
+        let body = "a,b,c\n".repeat(MAX_LINES + 50_000);
+        assert!(run(p.clone(), &body).is_empty());
+        // Non-JSON lines mixed into a JSON Lines body do not use up the cap.
+        let mut body = "{\"model\":\"m\"}\n".repeat(MAX_LINES);
+        body.push_str("trailer line\n");
+        assert!(run(p, &body).is_empty());
+    }
+
+    #[test]
+    fn many_open_brackets_in_non_json_are_not_too_deep() {
+        let p = json!({"max": {"max_tokens": 4096}, "deny": ["logit_bias"]});
+        let body = format!("some text\n{}\n", "[".repeat(130));
+        assert!(run(p.clone(), &body).is_empty());
+        assert!(run(p.clone(), &"{".repeat(300)).is_empty());
+        // Balanced but too deep is still unscreenable valid JSON.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!(run(p, &deep), ["over-max", "denied-param"]);
+        assert!(balanced(br#"{"a":"]}{[","b":[[{}]]}"#));
+        assert!(!balanced(b"[[]"));
+        assert!(!balanced(b"[]]"));
+        assert!(!balanced(b"[} "));
+        assert!(!balanced(b"[] x"));
     }
 
     #[test]
