@@ -41,10 +41,28 @@ impl Adapter for Anthropic {
 #[derive(Default)]
 struct Block {
     msg: Option<u32>,
+    /// For a block nested in a tool result's `content` list: its position there.
+    at: u32,
     ty: Vec<u8>,
     media_type: Vec<u8>,
     source_type: Vec<u8>,
     texts: Vec<(Field, JStr)>,
+    /// Blocks nested in this block's `content` list that carry their own source (`document`, `image`), in order.
+    nested: Vec<Block>,
+}
+
+impl Block {
+    /// The nested block at `content[n]`, opened on first sight (the walk visits positions in order).
+    fn nested_at(&mut self, n: u32) -> &mut Block {
+        if self.nested.last().is_none_or(|x| x.at != n) {
+            self.nested.push(Block {
+                at: n,
+                ..Block::default()
+            });
+        }
+        let last = self.nested.len() - 1;
+        &mut self.nested[last]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +138,23 @@ impl<'a> Visitor<'a> for Body<'a> {
                 | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
                     b.texts.push((Field::ToolResultText, s))
                 }
+                // A block nested in a tool result's content list with its own source (`document`, `image`).
+                [Key(b"content"), Index(n), Key(b"type")] => {
+                    b.nested_at(*n).ty = value(self.buf, s).into_owned()
+                }
+                [Key(b"content"), Index(n), Key(b"source"), Key(b"type")] => {
+                    b.nested_at(*n).source_type = value(self.buf, s).into_owned()
+                }
+                [Key(b"content"), Index(n), Key(b"source"), Key(b"media_type")] => {
+                    b.nested_at(*n).media_type = value(self.buf, s).into_owned()
+                }
+                [Key(b"content"), Index(n), Key(b"source"), Key(b"data")] => {
+                    b.nested_at(*n).texts.push((Field::Data, s))
+                }
+                [Key(b"content"), Index(n), Key(b"source"), Key(b"content")]
+                | [Key(b"content"), Index(n), Key(b"source"), Key(b"content"), Index(_), Key(b"text")] => {
+                    b.nested_at(*n).texts.push((Field::Text, s))
+                }
                 // `document` (and a `web_fetch_tool_result`'s fetched document) source.
                 [Key(b"source"), Key(b"type")]
                 | [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"type")] => {
@@ -173,6 +208,39 @@ fn push_data(out: &mut Parsed, buf: &[u8], b: &Block, s: JStr, kind: SpanKind, n
         push_single(out, buf, s, kind, new, false);
     } else {
         out.opaque_parts += 1;
+    }
+}
+
+/// A block whose `type` was never seen (a window cut before it, or keys written in another order, such as
+/// sorted): screen its strings as `kind` rather than drop them. Signed thinking stays signed.
+fn push_untyped(out: &mut Parsed, buf: &[u8], b: &Block, kind: SpanKind, new: bool) {
+    for &(f, s) in &b.texts {
+        match f {
+            Field::Thinking => push_single(out, buf, s, SpanKind::Reasoning, new, true),
+            Field::Data => push_data(out, buf, b, s, kind, new),
+            _ => push_single(out, buf, s, kind, new, false),
+        }
+    }
+    push_nested(out, buf, b, new);
+}
+
+/// The blocks nested in a tool result's content list: a document's text is a tool result; an image is opaque.
+fn push_nested(out: &mut Parsed, buf: &[u8], b: &Block, new: bool) {
+    for n in &b.nested {
+        match n.ty.as_slice() {
+            b"document" => {
+                for &(f, s) in &n.texts {
+                    match f {
+                        Field::Data => push_data(out, buf, n, s, SpanKind::ToolResult, new),
+                        Field::Text => push_single(out, buf, s, SpanKind::ToolResult, new, false),
+                        _ => {}
+                    }
+                }
+            }
+            b"image" => out.opaque_parts += 1,
+            b"" => push_untyped(out, buf, n, SpanKind::ToolResult, new),
+            _ => {}
+        }
     }
 }
 
@@ -262,6 +330,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                         push_single(out, buf, s, SpanKind::ToolResult, new, false);
                     }
                 }
+                push_nested(out, buf, b, new);
             }
             b"web_fetch_tool_result" => {
                 for &(f, s) in &b.texts {
@@ -280,6 +349,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                 }
             }
             b"image" | b"redacted_thinking" => out.opaque_parts += 1,
+            b"" => push_untyped(out, buf, b, role(b.msg), new),
             _ => {}
         }
         tag_msg(out, from, b.msg);

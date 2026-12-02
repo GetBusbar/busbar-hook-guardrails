@@ -52,7 +52,9 @@ struct Req<'b> {
 
 impl<'a> Visitor<'a> for Req<'a> {
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
-        if path_is(p, &["tools", "*", "function", "description"]) {
+        if path_is(p, &["tools", "*", "function", "description"])
+            || path_is(p, &["tools", "*", "custom", "description"])
+        {
             self.tool_desc.push(s);
             return;
         }
@@ -208,7 +210,7 @@ struct Ev<'j> {
     out: &'j mut Parsed,
     buf: &'j [u8],
     /// Tool-call streams opened in this parse, `(choice, key)`, closed when their choice finishes.
-    tools: &'j mut Vec<(u32, u64)>,
+    tools: &'j mut Vec<(u32, u128)>,
     choice: u32,
     tool: u32,
     finish: bool,
@@ -341,7 +343,7 @@ impl<'a> Visitor<'a> for Ev<'_> {
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
-    let mut tools: Vec<(u32, u64)> = Vec::new();
+    let mut tools: Vec<(u32, u128)> = Vec::new();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
         if data.starts_with(b"[DONE]") {

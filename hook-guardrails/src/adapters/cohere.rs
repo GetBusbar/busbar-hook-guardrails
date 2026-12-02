@@ -283,7 +283,7 @@ impl<'a> Visitor<'a> for Ev<'a> {
 }
 
 /// The tool plan's joined stream (one per message, no index).
-const PLAN_KEY: u64 = 2 << 40;
+const PLAN_KEY: u128 = key(2, 0, 0);
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();

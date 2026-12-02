@@ -256,7 +256,8 @@ fn anthropic_stream_index_after_delta_keys_the_right_block() {
     );
 }
 
-// F265/F266: the role lookup (now a binary search) still maps every message, including role-less ones.
+// F265/F266: behaviour guard only (not a red proof of the quadratic cost): the role lookup, now a binary search,
+// still maps every message, including role-less ones.
 #[test]
 fn role_lookup_maps_each_message() {
     let p = chat(

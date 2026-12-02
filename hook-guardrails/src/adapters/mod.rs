@@ -103,7 +103,7 @@ pub fn for_format(wire_format: &str) -> Option<&'static dyn Adapter> {
 /// Joins pieces that belong to one logical stream (deltas of one choice, one block) across events.
 #[derive(Default)]
 pub struct Joiner {
-    by_key: HashMap<u64, usize>,
+    by_key: HashMap<u128, usize>,
 }
 
 impl Joiner {
@@ -111,7 +111,7 @@ impl Joiner {
     pub fn get(
         &mut self,
         out: &mut Parsed,
-        key: u64,
+        key: u128,
         kind: SpanKind,
         new: bool,
         signed: bool,
@@ -123,7 +123,7 @@ impl Joiner {
     }
 
     /// Mark `key`'s stream closed.
-    pub fn close(&mut self, out: &mut Parsed, key: u64) {
+    pub fn close(&mut self, out: &mut Parsed, key: u128) {
         if let Some(&i) = self.by_key.get(&key) {
             out.streams[i].open = false;
         }
@@ -278,8 +278,9 @@ pub(crate) fn tag_msg(out: &mut Parsed, from: usize, msg: Option<u32>) {
     }
 }
 
-/// A key for a joined stream from small parts.
+/// A key for a joined stream from its parts (family, index, sub-index). Each part keeps all 32 bits, so two
+/// distinct wire indexes (a hostile `1048576` next to `0`) never share a stream.
 #[inline]
-pub fn key(a: u32, b: u32, c: u32) -> u64 {
-    ((a as u64) << 40) | ((b as u64 & 0xFFFFF) << 20) | (c as u64 & 0xFFFFF)
+pub const fn key(a: u32, b: u32, c: u32) -> u128 {
+    ((a as u128) << 64) | ((b as u128) << 32) | (c as u128)
 }
