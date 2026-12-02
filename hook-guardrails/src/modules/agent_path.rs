@@ -124,13 +124,75 @@ fn is_delim(b: u8) -> bool {
         )
 }
 
-/// Call `f(start, end)` for each candidate path token.
-fn for_each_token(text: &[u8], mut f: impl FnMut(usize, usize)) {
+/// The code point of the four hex digits at `i`.
+fn hex4(s: &[u8], i: usize) -> Option<u32> {
+    let h = s.get(i..i + 4)?;
+    h.iter()
+        .try_fold(0u32, |v, &c| Some(v * 16 + u32::from(hex(c)?)))
+}
+
+/// In JSON text, the length of the escape at `i` when it stands for a delimiter (`\n`, `\t`, `\"`, `\u0020`...),
+/// else 0.
+fn json_delim_len(text: &[u8], i: usize) -> usize {
+    if text[i] != b'\\' {
+        return 0;
+    }
+    match text.get(i + 1) {
+        Some(b'n' | b't' | b'r' | b'b' | b'f' | b'"') => 2,
+        Some(b'u') => match hex4(text, i + 2) {
+            Some(c) if c < 0x80 && is_delim(c as u8) => 6,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// In JSON text, the length of the escape at `i` (`\x` or `\uXXXX`), which stays inside the token.
+fn json_escape_len(text: &[u8], i: usize) -> usize {
+    if text.get(i + 1) == Some(&b'u') && hex4(text, i + 2).is_some() {
+        6
+    } else {
+        2
+    }
+}
+
+/// Decode the JSON escapes of a token (`\\`, `\/`, `\uXXXX`) into `out`.
+fn json_unescape(tok: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let mut i = 0;
+    while i < tok.len() {
+        if tok[i] != b'\\' || i + 1 >= tok.len() {
+            out.push(tok[i]);
+            i += 1;
+            continue;
+        }
+        if tok[i + 1] == b'u' {
+            if let Some(ch) = hex4(tok, i + 2).and_then(char::from_u32) {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                i += 6;
+                continue;
+            }
+        }
+        out.push(tok[i + 1]);
+        i += 2;
+    }
+}
+
+/// Call `f(start, end)` for each candidate path token. In JSON text (`json`), escapes that stand for white
+/// space or a quote end a token, and other escapes are kept whole inside it.
+fn for_each_token(text: &[u8], json: bool, mut f: impl FnMut(usize, usize)) {
     let n = text.len();
     let mut i = 0;
     while i < n {
-        while i < n && (is_delim(text[i]) || text[i] == b':') {
-            i += 1;
+        while i < n {
+            if is_delim(text[i]) || text[i] == b':' {
+                i += 1;
+            } else if json && json_delim_len(text, i) > 0 {
+                i += json_delim_len(text, i);
+            } else {
+                break;
+            }
         }
         let start = i;
         while i < n {
@@ -142,11 +204,15 @@ fn for_each_token(text: &[u8], mut f: impl FnMut(usize, usize)) {
                 if !drive {
                     break;
                 }
-            } else if is_delim(b) {
+            } else if is_delim(b) || (json && json_delim_len(text, i) > 0) {
                 break;
+            } else if json && b == b'\\' {
+                i += json_escape_len(text, i);
+                continue;
             }
             i += 1;
         }
+        i = i.min(n);
         let mut end = i;
         // Trailing sentence punctuation is not part of the path.
         while end > start + 1 {
@@ -230,7 +296,8 @@ fn decode(tok: &[u8], buf: &mut Vec<u8>, tmp: &mut Vec<u8>) {
 }
 
 /// Normalise a decoded path: lowercase, `\` to `/`, drop `.` and empty segments, resolve `..` (clamped at the
-/// root of absolute and `~` paths; kept and flagged as an escape in relative ones).
+/// root of absolute paths; kept and flagged as an escape past the start of a relative path or past `~`, whose
+/// parent is outside the home directory).
 fn resolve(raw: &[u8]) -> Resolved {
     let b: Vec<u8> = raw
         .iter()
@@ -267,7 +334,7 @@ fn resolve(raw: &[u8]) -> Resolved {
             let can_pop = matches!(segs.last(), Some(l) if l.as_slice() != b"..");
             if can_pop {
                 segs.pop();
-            } else if !(absolute || home) {
+            } else if !absolute {
                 escapes = true;
                 segs.push(b"..".to_vec());
             }
@@ -342,14 +409,32 @@ fn is_sensitive(r: &Resolved) -> bool {
 
 impl ModuleInstance for AgentPath {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        self.scan_text(text, out);
+    }
+}
+
+impl AgentPath {
+    fn scan_text(&self, text: &[u8], out: &mut Vec<ModFinding>) {
         let mut buf = Vec::new();
         let mut tmp = Vec::new();
+        let mut jbuf = Vec::new();
         let mut count = 0usize;
-        for_each_token(text, |start, end| {
+        // Tool-call arguments as JSON: their string values carry JSON escapes.
+        let json = text
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|&b| b == b'{' || b == b'[');
+        for_each_token(text, json, |start, end| {
             if count >= MAX_FINDINGS {
                 return;
             }
-            decode(&text[start..end], &mut buf, &mut tmp);
+            let tok = &text[start..end];
+            if json && tok.contains(&b'\\') {
+                json_unescape(tok, &mut jbuf);
+                decode(&jbuf, &mut buf, &mut tmp);
+            } else {
+                decode(tok, &mut buf, &mut tmp);
+            }
             let r = resolve(&buf);
             let mut push = |variant: &str, confidence: f32| {
                 out.push(ModFinding {
@@ -368,12 +453,18 @@ impl ModuleInstance for AgentPath {
                 push("sensitive", 0.95);
             }
             if let Some(roots) = &self.roots {
-                let unc_or_url = buf.starts_with(b"//") && buf.get(2) != Some(&b'/');
+                // `//host/path` right after a scheme's `:` is a URL authority, not a path. Elsewhere `//etc/x`
+                // is an absolute path.
+                let url = start > 0
+                    && text[start - 1] == b':'
+                    && buf.starts_with(b"//")
+                    && buf.get(2) != Some(&b'/');
                 if (r.absolute || r.home)
                     && !r.segs.is_empty()
-                    && !unc_or_url
+                    && !url
                     && !roots.iter().any(|root| {
-                        root.drive == r.drive
+                        !r.escapes
+                            && root.drive == r.drive
                             && root.home == r.home
                             && r.segs.starts_with(&root.segs)
                     })
@@ -420,5 +511,83 @@ mod tests {
         )));
         assert!(!is_sensitive(&resolve(b".env.example")));
         assert!(!is_sensitive(&resolve(b"/etc/hosts")));
+    }
+
+    fn module(roots: Option<&[&str]>) -> AgentPath {
+        AgentPath {
+            roots: roots.map(|rs| {
+                rs.iter()
+                    .map(|s| {
+                        let r = resolve(s.as_bytes());
+                        Root {
+                            drive: r.drive,
+                            home: r.home,
+                            segs: r.segs,
+                        }
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// (variant, matched text) of every finding, sorted.
+    fn found(m: &AgentPath, text: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        m.scan_text(text.as_bytes(), &mut out);
+        let mut v: Vec<(String, String)> = out
+            .iter()
+            .map(|f| (f.variant.clone(), text[f.start..f.end].to_owned()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn pair(v: &str, m: &str) -> (String, String) {
+        (v.to_owned(), m.to_owned())
+    }
+
+    #[test]
+    fn parent_of_home_escapes() {
+        assert!(resolve(b"~/../x").escapes);
+        let m = module(Some(&["~"]));
+        assert_eq!(
+            found(&m, "cat ~/../../etc/hosts"),
+            vec![
+                pair("outside-root", "~/../../etc/hosts"),
+                pair("traversal", "~/../../etc/hosts"),
+            ]
+        );
+        assert!(found(&m, "cat ~/notes/../todo.txt").is_empty());
+    }
+
+    #[test]
+    fn double_slash_is_a_path_unless_after_a_scheme() {
+        let m = module(Some(&["/workspace"]));
+        assert_eq!(
+            found(&m, "cat //home/other/notes.txt"),
+            vec![pair("outside-root", "//home/other/notes.txt")]
+        );
+        assert!(found(&m, "GET https://example.com/a/b").is_empty());
+    }
+
+    #[test]
+    fn json_escapes_in_arguments() {
+        let m = module(None);
+        assert_eq!(
+            found(&m, r#"{"path":"\n../../etc/cron.d/x"}"#),
+            vec![pair("traversal", "../../etc/cron.d/x")]
+        );
+        let tok = r"\u002e\u002e/\u002e\u002e/etc/shadow";
+        assert_eq!(
+            found(&m, &format!(r#"{{"p":"{tok}"}}"#)),
+            vec![pair("sensitive", tok), pair("traversal", tok)]
+        );
+        let tok = r"C:\\Windows\\System32\\config\\SAM";
+        assert_eq!(
+            found(&m, &format!(r#"{{"p":"{tok}"}}"#)),
+            vec![pair("sensitive", tok)]
+        );
+        let m = module(Some(&["/workspace"]));
+        assert!(found(&m, r#"{"cmd":"a;\n/workspace/run.sh"}"#).is_empty());
     }
 }

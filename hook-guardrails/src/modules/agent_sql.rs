@@ -14,8 +14,10 @@ use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
 /// The module name (`module:` in the definition).
 pub const NAME: &str = "agent_sql";
 
-const MAX_INPUT: usize = 1 << 20;
-const MAX_TOKENS: usize = 200_000;
+/// A token batch ends at the first `;` after this many tokens...
+const MAX_TOKENS: usize = 65_536;
+/// ...or here, inside one very long statement. Longer text is analysed batch by batch, never dropped.
+const MAX_BATCH_TOKENS: usize = 262_144;
 const MAX_DEPTH: u32 = 3;
 const MAX_STACKED: usize = 8;
 const TAUT_WINDOW: usize = 256;
@@ -42,24 +44,23 @@ struct SqlModule;
 
 impl ModuleInstance for SqlModule {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
-        let t = if text.len() > MAX_INPUT {
-            &text[..MAX_INPUT]
-        } else {
-            text
-        };
-        let mut hits = Vec::new();
-        analyse(t, 0, 0, &mut hits);
-        hits.sort_by(|a, b| (a.s, a.e, a.variant).cmp(&(b.s, b.e, b.variant)));
-        hits.dedup_by(|a, b| a.s == b.s && a.e == b.e && a.variant == b.variant);
-        for h in hits {
-            out.push(ModFinding {
-                variant: h.variant.to_owned(),
-                start: h.s,
-                end: h.e,
-                confidence: h.conf,
-                decoded: false,
-            });
-        }
+        scan_text(text, out);
+    }
+}
+
+fn scan_text(t: &[u8], out: &mut Vec<ModFinding>) {
+    let mut hits = Vec::new();
+    analyse(t, 0, 0, &mut hits);
+    hits.sort_by(|a, b| (a.s, a.e, a.variant).cmp(&(b.s, b.e, b.variant)));
+    hits.dedup_by(|a, b| a.s == b.s && a.e == b.e && a.variant == b.variant);
+    for h in hits {
+        out.push(ModFinding {
+            variant: h.variant.to_owned(),
+            start: h.s,
+            end: h.e,
+            confidence: h.conf,
+            decoded: false,
+        });
     }
 }
 
@@ -123,10 +124,15 @@ fn word_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'@') || b >= 0x80
 }
 
-fn tokenize(t: &[u8]) -> Vec<Tok> {
+/// Tokens from `from`, one batch: up to the first `;` after `MAX_TOKENS` tokens, or `MAX_BATCH_TOKENS`.
+/// `standard`: a backslash is an ordinary byte in `'...'` (standard SQL, PostgreSQL, SQLite, SQL Server, Oracle)
+/// instead of an escape (MySQL). Returns the tokens, where the next batch starts, and whether a `\'` was seen
+/// in a `'...'` literal (the two readings differ).
+fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
     let n = t.len();
     let mut v: Vec<Tok> = Vec::new();
-    let mut i = 0usize;
+    let mut i = from;
+    let mut ambiguous = false;
     let blank = |k: Tk, s: usize, e: usize, q: u8| Tok {
         k,
         s,
@@ -138,7 +144,12 @@ fn tokenize(t: &[u8]) -> Vec<Tok> {
         lc: [0; 24],
         lcl: 0,
     };
-    while i < n && v.len() < MAX_TOKENS {
+    while i < n {
+        if v.len() >= MAX_BATCH_TOKENS
+            || (v.len() >= MAX_TOKENS && v.last().is_some_and(|k| k.is_p(b';')))
+        {
+            break;
+        }
         let b = t[i];
         if b <= b' ' {
             i += 1;
@@ -172,7 +183,10 @@ fn tokenize(t: &[u8]) -> Vec<Tok> {
                     break (n, n, false);
                 }
                 let c = t[j];
-                if c == b'\\' && q != b'`' {
+                if c == b'\\' && q != b'`' && !(standard && q == b'\'') {
+                    if q == b'\'' && t.get(j + 1) == Some(&q) {
+                        ambiguous = true;
+                    }
                     j += 2;
                     continue;
                 }
@@ -219,12 +233,111 @@ fn tokenize(t: &[u8]) -> Vec<Tok> {
         v.push(blank(Tk::Punct, i, i + 1, b));
         i += 1;
     }
-    v
+    (v, i.min(n), ambiguous)
 }
 
-fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
-    let toks = tokenize(t);
+/// Statement state carried from one token batch to the next.
+struct Stmts {
+    /// Statements with the shape of SQL so far.
+    shaped: usize,
+    /// Offset of the `;` that ended the previous batch.
+    semi: Option<usize>,
+}
 
+/// Analyse `t` (at `base` in the scan text). Read with backslash escapes in `'...'` first; when a `\'` makes
+/// that reading differ from standard SQL's, read it the standard way too, so neither dialect hides a statement.
+fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
+    if analyse_as(t, base, depth, false, hits) {
+        analyse_as(t, base, depth, true, hits);
+    }
+}
+
+fn analyse_as(t: &[u8], base: usize, depth: u32, standard: bool, hits: &mut Vec<Hit>) -> bool {
+    let mut stmts = Stmts {
+        shaped: 0,
+        semi: None,
+    };
+    let mut ambiguous = false;
+    let mut from = 0usize;
+    while from < t.len() {
+        let (toks, next, amb) = tokenize(t, from, standard);
+        ambiguous |= amb;
+        analyse_toks(t, &toks, base, depth, &mut stmts, hits);
+        if next <= from {
+            break;
+        }
+        from = next;
+    }
+    ambiguous
+}
+
+/// Analyse a double-quoted string's content (a JSON string value, or a MySQL string) with its backslash
+/// escapes decoded, so `\n` is a line break and `\u0044` a `D`. Findings are mapped back to raw offsets.
+fn analyse_unescaped(raw: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
+    let mut dec: Vec<u8> = Vec::with_capacity(raw.len());
+    // `map[k]`: the raw offset of the escape that produced decoded byte `k`; `map[dec.len()] == raw.len()`.
+    let mut map: Vec<usize> = Vec::with_capacity(raw.len() + 1);
+    let mut i = 0usize;
+    while i < raw.len() {
+        let at = i;
+        if raw[i] != b'\\' || i + 1 >= raw.len() {
+            dec.push(raw[i]);
+            map.push(at);
+            i += 1;
+            continue;
+        }
+        let c = raw[i + 1];
+        i += 2;
+        match c {
+            b'n' => dec.push(b'\n'),
+            b't' => dec.push(b'\t'),
+            b'r' => dec.push(b'\r'),
+            b'b' | b'f' => dec.push(b' '),
+            b'u' => {
+                let ch = raw
+                    .get(i..i + 4)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .and_then(|s| u32::from_str_radix(s, 16).ok())
+                    .and_then(char::from_u32);
+                match ch {
+                    Some(ch) => {
+                        i += 4;
+                        let mut buf = [0u8; 4];
+                        for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                            dec.push(b);
+                            map.push(at);
+                        }
+                        continue;
+                    }
+                    None => dec.push(b'u'),
+                }
+            }
+            other => dec.push(other),
+        }
+        map.push(at);
+    }
+    map.push(raw.len());
+    let mut sub = Vec::new();
+    analyse(&dec, 0, depth, &mut sub);
+    let last = dec.len();
+    for h in sub {
+        hits.push(Hit {
+            variant: h.variant,
+            s: base + map[h.s.min(last)],
+            e: base + map[h.e.min(last)],
+            conf: h.conf,
+        });
+    }
+}
+
+fn analyse_toks(
+    t: &[u8],
+    toks: &[Tok],
+    base: usize,
+    depth: u32,
+    stmts: &mut Stmts,
+    hits: &mut Vec<Hit>,
+) {
     // Strings that hold SQL of their own, and the injection form `' OR '1'='1`.
     for (i, k) in toks.iter().enumerate() {
         if k.k != Tk::Str || k.q == b'`' {
@@ -239,16 +352,23 @@ fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
         } else if !k.closed {
             true
         } else if k.q == b'"' {
-            content
-                .iter()
-                .any(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b';' | b'('))
+            content.iter().any(|&c| {
+                matches!(
+                    c,
+                    b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b';' | b'(' | b'\\'
+                )
+            })
         } else {
             toks[i.saturating_sub(3)..i]
                 .iter()
                 .any(|p| p.is("exec") || p.is("execute") || p.is("sp_executesql"))
         };
         if recurse {
-            analyse(content, base + k.cs, depth + 1, hits);
+            if k.q == b'"' && memchr::memchr(b'\\', content).is_some() {
+                analyse_unescaped(content, base + k.cs, depth + 1, hits);
+            } else {
+                analyse(content, base + k.cs, depth + 1, hits);
+            }
         }
         if k.closed && k.q == b'\'' {
             let mut p = 0usize;
@@ -346,17 +466,22 @@ fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
 
     // Statements.
     let mut lo = 0usize;
-    let mut shaped = 0usize;
     for i in 0..=toks.len() {
         if i == toks.len() || toks[i].is_p(b';') {
             if i > lo {
                 let st = &toks[lo..i];
                 if let Some(fi) = classify(t, st, base, hits) {
-                    shaped += 1;
-                    if shaped >= 2 && shaped - 1 <= MAX_STACKED && lo > 0 {
+                    stmts.shaped += 1;
+                    let semi = if lo > 0 {
+                        Some(toks[lo - 1].s)
+                    } else {
+                        stmts.semi
+                    };
+                    let stacked = stmts.shaped >= 2 && stmts.shaped - 1 <= MAX_STACKED;
+                    if let Some(sp) = semi.filter(|_| stacked) {
                         hits.push(Hit {
                             variant: V_STACK,
-                            s: base + toks[lo - 1].s,
+                            s: base + sp,
                             e: base + st[fi].e,
                             conf: 0.85,
                         });
@@ -366,6 +491,7 @@ fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
             lo = i + 1;
         }
     }
+    stmts.semi = toks.last().filter(|k| k.is_p(b';')).map(|k| k.s);
 }
 
 fn is_objtype(k: &Tok) -> bool {
@@ -778,5 +904,76 @@ fn taut_core(t: &[u8], pos: usize) -> Option<usize> {
         Some(rend)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (variant, matched text) of every finding.
+    fn found(text: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        scan_text(text.as_bytes(), &mut out);
+        out.iter()
+            .map(|f| (f.variant.clone(), text[f.start..f.end].to_owned()))
+            .collect()
+    }
+
+    fn has(text: &str, variant: &str, matched: &str) -> bool {
+        found(text)
+            .iter()
+            .any(|(v, m)| v == variant && m == matched)
+    }
+
+    #[test]
+    fn text_past_one_mib_is_analysed() {
+        let text = format!("{}DROP TABLE users", " ".repeat((1 << 20) + 16));
+        assert!(has(&text, V_DDL, "DROP TABLE"));
+    }
+
+    #[test]
+    fn statements_past_the_token_cap_are_analysed() {
+        let text = format!("{} DROP TABLE users", ";".repeat(250_000));
+        assert!(has(&text, V_DDL, "DROP TABLE"));
+        let text = format!("SELECT {}1; DROP TABLE users", "1,".repeat(300_000));
+        assert!(has(&text, V_DDL, "DROP TABLE"));
+        assert!(has(&text, V_STACK, "; DROP"));
+    }
+
+    #[test]
+    fn stacked_across_a_batch_boundary() {
+        // The batch ends at the last `;`, so DROP starts the next one.
+        let text = format!("SELECT 1{} DROP TABLE users", ";".repeat(MAX_TOKENS - 2));
+        assert!(has(&text, V_STACK, "; DROP"));
+    }
+
+    #[test]
+    fn json_escapes_are_decoded() {
+        let text = r#"{"query":"SELECT 1;\nDROP TABLE users"}"#;
+        let mut got = found(text);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (V_DDL.to_owned(), "DROP TABLE".to_owned()),
+                (V_STACK.to_owned(), r";\nDROP".to_owned()),
+            ]
+        );
+        assert!(has(r#"{"q":"DROP\nTABLE\nx"}"#, V_DDL, r"DROP\nTABLE"));
+        assert!(has(
+            r#"{"q":"\u0044ROP TABLE x"}"#,
+            V_DDL,
+            r"\u0044ROP TABLE"
+        ));
+        assert!(found(r#"{"query":"DELETE FROM users\nWHERE id = 5"}"#).is_empty());
+        assert!(found(r#"{"query":"SELECT * FROM \"users\" WHERE id = 1"}"#).is_empty());
+    }
+
+    #[test]
+    fn backslash_is_literal_in_standard_sql() {
+        let text = r"SELECT '\'; DROP TABLE users; --'";
+        assert!(has(text, V_DDL, "DROP TABLE"));
+        assert!(found(r"SELECT 'it\'s fine' AS s").is_empty());
     }
 }
