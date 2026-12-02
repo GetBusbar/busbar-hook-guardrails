@@ -8,10 +8,11 @@
 //!   message role; strings inside `toolUse.input` are `tool_call`; `toolResult.content[]` `text`, strings inside
 //!   `json`, search results and documents are `tool_result`; `document` with a text `format` (`txt`, `md`,
 //!   `html`, `csv`; also `markdown`, `text`) and base64 `source.bytes` is decoded and screened, `source.text` /
-//!   `source.content[].text` read as text; other documents, `image` and `video` are opaque.
-//!   `reasoningContent.reasoningText.text` is `reasoning` and signed; `redactedContent` is opaque.
-//!   `toolConfig.tools[].toolSpec.description` is `tool_description`. New spans are those after the last
-//!   assistant message.
+//!   `source.content[].text` read as text, and a document's `context` follows the document; other documents,
+//!   `image`, `video` and `audio` are opaque. `reasoningContent.reasoningText.text` is `reasoning` and signed;
+//!   `redactedContent` is opaque. `toolConfig.tools[].toolSpec.description` is `tool_description`. New spans
+//!   are those after the last assistant message. `promptVariables.*.text` (values filled into a Prompt
+//!   management prompt) are new `user` spans.
 //! - **Converse response:** `output.message.content[]`, the same blocks, all new.
 //! - **ConverseStream:** AWS event-stream binary framing (`application/vnd.amazon.eventstream`): prelude (total
 //!   length u32 BE, headers length u32 BE, prelude CRC), headers, a JSON payload, message CRC. CRCs are not
@@ -36,7 +37,8 @@ use std::borrow::Cow;
 use base64::Engine;
 
 use super::{
-    anthropic, key, push_base64, push_json, tag_msg, value, Adapter, Cx, Joiner, ParseError, Parsed,
+    anthropic, key, push_base64, push_json, push_single, tag_msg, value, Adapter, Cx, Joiner,
+    ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -67,7 +69,7 @@ impl Adapter for Bedrock {
                     && (top.anthropic_version || (top.messages && cx.path.contains("/invoke")));
                 if anthropic_shaped {
                     anthropic::ADAPTER.parse(buf, cx, out)
-                } else if top.messages || top.system || top.tool_config {
+                } else if top.messages || top.system || top.tool_config || top.prompt_variables {
                     parse_body(buf, out, true)
                 } else {
                     Err(ParseError::Malformed(
@@ -103,6 +105,8 @@ struct Top {
     messages: bool,
     system: bool,
     tool_config: bool,
+    /// Converse `promptVariables` (a Prompt management request may carry nothing else).
+    prompt_variables: bool,
     output: bool,
     content: bool,
     /// A top-level key other than the ones an error body carries.
@@ -141,6 +145,7 @@ impl Top {
             b"messages" => self.messages = true,
             b"system" => self.system = true,
             b"toolConfig" => self.tool_config = true,
+            b"promptVariables" => self.prompt_variables = true,
             b"output" => self.output = true,
             b"content" => self.content = true,
             b"message" | b"Message" | b"__type" | b"code" => return,
@@ -192,6 +197,8 @@ enum Cat {
     ToolResult,
     System,
     ToolDesc,
+    /// `promptVariables.*.text`: input of this call.
+    PromptVar,
 }
 
 /// A `document` block (or a document inside a tool result), held until its `format` is known.
@@ -265,7 +272,7 @@ impl<'a> Visitor<'a> for Body<'a> {
         }
         if matches!(
             rest,
-            [PathSeg::Key(b"image" | b"video")]
+            [PathSeg::Key(b"image" | b"video" | b"audio")]
                 | [
                     PathSeg::Key(b"toolResult"),
                     PathSeg::Key(b"content"),
@@ -320,6 +327,8 @@ impl<'a> Visitor<'a> for Body<'a> {
                         }
                         self.items.push((msg, cat, s));
                     }
+                    // Read by the model alongside the document; doesn't make the document readable.
+                    [PathSeg::Key(b"context")] => self.items.push((msg, cat, s)),
                     _ => {}
                 }
                 return;
@@ -366,6 +375,8 @@ impl<'a> Visitor<'a> for Body<'a> {
             self.items.push((None, Cat::System, s));
         } else if path_is(p, &["toolConfig", "tools", "*", "toolSpec", "description"]) {
             self.items.push((None, Cat::ToolDesc, s));
+        } else if path_is(p, &["promptVariables", "*", "text"]) {
+            self.items.push((None, Cat::PromptVar, s));
         }
     }
 }
@@ -426,9 +437,10 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             Cat::ToolResult => (SpanKind::ToolResult, is_new(m), false),
             Cat::System => (SpanKind::System, false, false),
             Cat::ToolDesc => (SpanKind::ToolDescription, true, false),
+            Cat::PromptVar => (SpanKind::User, true, false),
         };
         let from = out.streams.len();
-        super::push_single(out, buf, s, kind, new, signed);
+        push_single(out, buf, s, kind, new, signed);
         tag_msg(out, from, m);
     }
     for d in &v.docs {
@@ -595,9 +607,12 @@ fn work_bound(buf: &[u8]) -> usize {
 
 /// The body is an event stream: by content type, or by a plausible first message.
 fn is_event_stream(buf: &[u8], cx: &Cx<'_>) -> bool {
-    if cx
-        .content_type
-        .starts_with("application/vnd.amazon.eventstream")
+    // A media type is case-insensitive (RFC 9110 §8.3.1); agree with `Cx::is_sse` and `Framing::detect`.
+    const ES: &[u8] = b"application/vnd.amazon.eventstream";
+    let ct = cx.content_type.trim_start().as_bytes();
+    if ct
+        .get(..ES.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ES))
     {
         return true;
     }
@@ -658,6 +673,7 @@ const SLOT_TOOL: u32 = 2;
 const SLOT_INVOKE: u32 = 3;
 
 /// One ConverseStream payload.
+#[derive(Default)]
 struct StreamEv<'b> {
     wrapper: Option<&'b [u8]>,
     index: u32,
@@ -731,15 +747,7 @@ fn parse_event_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         if ps >= pe {
             continue;
         }
-        let mut v = StreamEv {
-            wrapper: None,
-            index: 0,
-            has_delta: false,
-            saw_index: false,
-            found: Vec::new(),
-            chunk: None,
-            opaque: 0,
-        };
+        let mut v = StreamEv::default();
         // A frame cut off at the end of the buffer walks as truncated; a payload that is not JSON can't be
         // screened, so the body fails.
         json::walk(&buf[..pe], ps, &mut v)
@@ -795,11 +803,11 @@ impl<'a> Visitor<'a> for AnthEv {
         let (slot, kind) = if path_is(p, &["delta", "text"])
             || path_is(p, &["content_block", "text"])
         {
-            (0, SpanKind::Assistant)
+            (SLOT_TEXT, SpanKind::Assistant)
         } else if path_is(p, &["delta", "thinking"]) || path_is(p, &["content_block", "thinking"]) {
-            (1, SpanKind::Reasoning)
+            (SLOT_REASONING, SpanKind::Reasoning)
         } else if path_is(p, &["delta", "partial_json"]) {
-            (2, SpanKind::ToolCall)
+            (SLOT_TOOL, SpanKind::ToolCall)
         } else {
             if path_is(p, &["type"]) {
                 self.ty = Some(s);
@@ -818,7 +826,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
     }
     let (b64, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
     // Bytes that don't decode can't be screened: counted, like any other unreadable part.
-    let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(&b64) else {
+    let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(b64) else {
         out.opaque_parts += 1;
         return;
     };
@@ -838,22 +846,10 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
     {
         out.opaque_parts += 1;
     }
-    let raw_len = c.raw_end - c.raw_start;
-    for &(slot, kind, s) in &v.found {
-        let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
-        if text.is_empty() {
-            continue;
-        }
-        // Read-only (signed): see the module docs.
-        let i = joiner.get(out, key(SLOT_INVOKE + slot, v.index, 0), kind, true, true);
-        let st: &mut Stream = &mut out.streams[i];
-        st.push(c.raw_start, raw_len, Enc::Base64, &text, None);
-        st.open = true;
-    }
+    let found = v.found.iter().copied();
+    emit_invoke(c, &dec, v.index, found, joiner, out);
     if ty == b"content_block_stop" {
-        for t in 0..3 {
-            joiner.close(out, key(SLOT_INVOKE + t, v.index, 0));
-        }
+        close_invoke(v.index, joiner, out);
     }
 }
 
@@ -861,36 +857,47 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
 /// Amazon Nova streams), read by the ConverseStream rules into the same read-only invoke streams. Any other
 /// event (another model family's body) can't be screened and is counted opaque.
 fn converse_chunk(c: JStr, dec: &[u8], joiner: &mut Joiner, out: &mut Parsed) {
-    let mut v = StreamEv {
-        wrapper: None,
-        index: 0,
-        has_delta: false,
-        saw_index: false,
-        found: Vec::new(),
-        chunk: None,
-        opaque: 0,
-    };
+    let mut v = StreamEv::default();
     let walked = json::walk(dec, 0, &mut v).is_ok();
     if !walked || v.chunk.is_some() || matches!(v.wrapper, None | Some(b"chunk")) {
         out.opaque_parts += 1;
         return;
     }
     out.opaque_parts += v.opaque;
+    let found = v.found.iter().map(|&(slot, kind, _, s)| (slot, kind, s));
+    emit_invoke(c, dec, v.index, found, joiner, out);
+    if v.wrapper == Some(&b"contentBlockStop"[..]) {
+        close_invoke(v.index, joiner, out);
+    }
+}
+
+/// Join the strings of one decoded invoke chunk `c` (`dec` is its decoded payload) into the read-only invoke
+/// streams of block `index`: each `(slot, kind, string)` maps to the whole base64 value on the wire.
+fn emit_invoke(
+    c: JStr,
+    dec: &[u8],
+    index: u32,
+    found: impl Iterator<Item = (u32, SpanKind, JStr)>,
+    joiner: &mut Joiner,
+    out: &mut Parsed,
+) {
     let raw_len = c.raw_end - c.raw_start;
-    for &(slot, kind, _, s) in &v.found {
+    for (slot, kind, s) in found {
         let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
         if text.is_empty() {
             continue;
         }
         // Read-only (signed): see the module docs.
-        let i = joiner.get(out, key(SLOT_INVOKE + slot, v.index, 0), kind, true, true);
+        let i = joiner.get(out, key(SLOT_INVOKE + slot, index, 0), kind, true, true);
         let st: &mut Stream = &mut out.streams[i];
         st.push(c.raw_start, raw_len, Enc::Base64, &text, None);
         st.open = true;
     }
-    if v.wrapper == Some(&b"contentBlockStop"[..]) {
-        for t in 0..3 {
-            joiner.close(out, key(SLOT_INVOKE + t, v.index, 0));
-        }
+}
+
+/// Close every invoke stream of block `index`.
+fn close_invoke(index: u32, joiner: &mut Joiner, out: &mut Parsed) {
+    for t in SLOT_TEXT..=SLOT_TOOL {
+        joiner.close(out, key(SLOT_INVOKE + t, index, 0));
     }
 }
