@@ -278,6 +278,39 @@ pub(crate) fn tag_msg(out: &mut Parsed, from: usize, msg: Option<u32>) {
     }
 }
 
+/// Walk one JSON value at `b[start..]` and require only whitespace after it. A value cut off by the end of `b`
+/// is fine (a window can end inside it); a second value after the first is not: `json::walk` stops at the
+/// first, so the rest would go out unscreened.
+pub(crate) fn walk_one<'a, V: json::Visitor<'a>>(
+    b: &'a [u8],
+    start: usize,
+    v: &mut V,
+) -> Result<(), json::Malformed> {
+    match json::walk(b, start, v)? {
+        json::End::Truncated => Ok(()),
+        json::End::Complete(end) => {
+            match b[end..]
+                .iter()
+                .position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                None => Ok(()),
+                Some(off) => Err(json::Malformed(end + off)),
+            }
+        }
+    }
+}
+
+/// A JSON number used as a stream index (`choices[].index`, a block `index`), read as a JavaScript or Python
+/// client keys it: `1`, `1.0` and `1e0` are the same index. `None` unless it is a whole number in `u32` range.
+pub(crate) fn index_num(raw: &[u8]) -> Option<u32> {
+    let s = std::str::from_utf8(raw).ok()?;
+    if let Ok(n) = s.parse::<u32>() {
+        return Some(n);
+    }
+    let f: f64 = s.parse().ok()?;
+    (f.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&f)).then_some(f as u32)
+}
+
 /// A key for a joined stream from its parts (family, index, sub-index). Each part keeps all 32 bits, so two
 /// distinct wire indexes (a hostile `1048576` next to `0`) never share a stream.
 #[inline]

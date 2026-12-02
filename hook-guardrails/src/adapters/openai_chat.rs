@@ -4,12 +4,13 @@
 //! OpenAI Chat Completions (and the many OpenAI-compatible APIs): request, response and SSE stream.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    key, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx, Joiner, ParseError,
-    Parsed,
+    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, Adapter, Cx,
+    Joiner, ParseError, Parsed,
 };
-use crate::json::{self, index_at, path_is, JStr, PathSeg, Visitor};
+use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -52,8 +53,14 @@ struct Req<'b> {
 
 impl<'a> Visitor<'a> for Req<'a> {
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        // A tool's description, the legacy `functions[]` one, and every `description` inside its parameter
+        // schema: the model reads all of them as instructions.
         if path_is(p, &["tools", "*", "function", "description"])
             || path_is(p, &["tools", "*", "custom", "description"])
+            || path_is(p, &["functions", "*", "description"])
+            || ((path_starts(p, &["tools", "*", "function", "parameters"])
+                || path_starts(p, &["functions", "*", "parameters"]))
+                && matches!(p.last(), Some(PathSeg::Key(b"description"))))
         {
             self.tool_desc.push(s);
             return;
@@ -68,10 +75,13 @@ impl<'a> Visitor<'a> for Req<'a> {
             self.roles.push((i, value(self.buf, s)));
         } else if path_is(p, &["messages", "*", "content"])
             || path_is(p, &["messages", "*", "content", "*", "text"])
+            || path_is(p, &["messages", "*", "content", "*", "refusal"])
             || path_is(p, &["messages", "*", "refusal"])
         {
             self.pending.push((i, Which::Content, s));
-        } else if path_is(p, &["messages", "*", "reasoning_content"]) {
+        } else if path_is(p, &["messages", "*", "reasoning_content"])
+            || path_is(p, &["messages", "*", "reasoning"])
+        {
             self.pending.push((i, Which::Reasoning, s));
         } else if path_is(
             p,
@@ -81,8 +91,10 @@ impl<'a> Visitor<'a> for Req<'a> {
         {
             self.pending.push((i, Which::ToolArgs, s));
         } else if path_is(p, &["messages", "*", "content", "*", "type"]) {
+            // Every part that is not text (`image_url`, `input_audio`, `file`, and extension types such as
+            // `video_url`) is unscreened: count it.
             let t = value(self.buf, s);
-            if matches!(&t[..], b"image_url" | b"input_audio" | b"file") {
+            if !matches!(&t[..], b"text" | b"refusal") {
                 self.opaque += 1;
             }
         }
@@ -115,7 +127,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         logprobs: false,
         opaque: 0,
     };
-    json::walk(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat request"))?;
+    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat request"))?;
     let last_assistant = v
         .roles
         .iter()
@@ -123,12 +135,14 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         .map(|(m, _)| *m)
         .max();
     for &(i, which, s) in &v.pending {
-        let new = last_assistant.is_none_or(|a| i > a);
         let kind = match which {
             Which::Content => role_kind(role_of(&v.roles, i)),
             Which::Reasoning => SpanKind::Reasoning,
             Which::ToolArgs => SpanKind::ToolCall,
         };
+        // The caller's system/developer prompt is history wherever it sits (GUARDRAILS §11a O12), as in the
+        // Anthropic, Gemini and Bedrock adapters.
+        let new = kind != SpanKind::System && last_assistant.is_none_or(|a| i > a);
         let from = out.streams.len();
         push_single(out, buf, s, kind, new, false);
         tag_msg(out, from, Some(i));
@@ -151,7 +165,11 @@ impl<'a> Visitor<'a> for Resp {
             || path_is(p, &["choices", "*", "message", "refusal"])
         {
             SpanKind::Assistant
-        } else if path_is(p, &["choices", "*", "message", "reasoning_content"]) {
+        } else if path_is(p, &["choices", "*", "message", "audio", "transcript"]) {
+            SpanKind::Transcript
+        } else if path_is(p, &["choices", "*", "message", "reasoning_content"])
+            || path_is(p, &["choices", "*", "message", "reasoning"])
+        {
             SpanKind::Reasoning
         } else if path_is(
             p,
@@ -189,7 +207,7 @@ impl<'a> Visitor<'a> for Resp {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp { found: Vec::new() };
-    json::walk(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))?;
+    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))?;
     for &(kind, s) in &v.found {
         push_single(out, buf, s, kind, true, false);
     }
@@ -202,6 +220,7 @@ const K_REFUSAL: u32 = 1;
 const K_REASONING: u32 = 2;
 const K_TOOL: u32 = 3;
 const K_FUNCTION: u32 = 4;
+const K_AUDIO: u32 = 5;
 
 /// One SSE event. A choice's strings are keyed when its object closes (or the event ends), so a `choices[].index`
 /// or `tool_calls[].index` member that follows `delta` still applies (JSON member order is not significant).
@@ -209,8 +228,9 @@ struct Ev<'j> {
     joiner: &'j mut Joiner,
     out: &'j mut Parsed,
     buf: &'j [u8],
-    /// Tool-call streams opened in this parse, `(choice, key)`, closed when their choice finishes.
-    tools: &'j mut Vec<(u32, u128)>,
+    /// Tool-call streams opened in this parse, by choice, closed when their choice finishes. A map, not a
+    /// list: the number of distinct tool indexes is the wire's to choose.
+    tools: &'j mut HashMap<u32, HashSet<u128>>,
     choice: u32,
     tool: u32,
     finish: bool,
@@ -236,10 +256,11 @@ impl Ev<'_> {
             let kind = match fam {
                 K_CONTENT | K_REFUSAL => SpanKind::Assistant,
                 K_REASONING => SpanKind::Reasoning,
+                K_AUDIO => SpanKind::Transcript,
                 _ => SpanKind::ToolCall,
             };
-            if fam == K_TOOL && !self.tools.contains(&(c, k)) {
-                self.tools.push((c, k));
+            if fam == K_TOOL {
+                self.tools.entry(c).or_default().insert(k);
             }
             let i = self.joiner.get(self.out, k, kind, true, false);
             let st: &mut Stream = &mut self.out.streams[i];
@@ -247,16 +268,12 @@ impl Ev<'_> {
             st.open = true;
         }
         if std::mem::take(&mut self.finish) {
-            for fam in [K_CONTENT, K_REFUSAL, K_REASONING, K_FUNCTION] {
+            for fam in [K_CONTENT, K_REFUSAL, K_REASONING, K_FUNCTION, K_AUDIO] {
                 self.joiner.close(self.out, key(fam, c, 0));
             }
-            let mut j = 0;
-            while j < self.tools.len() {
-                if self.tools[j].0 == c {
-                    let k = self.tools.swap_remove(j).1;
+            if let Some(keys) = self.tools.remove(&c) {
+                for k in keys {
                     self.joiner.close(self.out, k);
-                } else {
-                    j += 1;
                 }
             }
         }
@@ -284,17 +301,12 @@ impl<'a> Visitor<'a> for Ev<'_> {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
-        let n = || {
-            std::str::from_utf8(raw)
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-        };
         if path_is(p, &["choices", "*", "index"]) {
-            if let Some(n) = n() {
+            if let Some(n) = index_num(raw) {
                 self.choice = n;
             }
         } else if path_is(p, &["choices", "*", "delta", "tool_calls", "*", "index"]) {
-            if let Some(n) = n() {
+            if let Some(n) = index_num(raw) {
                 self.tool = n;
             }
         }
@@ -309,6 +321,8 @@ impl<'a> Visitor<'a> for Ev<'_> {
             || path_is(p, &["choices", "*", "delta", "reasoning"])
         {
             self.pending.push((K_REASONING, 0, s));
+        } else if path_is(p, &["choices", "*", "delta", "audio", "transcript"]) {
+            self.pending.push((K_AUDIO, 0, s));
         } else if path_is(
             p,
             &[
@@ -343,7 +357,7 @@ impl<'a> Visitor<'a> for Ev<'_> {
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
-    let mut tools: Vec<(u32, u128)> = Vec::new();
+    let mut tools: HashMap<u32, HashSet<u128>> = HashMap::new();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
         if data.starts_with(b"[DONE]") {
@@ -361,8 +375,8 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             tool_pending: Vec::new(),
         };
         // Walk within the full buffer so offsets are absolute. An event that is not JSON (or carries several
-        // `data:` lines) can't be screened: fail rather than pass it.
-        if json::walk(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
+        // `data:` lines, or a second document after the first) can't be screened: fail rather than pass it.
+        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
             return Err(ParseError::Malformed("openai_chat stream event"));
         }
         // A truncated event never closed its choice.
