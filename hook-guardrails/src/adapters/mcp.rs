@@ -312,6 +312,7 @@ impl<'b> Msg<'b, '_> {
     fn flush(&mut self) {
         let answers = std::mem::take(&mut self.answers);
         for a in &answers {
+            work(1);
             if self.accepted.contains(&a.entry) {
                 // An elicitation answer: every value the user typed or chose.
                 self.push(a.s, SpanKind::User);
@@ -321,6 +322,7 @@ impl<'b> Msg<'b, '_> {
         }
         let blobs = std::mem::take(&mut self.blobs);
         for &(owner, s) in &blobs {
+            work(1);
             if !self.text_owners.contains(&owner) {
                 self.out.opaque_parts += 1;
                 continue;
@@ -377,5 +379,111 @@ impl<'b> Visitor<'b> for Msg<'b, '_> {
             }
             _ => {}
         }
+    }
+}
+
+/// Lookups done so far on this thread (tests only), so a test can bound the work without a clock.
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(test)]
+fn work(n: u64) {
+    WORK.with(|w| w.set(w.get() + n));
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(not(test))]
+#[inline(always)]
+fn work(_: u64) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parse's result and the lookups it counted.
+    fn measured(buf: &[u8], direction: Direction) -> (Parsed, u64) {
+        let cx = Cx {
+            direction,
+            path: "/mcp",
+            content_type: "application/json",
+            prefix_len: 0,
+            continued: false,
+            is_final: true,
+        };
+        WORK.with(|w| w.set(0));
+        let mut out = Parsed::default();
+        ADAPTER.parse(buf, &cx, &mut out).expect("parse");
+        (out, WORK.with(|w| w.get()))
+    }
+
+    fn texts(p: &Parsed) -> Vec<(SpanKind, Vec<u8>)> {
+        p.streams.iter().map(|s| (s.kind, s.text.clone())).collect()
+    }
+
+    #[test]
+    fn elicitation_answers_one_lookup_per_string() {
+        // F271 (deterministic): one hashed accepted-answer lookup per answer string, however many answers.
+        const N: usize = 2000;
+        let mut body = String::from(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"t\",\"inputResponses\":{",
+        );
+        for i in 0..N {
+            if i > 0 {
+                body.push(',');
+            }
+            let v = if i % 500 == 0 {
+                format!("e{i}")
+            } else {
+                String::new()
+            };
+            body.push_str(&format!(
+                "\"k{i:05}\":{{\"content\":{{\"v\":\"{v}\"}},\"action\":\"accept\"}}"
+            ));
+        }
+        // A sampling answer: only the block's text, not its `type`.
+        body.push_str(
+            ",\"s\":{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"sampled\"}}}}}",
+        );
+        let (p, w) = measured(body.as_bytes(), Direction::Send);
+        // N elicitation strings plus the sampling block's `type` and `text`.
+        assert_eq!(w, N as u64 + 2, "work {w}");
+        let t = texts(&p);
+        assert_eq!(t.len(), N / 500 + 1);
+        assert!(t.contains(&(SpanKind::User, b"e0".to_vec())));
+        assert!(t.contains(&(SpanKind::User, b"e1500".to_vec())));
+        assert!(t.contains(&(SpanKind::User, b"sampled".to_vec())));
+    }
+
+    #[test]
+    fn blob_media_types_one_lookup_per_blob() {
+        // F320 (deterministic): one hashed media-type lookup per blob, however many blobs share the message.
+        const N: usize = 2000;
+        let mut body = String::from("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"contents\":[");
+        for i in 0..N {
+            if i > 0 {
+                body.push(',');
+            }
+            // `dGV4dA==` is "text".
+            let mime = if i % 500 == 0 {
+                "text/plain"
+            } else {
+                "image/png"
+            };
+            body.push_str(&format!(
+                "{{\"uri\":\"f{i}\",\"blob\":\"dGV4dA==\",\"mimeType\":\"{mime}\"}}"
+            ));
+        }
+        body.push_str("]}}");
+        let (p, w) = measured(body.as_bytes(), Direction::Output);
+        assert_eq!(w, N as u64, "work {w}");
+        assert_eq!(p.streams.len(), N / 500);
+        assert!(p
+            .streams
+            .iter()
+            .all(|s| s.kind == SpanKind::ToolResult && s.text == b"text"));
+        assert_eq!(p.opaque_parts as usize, N - N / 500);
     }
 }

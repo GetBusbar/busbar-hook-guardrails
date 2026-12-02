@@ -8,7 +8,10 @@
 //!   artifacts carry `index`, `append` and `lastChunk` themselves.
 //! - **v0.2/v0.3** (`message/send`, `message/stream`, `tasks/resubscribe`): parts carry `kind`; file parts are
 //!   `{file: {bytes | uri, mimeType}}`; artifact updates carry `append`/`lastChunk` beside `artifact.artifactId`;
-//!   a status update with `final: true` ends the stream.
+//!   a status update with `final: true` ends the stream. The v0.3 HTTP+JSON binding may send the protobuf JSON
+//!   mapping of `a2a.proto` instead: a message's parts are `content[]` and a file part is
+//!   `{file: {fileWithBytes | fileWithUri, mimeType}}` (protobuf parsers also take `file_with_bytes`,
+//!   `file_with_uri`, `mime_type`); both spellings are read.
 //! - **v1.0** (`SendMessage`, `SendStreamingMessage`, `SubscribeToTask`): no discriminator (a part is `text`,
 //!   `raw` + `mediaType`, `url` or `data`); roles are `ROLE_USER`/`ROLE_AGENT`; results are wrapped as
 //!   `{task}`, `{message}`, `{statusUpdate}` or `{artifactUpdate}`.
@@ -160,6 +163,7 @@ impl<'b> Doc<'b> {
         if matches!(key.2, Slot::Artifacts | Slot::ArtifactUpdate) {
             return SpanKind::AgentMessage;
         }
+        work(1);
         let role = self.holders.get(&key).map(|r| &r[..]);
         match role {
             Some(b"user" | b"ROLE_USER") => SpanKind::User,
@@ -241,19 +245,20 @@ impl<'b> Visitor<'b> for Doc<'b> {
             [PathSeg::Key(b"artifactId")] if slot == Slot::ArtifactUpdate => {
                 self.artifact_id = Some(json::str_value(buf, s));
             }
-            [PathSeg::Key(b"parts"), PathSeg::Index(j), tail @ ..] => {
+            // `content[]`: a v0.3 protobuf-JSON message's parts.
+            [PathSeg::Key(b"parts" | b"content"), PathSeg::Index(j), tail @ ..] => {
                 let part = self.part(key, *j);
                 match tail {
                     [PathSeg::Key(b"kind" | b"type")] => part.disc.push(value(buf, s)),
                     [PathSeg::Key(b"text")] => part.text.push(s),
                     [PathSeg::Key(b"data"), ..] => part.data.push(s),
-                    [PathSeg::Key(b"file"), PathSeg::Key(b"bytes")]
+                    [PathSeg::Key(b"file"), PathSeg::Key(b"bytes" | b"fileWithBytes" | b"file_with_bytes")]
                     | [PathSeg::Key(b"raw" | b"bytes")] => part.bytes.push(s),
-                    [PathSeg::Key(b"file"), PathSeg::Key(b"mimeType" | b"mediaType")]
+                    [PathSeg::Key(b"file"), PathSeg::Key(b"mimeType" | b"mediaType" | b"mime_type")]
                     | [PathSeg::Key(b"mimeType" | b"mediaType")] => {
                         part.text_media |= is_text_media(&value(buf, s))
                     }
-                    [PathSeg::Key(b"file"), PathSeg::Key(b"uri" | b"url")]
+                    [PathSeg::Key(b"file"), PathSeg::Key(b"uri" | b"url" | b"fileWithUri" | b"file_with_uri")]
                     | [PathSeg::Key(b"url" | b"uri")] => part.uri = true,
                     _ => {}
                 }
@@ -290,6 +295,9 @@ impl<'b> Visitor<'b> for Doc<'b> {
 #[derive(Default)]
 struct ArtJoin {
     by_id: HashMap<Vec<u8>, usize>,
+    /// Every stream opened since the last `final: true` (each time it went from closed to open; some may have
+    /// closed since). A `final` closes these only, so repeated `final` events don't each walk every artifact.
+    opened: Vec<usize>,
 }
 
 impl ArtJoin {
@@ -300,6 +308,7 @@ impl ArtJoin {
                 .push(Stream::new(SpanKind::AgentMessage, true, false));
             out.streams.len() - 1
         };
+        work(1);
         match self.by_id.get_mut(id) {
             Some(i) if append => *i,
             Some(i) => {
@@ -316,12 +325,42 @@ impl ArtJoin {
         }
     }
 
-    fn close_all(&self, out: &mut Parsed) {
-        for &i in self.by_id.values() {
+    /// Set stream `i` open or closed, remembering it when it opens.
+    fn set_open(&mut self, out: &mut Parsed, i: usize, open: bool) {
+        let st = &mut out.streams[i];
+        if open && !st.open {
+            self.opened.push(i);
+        }
+        st.open = open;
+    }
+
+    /// Close every artifact stream (a `final: true` status update). Only streams opened since the last call
+    /// can be open, so the work is one step per opening, not per artifact per `final`.
+    fn close_all(&mut self, out: &mut Parsed) {
+        for i in self.opened.drain(..) {
+            work(1);
             out.streams[i].open = false;
         }
     }
 }
+
+/// Lookups and stream closes done so far on this thread (tests only), so a test can bound the work without a
+/// clock.
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(test)]
+fn work(n: u64) {
+    WORK.with(|w| w.set(w.get() + n));
+}
+
+/// Count `n` units of work (tests only).
+#[cfg(not(test))]
+#[inline(always)]
+fn work(_: u64) {}
 
 /// Turn a read document into streams. `arts` joins artifact-update text (streams only).
 fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin>) {
@@ -339,9 +378,8 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
                     (Slot::ArtifactUpdate, Some(j)) => {
                         let i = j.stream(out, &ident, append);
                         append = true;
-                        let st = &mut out.streams[i];
-                        st.open = !d.last_chunk;
-                        push_json(st, buf, s);
+                        j.set_open(out, i, !d.last_chunk);
+                        push_json(&mut out.streams[i], buf, s);
                     }
                     _ => push_single(out, buf, s, kind, new, false),
                 }
@@ -394,4 +432,126 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(buf: &[u8], direction: Direction, content_type: &str) -> Parsed {
+        let cx = Cx {
+            direction,
+            path: "/a2a",
+            content_type,
+            prefix_len: 0,
+            continued: false,
+            is_final: true,
+        };
+        let mut out = Parsed::default();
+        ADAPTER.parse(buf, &cx, &mut out).expect("parse");
+        out
+    }
+
+    /// The parse's result and the work it counted.
+    fn measured(buf: &[u8], direction: Direction, content_type: &str) -> (Parsed, u64) {
+        WORK.with(|w| w.set(0));
+        let out = parse(buf, direction, content_type);
+        (out, WORK.with(|w| w.get()))
+    }
+
+    fn artifact(id: usize, text: &str, append: bool) -> String {
+        format!(
+            "data: {{\"result\":{{\"artifact\":{{\"artifactId\":\"a{id}\",\"parts\":[{{\"text\":\"{text}\"}}]}},\"append\":{append}}}}}\n\n"
+        )
+    }
+
+    const FINAL: &str = "data: {\"result\":{\"kind\":\"status-update\",\"status\":{\"state\":\"working\"},\"final\":true}}\n\n";
+
+    #[test]
+    fn repeated_final_closes_each_stream_once() {
+        // R156: every `final: true` walked every artifact joined so far (N x M). Now a `final` closes only what
+        // opened since the last one: one id lookup per artifact chunk and one close per opening.
+        const N: usize = 200;
+        const M: usize = 200;
+        let mut body = String::new();
+        for i in 0..N {
+            body.push_str(&artifact(i, "x", false));
+        }
+        for _ in 0..M {
+            body.push_str(FINAL);
+        }
+        let (out, w) = measured(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), N);
+        assert!(out.streams.iter().all(|s| !s.open));
+        assert_eq!(w, 2 * N as u64, "work {w}");
+
+        // An `append` after a `final` still joins its artifact and reopens it; the next `final` closes it.
+        let mut body = String::new();
+        body.push_str(&artifact(1, "AKIA", false));
+        body.push_str(FINAL);
+        body.push_str(&artifact(1, "1234", true));
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"AKIA1234");
+        assert!(out.streams[0].open);
+        body.push_str(FINAL);
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(!out.streams[0].open);
+    }
+
+    #[test]
+    fn artifact_join_one_lookup_per_chunk() {
+        // F319 (deterministic): one artifact-id lookup per chunk, however many artifacts.
+        const N: usize = 2000;
+        let mut body = String::new();
+        for i in 0..N {
+            body.push_str(&artifact(i, "", false));
+        }
+        body.push_str(&artifact(7, "tail", true));
+        let (out, w) = measured(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), N);
+        assert_eq!(out.streams[7].text, b"tail");
+        assert!(out.streams.iter().all(|s| s.open));
+        assert_eq!(w, N as u64 + 1, "work {w}");
+    }
+
+    #[test]
+    fn history_roles_one_lookup_per_part() {
+        // F270/F318/F356 (deterministic): one role lookup per part, with the role before or after the parts.
+        const N: usize = 2000;
+        let mut body =
+            String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"task\",\"id\":\"t\",\"history\":[");
+        for i in 0..N {
+            if i > 0 {
+                body.push(',');
+            }
+            let text = if i % 500 < 2 {
+                format!("h{i}")
+            } else {
+                String::new()
+            };
+            if i % 2 == 0 {
+                body.push_str(&format!(
+                    "{{\"role\":\"user\",\"parts\":[{{\"kind\":\"text\",\"text\":\"{text}\"}}]}}"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "{{\"parts\":[{{\"kind\":\"text\",\"text\":\"{text}\"}}],\"role\":\"agent\"}}"
+                ));
+            }
+        }
+        body.push_str("]}}");
+        let (out, w) = measured(body.as_bytes(), Direction::Output, "application/json");
+        assert_eq!(w, N as u64, "work {w}");
+        let t: Vec<(SpanKind, bool, Vec<u8>)> = out
+            .streams
+            .iter()
+            .map(|s| (s.kind, s.new, s.text.clone()))
+            .collect();
+        assert_eq!(t.len(), 2 * N / 500);
+        assert!(t.contains(&(SpanKind::User, false, b"h0".to_vec())));
+        assert!(t.contains(&(SpanKind::AgentMessage, false, b"h1".to_vec())));
+        assert!(t.contains(&(SpanKind::User, false, b"h1500".to_vec())));
+        assert!(t.contains(&(SpanKind::AgentMessage, false, b"h1501".to_vec())));
+    }
 }
