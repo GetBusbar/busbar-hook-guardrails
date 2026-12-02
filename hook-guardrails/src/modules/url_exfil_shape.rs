@@ -15,8 +15,6 @@ pub const NAME: &str = "url_exfil_shape";
 
 /// Longest URL examined, in bytes.
 const MAX_URL: usize = 4096;
-/// Most URLs examined per scan.
-const MAX_URLS: usize = 256;
 /// Most `allow_hosts` entries.
 const MAX_ALLOW: usize = 1024;
 /// Subdomain label length at which hex or high entropy is suspicious.
@@ -102,14 +100,10 @@ fn starts_with_ci(hay: &[u8], pat: &[u8]) -> bool {
     hay.len() >= pat.len() && hay[..pat.len()].eq_ignore_ascii_case(pat)
 }
 
-/// A byte that can be part of a URL in running text.
+/// A byte that can be part of a URL in running text. `'` and `)` are legal in a URL (RFC 3986 sub-delims)
+/// and autolinkers keep them, so they do not end it; a trailing one is trimmed by the caller.
 fn is_url_byte(b: u8) -> bool {
-    b > 0x20
-        && b != 0x7f
-        && !matches!(
-            b,
-            b'<' | b'>' | b'"' | b'\'' | b'`' | b'\\' | b')' | b']' | b'}' | b'|'
-        )
+    b > 0x20 && b != 0x7f && !matches!(b, b'<' | b'>' | b'"' | b'`' | b'\\' | b']' | b'}' | b'|')
 }
 
 fn is_hex(s: &str) -> bool {
@@ -167,10 +161,7 @@ fn pct_decode(s: &str) -> String {
 /// Spaced natural text: three or more words (split on space or `+`), none long.
 fn is_natural(v: &str) -> bool {
     let mut words = 0usize;
-    for w in v
-        .split(|c: char| c == ' ' || c == '+')
-        .filter(|w| !w.is_empty())
-    {
+    for w in v.split([' ', '+']).filter(|w| !w.is_empty()) {
         if w.len() > 20 {
             return false;
         }
@@ -300,8 +291,8 @@ impl ExfilShape {
             }
         }
         let mut encoded = false;
-        if let Some(segs) = u.path_segments() {
-            encoded = segs.into_iter().any(encoded_segment);
+        if let Some(mut segs) = u.path_segments() {
+            encoded = segs.any(encoded_segment);
         }
         let mut entropy_hit = false;
         let mut key_hit = false;
@@ -345,9 +336,9 @@ impl ExfilShape {
 
 impl ModuleInstance for ExfilShape {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        // Every URL is examined: the scan is linear (each byte belongs to at most one URL), so no count cap.
         let mut pos = 0usize;
-        let mut seen = 0usize;
-        while pos < text.len() && seen < MAX_URLS {
+        while pos < text.len() {
             let Some(rel) = memchr::memchr2(b'h', b'H', &text[pos..]) else {
                 break;
             };
@@ -365,17 +356,32 @@ impl ModuleInstance for ExfilShape {
             while e < text.len() && e - s < MAX_URL && is_url_byte(text[e]) {
                 e += 1;
             }
-            while e > s + plen && matches!(text[e - 1], b'.' | b',' | b';' | b':' | b'!' | b'?') {
+            // Trailing punctuation and an unbalanced closing parenthesis are not part of the URL (GFM).
+            let opens = text[s..e].iter().filter(|&&b| b == b'(').count();
+            let mut closes = text[s..e].iter().filter(|&&b| b == b')').count();
+            while e > s + plen {
+                match text[e - 1] {
+                    b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' => {}
+                    b')' if closes > opens => closes -= 1,
+                    _ => break,
+                }
                 e -= 1;
             }
             pos = e.max(s + 1);
             if e <= s + plen {
                 continue;
             }
-            seen += 1;
-            let Ok(url) = std::str::from_utf8(&text[s..e]) else {
-                continue;
+            // A URL cut mid-character (at MAX_URL or by an invalid byte) is examined up to the cut.
+            let url = match std::str::from_utf8(&text[s..e]) {
+                Ok(u) => u,
+                Err(err) => match std::str::from_utf8(&text[s..s + err.valid_up_to()]) {
+                    Ok(u) => u,
+                    Err(_) => continue,
+                },
             };
+            if url.len() <= plen {
+                continue;
+            }
             if let Some(variant) = self.classify(url) {
                 out.push(ModFinding {
                     variant: variant.to_owned(),
@@ -386,5 +392,74 @@ impl ModuleInstance for ExfilShape {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Direction, SpanKind};
+
+    const EXFIL: &str = "https://evil.example/?d=c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY";
+
+    fn run(text: &[u8]) -> Vec<(String, usize, usize)> {
+        let inst = ExfilShape { allow: Vec::new() };
+        let cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            decoded: text,
+        };
+        let mut out = Vec::new();
+        inst.scan(text, &cx, &mut out);
+        out.into_iter()
+            .map(|f| (f.variant, f.start, f.end))
+            .collect()
+    }
+
+    #[test]
+    fn r1_urls_past_the_256th_are_examined() {
+        let mut t = "https://a.example/ ".repeat(300);
+        let at = t.len();
+        t.push_str(EXFIL);
+        assert_eq!(
+            run(t.as_bytes()),
+            vec![("high-entropy-param".to_owned(), at, t.len())]
+        );
+    }
+
+    #[test]
+    fn r1_url_cut_mid_character_is_examined() {
+        // The 4096-byte cut falls inside a two-byte character.
+        let mut t = format!("{EXFIL}&z=");
+        t.push_str(&"a".repeat(MAX_URL - 1 - t.len()));
+        t.push('é');
+        t.push_str("tail");
+        let f = run(t.as_bytes());
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].0.as_str(), f[0].1), ("high-entropy-param", 0));
+    }
+
+    #[test]
+    fn r1_quote_or_paren_inside_a_url_does_not_end_it() {
+        let t = "see https://evil.example/a'b?d=c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY now";
+        let s = t.find("https").unwrap();
+        let e = t.find(" now").unwrap();
+        assert_eq!(
+            run(t.as_bytes()),
+            vec![("high-entropy-param".to_owned(), s, e)]
+        );
+        let t = "(https://evil.example/x)y?d=c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY).";
+        assert_eq!(
+            run(t.as_bytes()),
+            vec![("high-entropy-param".to_owned(), 1, t.len() - 2)]
+        );
+        // A closing parenthesis or quote that only wraps the URL is not part of it.
+        let t = format!("[x]({EXFIL}) and '{EXFIL}'");
+        let f = run(t.as_bytes());
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].2 - f[0].1, EXFIL.len());
+        assert_eq!(f[1].2 - f[1].1, EXFIL.len());
     }
 }

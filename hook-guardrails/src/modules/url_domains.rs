@@ -32,7 +32,8 @@ const MAX_ENTRY_BYTES: usize = 253;
 const MAX_URL_BYTES: usize = 4096;
 
 /// TLDs accepted for bare domains (lowercase). Country codes that collide with common file extensions
-/// (`md`, `pl`, `ps`, `py`, `rs`, `sh`) and `zip`, `mov`, `name` are left out on purpose.
+/// (`cc`, `md`, `ml`, `mm`, `pl`, `pm`, `ps`, `py`, `rs`, `sh`, `so`) and `zip`, `mov`, `name` are left out on
+/// purpose.
 const TLDS: &[&str] = &[
     // generic
     "com",
@@ -117,7 +118,6 @@ const TLDS: &[&str] = &[
     "studio",
     "center",
     "global",
-    "email",
     "tools",
     "run",
     "sbs",
@@ -163,7 +163,6 @@ const TLDS: &[&str] = &[
     "by",
     "bz",
     "ca",
-    "cc",
     "cd",
     "cf",
     "cg",
@@ -264,8 +263,6 @@ const TLDS: &[&str] = &[
     "mg",
     "mh",
     "mk",
-    "ml",
-    "mm",
     "mn",
     "mo",
     "mp",
@@ -298,11 +295,9 @@ const TLDS: &[&str] = &[
     "pg",
     "ph",
     "pk",
-    "pm",
     "pn",
     "pr",
     "pt",
-    "pw",
     "qa",
     "re",
     "ro",
@@ -319,7 +314,6 @@ const TLDS: &[&str] = &[
     "sl",
     "sm",
     "sn",
-    "so",
     "sr",
     "ss",
     "st",
@@ -557,15 +551,53 @@ impl ModuleInstance for UrlDomains {
         if !self.deny.any && !self.allow.any {
             return;
         }
-        let s = match std::str::from_utf8(text) {
-            Ok(s) => s,
-            Err(e) => match std::str::from_utf8(&text[..e.valid_up_to()]) {
-                Ok(s) => s,
-                Err(_) => return,
-            },
+        // Every valid UTF-8 run is scanned: an invalid byte (the normaliser keeps them) only splits the text.
+        let mut base = 0usize;
+        for chunk in text.utf8_chunks() {
+            let s = chunk.valid();
+            if !s.is_empty() {
+                self.scan_str(s, base, out);
+            }
+            base += s.len() + chunk.invalid().len();
+        }
+    }
+}
+
+/// `end` without trailing punctuation, not below `floor`; a `]` is kept when `keep_bracket`.
+fn trim_url_end(s: &str, floor: usize, mut end: usize, keep_bracket: bool) -> usize {
+    while end > floor {
+        let Some(c) = s[..end].chars().next_back() else {
+            break;
         };
+        let trim = match c {
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | '*' | '}' => true,
+            ']' => !keep_bracket,
+            _ => false,
+        };
+        if !trim {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    end
+}
+
+/// One run of URL characters (between delimiters), shared by every `://` inside it.
+struct UrlRun {
+    /// Where it ends (the delimiter).
+    end: usize,
+    /// The end without trailing punctuation: `[0]` trims a `]`, `[1]` keeps it.
+    trimmed: [usize; 2],
+    /// The last `[` in the run.
+    last_open: Option<usize>,
+}
+
+impl UrlDomains {
+    /// Scan one valid UTF-8 run of the text; `base` is its offset in the text.
+    fn scan_str(&self, s: &str, base: usize, out: &mut Vec<ModFinding>) {
         let b = s.as_bytes();
         let mut covered: Vec<(usize, usize)> = Vec::new();
+        let mut run: Option<UrlRun> = None;
 
         // URLs with a scheme.
         for pos in memchr::memmem::find_iter(b, b"://") {
@@ -581,54 +613,73 @@ impl ModuleInstance for UrlDomains {
                 continue;
             }
             let rest = pos + 3;
-            let mut end = rest;
-            for (i, c) in s[rest..].char_indices() {
-                if c.is_whitespace()
-                    || c.is_control()
-                    || matches!(
-                        c,
-                        '<' | '>' | '"' | '\'' | '`' | '\\' | '|' | '^' | '{' | '}'
-                    )
-                    || i >= MAX_URL_BYTES
-                {
-                    break;
+            // A `://` inside the previous run ends where that run ends (the delimiters do not depend on where
+            // the scan starts), so each run is walked once however many `://` it holds.
+            let r = match run.take() {
+                Some(r) if rest < r.end => r,
+                _ => {
+                    let mut end = rest;
+                    for (i, c) in s[rest..].char_indices() {
+                        if c.is_whitespace()
+                            || c.is_control()
+                            || matches!(
+                                c,
+                                '<' | '>' | '"' | '\'' | '`' | '\\' | '|' | '^' | '{' | '}'
+                            )
+                        {
+                            break;
+                        }
+                        end = rest + i + c.len_utf8();
+                    }
+                    UrlRun {
+                        end,
+                        trimmed: [
+                            trim_url_end(s, rest, end, false),
+                            trim_url_end(s, rest, end, true),
+                        ],
+                        last_open: s[rest..end].rfind('[').map(|i| rest + i),
+                    }
                 }
-                end = rest + i + c.len_utf8();
-            }
-            while end > rest {
-                let Some(c) = s[..end].chars().next_back() else {
-                    break;
-                };
-                let trim = match c {
-                    '.' | ',' | ';' | ':' | '!' | '?' | ')' | '*' | '}' => true,
-                    ']' => !s[st..end].contains('['),
-                    _ => false,
-                };
-                if !trim {
-                    break;
-                }
-                end -= c.len_utf8();
-            }
+            };
+            // Trailing characters are never `[`, so whether the URL holds one does not change while trimming.
+            let keep = r.last_open.is_some_and(|o| o >= st);
+            let end = r.trimmed[usize::from(keep)].max(rest);
+            run = Some(r);
             if end <= rest {
                 continue;
             }
-            covered.push((st, end));
-            let Ok(u) = Url::parse(&s[st..end]) else {
+            // The host depends only on the scheme and the authority, so only that much is parsed (special
+            // schemes skip extra slashes before the authority, as the parser does).
+            let mut auth = rest;
+            if scheme != "ftps" {
+                while auth < end && b[auth] == b'/' {
+                    auth += 1;
+                }
+            }
+            let auth_end =
+                memchr::memchr3(b'/', b'?', b'#', &b[auth..end]).map_or(end, |i| auth + i);
+            // Content the parser refuses is not marked covered, so the bare-domain pass still sees its host.
+            let Ok(u) = Url::parse(&s[st..auth_end]) else {
                 continue;
             };
             let Some(host) = u.host_str() else {
                 continue;
             };
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            let host = host.trim_end_matches('.');
+            // `ftps` is not a special scheme, so its host comes back opaque (percent-encoded, not IDNA-mapped):
+            // normalise every host the way list entries are.
+            let host = norm_host(host).unwrap_or_else(|| host.to_ascii_lowercase());
             if host.is_empty() {
                 continue;
             }
-            self.report(&host, st, end, 1.0, out);
+            covered.push((st, end));
+            self.report(&host, base + st, base + end, 1.0, out);
         }
 
         // Bare domains.
+        let mut cursor = (0usize, 0usize);
         let mut tok_start: Option<usize> = None;
-        let mut idx = s.char_indices().peekable();
+        let mut idx = s.char_indices();
         loop {
             let next = idx.next();
             let (i, c) = match next {
@@ -643,7 +694,7 @@ impl ModuleInstance for UrlDomains {
                 }
                 _ => {
                     if let Some(a) = tok_start.take() {
-                        self.bare(s, a, i, &covered, out);
+                        self.bare(s, base, a, i, &covered, &mut cursor, out);
                     }
                 }
             }
@@ -652,15 +703,18 @@ impl ModuleInstance for UrlDomains {
             }
         }
     }
-}
 
-impl UrlDomains {
+    /// One bare-domain token `s[a..z]`. `cursor` walks `covered` (sorted by start) as tokens move right:
+    /// (next range to take in, furthest end of the ranges taken in so far).
+    #[allow(clippy::too_many_arguments)]
     fn bare(
         &self,
         s: &str,
+        base: usize,
         a: usize,
         z: usize,
         covered: &[(usize, usize)],
+        cursor: &mut (usize, usize),
         out: &mut Vec<ModFinding>,
     ) {
         let tok = &s[a..z];
@@ -674,7 +728,11 @@ impl UrlDomains {
                     .trim_start_matches(|c: char| is_dot(c) || c == '-')
                     .len());
         let z = a + trimmed.len();
-        if covered.iter().any(|&(x, y)| a >= x && a < y) {
+        while cursor.0 < covered.len() && covered[cursor.0].0 <= a {
+            cursor.1 = cursor.1.max(covered[cursor.0].1);
+            cursor.0 += 1;
+        }
+        if a < cursor.1 {
             return;
         }
         let mut labels = 0usize;
@@ -692,6 +750,101 @@ impl UrlDomains {
         let Some(host) = norm_host(trimmed) else {
             return;
         };
-        self.report(&host, a, z, 0.9, out);
+        self.report(&host, base + a, base + z, 0.9, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Direction, SpanKind};
+
+    fn inst(deny: &[&str], allow: &[&str]) -> UrlDomains {
+        let mut p = serde_json::Map::new();
+        if !deny.is_empty() {
+            p.insert("deny".to_owned(), serde_json::json!(deny));
+        }
+        if !allow.is_empty() {
+            p.insert("allow".to_owned(), serde_json::json!(allow));
+        }
+        let p = serde_json::Value::Object(p);
+        UrlDomains {
+            deny: parse_list("g", &p, "deny").unwrap(),
+            allow: parse_list("g", &p, "allow").unwrap(),
+        }
+    }
+
+    fn run(i: &UrlDomains, text: &[u8]) -> Vec<(String, String)> {
+        let cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            decoded: text,
+        };
+        let mut out = Vec::new();
+        i.scan(text, &cx, &mut out);
+        out.into_iter()
+            .map(|f| {
+                let m = String::from_utf8_lossy(&text[f.start..f.end]).into_owned();
+                (f.variant, m)
+            })
+            .collect()
+    }
+
+    fn denied(m: &str) -> (String, String) {
+        ("denied".to_owned(), m.to_owned())
+    }
+
+    #[test]
+    fn r1_text_after_an_invalid_byte_is_scanned() {
+        let i = inst(&["evil.com"], &[]);
+        assert_eq!(
+            run(&i, b"ok \xff see https://evil.com/x and evil.com"),
+            vec![denied("https://evil.com/x"), denied("evil.com")]
+        );
+    }
+
+    #[test]
+    fn r1_ftps_hosts_are_idna_normalised() {
+        let i = inst(&["evil.com", "bücher.de"], &[]);
+        assert_eq!(
+            run(&i, "ftps://evil\u{3002}com/ ftps://bücher.de/x".as_bytes()),
+            vec![
+                denied("ftps://evil\u{3002}com/"),
+                denied("ftps://bücher.de/x")
+            ]
+        );
+    }
+
+    #[test]
+    fn r1_url_the_parser_refuses_still_shows_its_host() {
+        let i = inst(&["evil.com"], &[]);
+        assert_eq!(
+            run(&i, b"go http://evil.com:99999/x now"),
+            vec![denied("evil.com")]
+        );
+    }
+
+    #[test]
+    fn r1_url_inside_a_url_is_still_checked() {
+        let i = inst(&["evil.com"], &[]);
+        assert_eq!(
+            run(&i, b"http://good.com/?r=http://evil.com/x, then"),
+            vec![denied("http://evil.com/x")]
+        );
+        // Many `://` in one run are each checked, and the run is walked once.
+        let t = "http://".repeat(2000);
+        assert!(run(&i, t.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn r1_code_file_names_are_not_domains() {
+        let i = inst(&[], &["example.com"]);
+        assert!(run(&i, b"edit main.cc, link libfoo.so, run a.ml, b.mm and c.pm").is_empty());
+        assert_eq!(
+            run(&i, b"see other.com"),
+            vec![("not-allowed".to_owned(), "other.com".to_owned())]
+        );
     }
 }
