@@ -51,7 +51,7 @@ fn request_string_input_is_new_user() {
         Direction::Send,
         "application/json",
     );
-    assert!(has(&p, SpanKind::System, true, false, "be brief"));
+    assert!(has(&p, SpanKind::System, false, false, "be brief"));
     assert!(has(&p, SpanKind::User, true, false, "hello"));
     assert_eq!(p.streams.len(), 2);
     assert!(!p.wants_logprobs);
