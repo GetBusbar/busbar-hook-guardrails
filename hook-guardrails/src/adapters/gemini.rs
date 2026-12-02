@@ -12,6 +12,8 @@
 //! `GenerateContentResponse`; text is joined per candidate index and stays open until `finishReason`.
 //!
 //! Part fields: `text` (by role; `thought: true` → `reasoning`), `functionCall.args` strings → `tool_call`,
+//! streamed arguments (Vertex AI `streamFunctionCallArguments`: `functionCall.partialArgs[].stringValue`) →
+//! `tool_call`, joined per candidate and `jsonPath` across a stream's chunks,
 //! `functionResponse.response` strings → `tool_result`, server-side `toolCall.args` strings → `tool_call` and
 //! `toolResponse.response` strings → `tool_result`, `executableCode.code` → `tool_call`,
 //! `codeExecutionResult.output` → `tool_result`, base64 `inlineData` with a `text/*` `mimeType` (any
@@ -122,6 +124,22 @@ fn part_depth(p: &[PathSeg<'_>], i: usize) -> Option<usize> {
     }
 }
 
+/// A string in a streamed function-call argument fragment (`functionCall.partialArgs[i]`, or a single object
+/// as fragment 0; Vertex AI `streamFunctionCallArguments`): the fragment's position and the string's key.
+fn partial_arg<'a>(rest: &[PathSeg<'a>]) -> Option<(u32, &'a [u8])> {
+    match rest {
+        [f, a, PathSeg::Index(n), PathSeg::Key(k)]
+            if seg_is(f, "functionCall") && seg_is(a, "partialArgs") =>
+        {
+            Some((*n, *k))
+        }
+        [f, a, PathSeg::Key(k)] if seg_is(f, "functionCall") && seg_is(a, "partialArgs") => {
+            Some((0, *k))
+        }
+        _ => None,
+    }
+}
+
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
@@ -151,6 +169,8 @@ enum Field {
     Code,
     CodeOutput,
     Data,
+    /// A streamed function-call argument fragment's `stringValue` (`functionCall.partialArgs[i]`, by `i`).
+    PartialArg(u32),
 }
 
 /// A part's strings, held until the part is complete (key order is free: `thought`, `thoughtSignature` and
@@ -166,6 +186,8 @@ struct Part {
     nested_opaque: u32,
     mime: Vec<u8>,
     texts: Vec<(Field, JStr)>,
+    /// `functionCall.partialArgs[i].jsonPath` (decoded), by `i`.
+    arg_paths: Vec<(u32, Vec<u8>)>,
 }
 
 impl Part {
@@ -180,7 +202,17 @@ impl Part {
             nested_opaque: 0,
             mime: Vec::new(),
             texts: Vec::new(),
+            arg_paths: Vec::new(),
         }
+    }
+
+    /// The `jsonPath` of streamed argument fragment `n` (empty when it has none).
+    fn arg_path(&self, n: u32) -> &[u8] {
+        self.arg_paths
+            .iter()
+            .rev()
+            .find(|(m, _)| *m == n)
+            .map_or(&[][..], |(_, p)| &p[..])
     }
 
     /// Whether this part signs its turn's model text.
@@ -343,6 +375,14 @@ impl<'a> Visitor<'a> for Walk<'a> {
                 cur.texts.push((Field::Text, s));
             } else if at(rest, &["thoughtSignature"]) {
                 cur.sig = true;
+            } else if let Some((n, k)) = partial_arg(rest) {
+                // Streamed arguments: each fragment's string value, joined per `jsonPath` in a stream.
+                if key_eq(k, b"stringValue") {
+                    cur.call = true;
+                    cur.texts.push((Field::PartialArg(n), s));
+                } else if key_eq(k, b"jsonPath") {
+                    cur.arg_paths.push((n, value(buf, s).into_owned()));
+                }
             } else if starts(rest, &["functionCall", "args"]) || starts(rest, &["toolCall", "args"])
             {
                 // `toolCall` / `toolResponse`: a server-side (built-in) tool's call and its result.
@@ -526,7 +566,7 @@ fn emit_field(
 ) {
     match f {
         Field::Text => {}
-        Field::Args | Field::Code => push_single(
+        Field::Args | Field::Code | Field::PartialArg(_) => push_single(
             out,
             buf,
             s,
@@ -667,6 +707,8 @@ struct Joined {
     cut: HashSet<u32>,
     /// Non-text streams of cut-off parts (tool calls, results, decoded data), signed with the cut candidates.
     cut_spans: Vec<usize>,
+    /// `(candidate index, jsonPath)` → stream index of streamed function-call arguments.
+    args: HashMap<(u32, Vec<u8>), usize>,
     usage_seen: bool,
     thoughts: bool,
 }
@@ -702,6 +744,29 @@ impl Joined {
                 self.cut.insert(cand);
             }
             for &(f, s) in &part.texts {
+                if let Field::PartialArg(n) = f {
+                    // Fragments of one argument value arrive across events: joined per (candidate, jsonPath).
+                    if s.complete && s.raw_start == s.raw_end {
+                        continue;
+                    }
+                    let signed = part.sig || part.thought;
+                    let i = *self
+                        .args
+                        .entry((cand, part.arg_path(n).to_vec()))
+                        .or_insert_with(|| {
+                            out.streams
+                                .push(Stream::new(SpanKind::ToolCall, true, signed));
+                            out.streams.len() - 1
+                        });
+                    let st = &mut out.streams[i];
+                    st.signed |= signed;
+                    push_json(st, buf, s);
+                    st.open = true;
+                    if part.cut {
+                        self.cut_spans.push(i);
+                    }
+                    continue;
+                }
                 if f != Field::Text {
                     let from = out.streams.len();
                     emit_field(out, buf, part, f, s, SpanKind::Assistant, true);
@@ -727,6 +792,11 @@ impl Joined {
             let cand = w.cand_of(pos);
             for thought in [false, true] {
                 if let Some(&i) = self.by_cand.get(&(cand, thought)) {
+                    out.streams[i].open = false;
+                }
+            }
+            for (&(c, _), &i) in &self.args {
+                if c == cand {
                     out.streams[i].open = false;
                 }
             }

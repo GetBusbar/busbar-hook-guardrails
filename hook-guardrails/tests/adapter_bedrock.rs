@@ -223,12 +223,19 @@ fn converse_stream_resyncs_mid_message() {
         r#"{"contentBlockIndex":0,"delta":{"text":"skipped"},"p":"ab"}"#,
     );
     let mut buf = first[7..].to_vec();
+    // The cut-off message is released context (PRIOR_TAIL of a continued window): only it may be skipped.
+    let released = buf.len();
     buf.extend(frame(
         "contentBlockDelta",
         r#"{"contentBlockIndex":0,"delta":{"text":"seen"},"p":"ab"}"#,
     ));
     buf.extend(frame("contentBlockStop", r#"{"contentBlockIndex":0}"#));
-    let out = parse(&buf, &cx(Direction::Output, "/x", ES));
+    let c = Cx {
+        prefix_len: released,
+        continued: true,
+        ..cx(Direction::Output, "/x", ES)
+    };
+    let out = parse(&buf, &c);
     let s = find(&out, "seen");
     assert!(!s.open);
 }
