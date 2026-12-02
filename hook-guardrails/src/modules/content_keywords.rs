@@ -154,8 +154,30 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     Ok(Box::new(Keywords { operator, starter }))
 }
 
+/// A Chinese, Japanese or Korean letter or ideograph: Hangul Jamo, the ideographic iteration and number marks,
+/// kana, Bopomofo, the CJK ideograph blocks (supplementary planes included), Hangul syllables and kana
+/// supplements.
 fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
+    matches!(
+        c as u32,
+        0x1100..=0x11FF
+            | 0x3005..=0x3007
+            | 0x3021..=0x3029
+            | 0x3031..=0x3035
+            | 0x3038..=0x303C
+            | 0x3040..=0x30FF
+            | 0x3100..=0x312F
+            | 0x3130..=0x318F
+            | 0x31A0..=0x31BF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0x1AFF0..=0x1B16F
+            | 0x20000..=0x323AF
+    )
 }
 
 /// A word character: a letter, digit or `_` (not CJK), or a combining mark (part of the letter before it, so a
@@ -361,6 +383,25 @@ mod tests {
         let text = crate::modules::scan_form("x تو\u{200C}کن y");
         assert_eq!(found(&["تو\u{200C}کن"], text.as_bytes()), vec![(2, 10)]);
         assert_eq!(found(&["agent\u{667}"], b"x agent7 y"), vec![(2, 8)]);
+    }
+
+    #[test]
+    fn r3_supplementary_ideographs_and_iteration_marks_are_cjk() {
+        // U+20BB7 (Extension B, 4 bytes), U+3005 (iteration mark, 3 bytes), U+3105 (Bopomofo, 3 bytes).
+        assert_eq!(
+            found(&["Globex"], "\u{20BB7}Globex".as_bytes()),
+            vec![(4, 10)]
+        );
+        assert_eq!(
+            found(&["Globex"], "Globex\u{3005}".as_bytes()),
+            vec![(0, 6)]
+        );
+        assert_eq!(
+            found(&["Globex"], "\u{3105}Globex".as_bytes()),
+            vec![(3, 9)]
+        );
+        // Latin letters still end a word.
+        assert!(found(&["Globex"], "xGlobex".as_bytes()).is_empty());
     }
 
     #[test]

@@ -37,7 +37,8 @@ guarantee: >
   event-stream frames) is checked only for events that carry a complete call; calls assembled from argument deltas (Anthropic input_json_delta, OpenAI chat
   deltas) are not reassembled; start events and deltas are checked for the tool name only, unless a delta
   carries complete arguments. Start events and deltas are recognised only at output; a send body is always
-  checked in full. Content nested too deeply to parse is reported as args-invalid. At send only
+  checked in full. Content nested too deeply to parse, or JSON that a lenient receiver reads but a strict parser
+  refuses (a lone surrogate escape, NaN, a raw control character), is reported as args-invalid. At send only
   MCP tools/call is checked; model tool calls in conversation history are not.
   Params that configure no tool are refused at open; with no params at all the guardrail opens inactive and
   reports nothing until the operator sets them.

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use jsonschema::Validator;
 use serde_json::Value;
 
-use super::{recursion_limit, CallCx, ModFinding, ModuleInstance, OpenCx};
+use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx};
 use crate::framing::first_frame;
 use crate::types::Direction;
 
@@ -310,17 +310,15 @@ fn event_stream_payloads(b: &[u8], from: usize) -> Vec<&[u8]> {
 
 impl ModuleInstance for Instance {
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
-        if cx
-            .content_type
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("application/vnd.amazon.eventstream")
-        {
+        let ct = cx.content_type.trim().to_ascii_lowercase();
+        if ct.starts_with("application/vnd.amazon.eventstream") {
             // Binary frames: each payload is one JSON event (`contentBlockStart` names the call).
             for payload in event_stream_payloads(cx.bytes, cx.prefix_len) {
                 match serde_json::from_slice::<Value>(payload) {
                     Ok(v) => self.event(&v, cx.direction, out),
-                    Err(e) if recursion_limit(&e) => {
+                    // JSON too deep to read, or JSON a lenient receiver reads but serde_json refuses: a call
+                    // inside cannot be checked, so the gate does not pass it.
+                    Err(e) if json_fail(&e, payload, true, true) == JsonFail::Unread => {
                         out.push(finding("args-invalid"));
                         return;
                     }
@@ -332,6 +330,8 @@ impl ModuleInstance for Instance {
             }
             return;
         }
+        // A `text/*` body that fails to parse is text, whatever it starts with; SSE `data:` lines are JSON events.
+        let strict = !ct.starts_with("text/") || ct.starts_with("text/event-stream");
         // Released context ahead of the window means a resynced stream, never one document.
         if cx.prefix_len == 0 {
             match serde_json::from_slice::<Value>(cx.bytes) {
@@ -339,8 +339,10 @@ impl ModuleInstance for Instance {
                     self.event(&v, cx.direction, out);
                     return;
                 }
-                // Too deeply nested to read: a call inside cannot be checked, so the gate does not pass it.
-                Err(e) if recursion_limit(&e) => {
+                // Too deeply nested to read, or refused by serde_json but read by a lenient receiver (a lone
+                // surrogate, `NaN`, a raw control character): a call inside cannot be checked, so the gate does
+                // not pass it.
+                Err(e) if json_fail(&e, cx.bytes, true, strict) == JsonFail::Unread => {
                     out.push(finding("args-invalid"));
                     return;
                 }
@@ -358,9 +360,12 @@ impl ModuleInstance for Instance {
             }
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let line = line.strip_prefix(b"data:").unwrap_or(line);
+            if line.trim_ascii() == b"[DONE]" {
+                continue;
+            }
             match serde_json::from_slice::<Value>(line) {
                 Ok(v) => self.event(&v, cx.direction, out),
-                Err(e) if recursion_limit(&e) => {
+                Err(e) if json_fail(&e, line, true, strict) == JsonFail::Unread => {
                     out.push(finding("args-invalid"));
                     break;
                 }
@@ -615,6 +620,54 @@ mod tests {
         let start = json!({"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t",
             "name": "rm_rf"}}, "contentBlockIndex": 1}});
         assert_eq!(run(&*block, Direction::Output, &start), ["unknown-tool"]);
+    }
+
+    fn run_typed(m: &dyn ModuleInstance, dir: Direction, ct: &str, bytes: &[u8]) -> Vec<String> {
+        let parsed = Parsed::default();
+        let cx = CallCx {
+            bytes,
+            prefix_len: 0,
+            direction: dir,
+            path: "/v1/x",
+            content_type: ct,
+            parsed: &parsed,
+            is_final: true,
+        };
+        let mut out = Vec::new();
+        m.check_call(&cx, &mut out);
+        out.into_iter().map(|f| f.variant).collect()
+    }
+
+    #[test]
+    fn r3_json_a_lenient_receiver_reads_is_not_passed() {
+        let block = inst(params("block")).unwrap();
+        // A lone surrogate escape: serde_json refuses it, JSON.parse reads it.
+        let surrogate = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_everything","arguments":{"x":"\ud800"}}}"#;
+        assert_eq!(
+            run_bytes(&*block, Direction::Send, surrogate),
+            ["args-invalid"]
+        );
+        // NaN: Python's json.loads reads it.
+        let m = inst(params("allow")).unwrap();
+        let nan = br#"{"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"x","extra":NaN}}}"#;
+        assert_eq!(run_bytes(&*m, Direction::Send, nan), ["args-invalid"]);
+        // The same in an SSE event.
+        let sse = b"data: {\"type\":\"tool_use\",\"name\":\"get_weather\",\"input\":{\"city\":\"x\",\"extra\":NaN}}\n\ndata: [DONE]\n";
+        assert_eq!(
+            run_typed(&*m, Direction::Output, "text/event-stream", sse),
+            ["args-invalid"]
+        );
+        // A plain-text body is text, whatever it starts with.
+        assert!(run_typed(&*m, Direction::Send, "text/plain", nan).is_empty());
+    }
+
+    #[test]
+    fn r3_text_opening_with_many_brackets_is_not_a_call() {
+        let m = inst(params("allow")).unwrap();
+        let text = format!("{} ascii art", "[".repeat(130));
+        assert!(run_bytes(&*m, Direction::Send, text.as_bytes()).is_empty());
+        let line = format!("data: {}\n\n", "[".repeat(130));
+        assert!(run_bytes(&*m, Direction::Output, line.as_bytes()).is_empty());
     }
 
     /// One AWS event-stream frame, with both CRCs.
