@@ -4,9 +4,9 @@
 //! Compile the enabled variants for one (role, direction) once, at instance open.
 //!
 //! Hot-path shape (GUARDRAILS §9, perf): every keyworded variant shares one Aho-Corasick automaton (SIMD
-//! literal search) and only runs its own regex on spans where a keyword hit; every keyword-less variant shares
-//! one multi-pattern regex used as a set test (`which_overlapping_matches`), and only the patterns that hit run
-//! `find`. Validators, context words and allowlists run only on candidates.
+//! literal search) and only runs its own regex (over the stream) when one of its keywords hit, as Gitleaks does;
+//! every keyword-less variant shares one multi-pattern regex used as a set test (`which_overlapping_matches`),
+//! and only the patterns that hit run `find`. Validators, context words and allowlists run only on candidates.
 
 use std::sync::Arc;
 
@@ -34,8 +34,6 @@ pub struct CAllow {
 
 /// One compiled variant.
 pub struct CVariant {
-    /// Index of its definition.
-    pub def: usize,
     /// Guardrail id.
     pub gid: Arc<str>,
     /// Variant id.
@@ -151,8 +149,10 @@ pub fn compile(
     let mut kw_owner: Vec<Vec<u32>> = Vec::new();
     let mut unkeyed_pats: Vec<String> = Vec::new();
     let mut unkeyed_ids: Vec<u32> = Vec::new();
+    // Allowlist regexes compiled so far, by their pattern list.
+    let mut allow_cache: Vec<(&Vec<String>, Regex)> = Vec::new();
 
-    for (di, def) in defs.iter().enumerate() {
+    for def in defs {
         let gid: Arc<str> = Arc::from(def.id.as_str());
         for v in &def.variants {
             if !applies(def, v, dir) || !settings::named(&settings.rules, pack, def, v) {
@@ -217,11 +217,14 @@ pub fn compile(
             for a in &v.allowlist {
                 let regex = if a.regexes.is_empty() {
                     None
+                } else if let Some((_, re)) = allow_cache.iter().find(|(r, _)| **r == a.regexes) {
+                    // The same list (the Gitleaks global allowlist on every rule) is compiled once.
+                    Some(re.clone())
                 } else {
-                    Some(
-                        Regex::new_many(&a.regexes)
-                            .map_err(|e| format!("{}/{}: allowlist: {e}", def.id, v.id))?,
-                    )
+                    let re = Regex::new_many(&a.regexes)
+                        .map_err(|e| format!("{}/{}: allowlist: {e}", def.id, v.id))?;
+                    allow_cache.push((&a.regexes, re.clone()));
+                    Some(re)
                 };
                 allow.push(CAllow {
                     regex,
@@ -277,7 +280,6 @@ pub fn compile(
                 }
             }
             variants.push(CVariant {
-                def: di,
                 gid: gid.clone(),
                 vid: Arc::from(v.id.as_str()),
                 regex,
