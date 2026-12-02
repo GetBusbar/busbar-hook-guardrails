@@ -28,7 +28,8 @@ impl Adapter for Text {
     }
 }
 
-/// The whole buffer as one raw stream (also the degraded fallback when structure can't be followed).
+/// The whole buffer as one raw stream. (The engine's degraded fallback for a continued document is its own
+/// `raw_window`, which keeps the released tail as a separate segment.)
 pub fn raw_stream(buf: &[u8], kind: SpanKind, open: bool) -> Stream {
     let mut s = Stream::new(kind, true, false);
     s.push(0, buf.len(), Enc::Raw, buf, None);

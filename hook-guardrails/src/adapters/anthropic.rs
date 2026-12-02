@@ -5,8 +5,9 @@
 //!
 //! Signed scope: `thinking` blocks (text plus `signature`) are signed and never edited; `redacted_thinking` is
 //! opaque. `tool_use.input` is an object: each string inside it is a `tool_call` (history) or, at output, a
-//! `tool_call` stream. Base64 `text/*` documents are decoded and screened. Citation `cited_text` is assistant
-//! text (GUARDRAILS §2); a block of a type not listed here has its text fields screened as its message's text.
+//! `tool_call` stream. Base64 `text/*` documents are decoded and screened; a document by URL or file id is
+//! opaque. Citation `cited_text` is assistant text (GUARDRAILS §2); a block of a type not listed here has its
+//! text fields screened as its message's text.
 
 use std::borrow::Cow;
 
@@ -82,7 +83,8 @@ enum Field {
 struct Body<'b> {
     buf: &'b [u8],
     request: bool,
-    /// `(message index, role)`, in message order (the walk visits messages in order).
+    /// `(message index, role)` of the last `messages` array, in message order (the walk visits messages in
+    /// order, and a duplicate `role` key's copies are adjacent).
     roles: Vec<(u32, Cow<'b, [u8]>)>,
     blocks: Vec<Block>,
     cur: Option<Block>,
@@ -109,6 +111,11 @@ impl Body<'_> {
 
 impl<'a> Visitor<'a> for Body<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
+        // ones that count. (The earlier array's strings are still screened.)
+        if self.request && !is_obj && path_is(p, &["messages"]) {
+            self.roles.clear();
+        }
         if is_obj && self.block_depth(p) == Some(p.len()) {
             self.cur = Some(Block {
                 msg: if self.request { index_at(p, 1) } else { None },
@@ -240,11 +247,24 @@ fn push_untyped(out: &mut Parsed, buf: &[u8], b: &Block, kind: SpanKind, new: bo
     push_nested(out, buf, b, new);
 }
 
-/// The blocks nested in a tool result's content list: a document's text is a tool result; an image is opaque.
+/// A document by reference (`source.type` `url` or `file`) with no inline data: the model reads a file that
+/// is not in the body, so it is an opaque part, like an image by URL.
+fn push_by_reference(out: &mut Parsed, b: &Block) {
+    if matches!(b.source_type.as_slice(), b"url" | b"file")
+        && !b.texts.iter().any(|&(f, _)| f == Field::Data)
+    {
+        out.opaque_parts += 1;
+    }
+}
+
+/// The blocks nested in a tool result's content list: a document's text (and any other block's `title`, such
+/// as a `web_search_result` or `search_result` title) is a tool result; an image is opaque.
 fn push_nested(out: &mut Parsed, buf: &[u8], b: &Block, new: bool) {
     for n in &b.nested {
         match n.ty.as_slice() {
-            b"document" => {
+            b"image" => out.opaque_parts += 1,
+            b"" => push_untyped(out, buf, n, SpanKind::ToolResult, new),
+            _ => {
                 for &(f, s) in &n.texts {
                     match f {
                         Field::Data => push_data(out, buf, n, s, SpanKind::ToolResult, new),
@@ -254,12 +274,22 @@ fn push_nested(out: &mut Parsed, buf: &[u8], b: &Block, new: bool) {
                         _ => {}
                     }
                 }
+                if n.ty == b"document" {
+                    push_by_reference(out, n);
+                }
             }
-            b"image" => out.opaque_parts += 1,
-            b"" => push_untyped(out, buf, n, SpanKind::ToolResult, new),
-            _ => {}
         }
     }
+}
+
+/// The role recorded for message `m`; `roles` is in message order. A duplicate `role` key resolves to its last
+/// copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
+fn role_at<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> Option<&'r [u8]> {
+    let k = roles.partition_point(|(i, _)| *i <= m);
+    k.checked_sub(1)
+        .and_then(|k| roles.get(k))
+        .filter(|(i, _)| *i == m)
+        .map(|(_, r)| &r[..])
 }
 
 fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
@@ -278,10 +308,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         v.blocks.push(b);
     }
     let role = |m: Option<u32>| -> SpanKind {
-        let r = m.and_then(|m| {
-            let k = v.roles.partition_point(|(i, _)| *i < m);
-            v.roles.get(k).filter(|(i, _)| *i == m).map(|(_, r)| &r[..])
-        });
+        let r = m.and_then(|m| role_at(&v.roles, m));
         match r {
             Some(b"assistant") => SpanKind::Assistant,
             Some(_) => SpanKind::User,
@@ -292,8 +319,8 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     let last_assistant = v
         .roles
         .iter()
-        .filter(|(_, r)| &r[..] == b"assistant")
         .map(|(m, _)| *m)
+        .filter(|&m| role_at(&v.roles, m) == Some(b"assistant".as_slice()))
         .max();
     let is_new = |m: Option<u32>| -> bool {
         if !request {
@@ -370,6 +397,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                         _ => {}
                     }
                 }
+                push_by_reference(out, b);
             }
             b"image" | b"redacted_thinking" => out.opaque_parts += 1,
             // An unknown type (`compaction`, or one added later) or no type at all: its text is still screened.
@@ -395,6 +423,9 @@ const F_ALL: [u32; 3] = [F_TEXT, F_THINKING, F_JSON];
 struct Ev<'b> {
     buf: &'b [u8],
     index: u32,
+    /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real block 0,
+    /// so the event fails instead.
+    bad_index: bool,
     stop: bool,
     /// A `content_block_start` of a `redacted_thinking` block: opaque, as in a whole body.
     redacted: bool,
@@ -412,8 +443,9 @@ struct Ev<'b> {
 impl<'a> Visitor<'a> for Ev<'_> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
-            if let Some(n) = index_num(raw) {
-                self.index = n;
+            match index_num(raw) {
+                Some(n) => self.index = n,
+                None => self.bad_index |= raw != b"null",
             }
         }
     }
@@ -422,6 +454,11 @@ impl<'a> Visitor<'a> for Ev<'_> {
         use PathSeg::{Index, Key};
         if path_is(p, &["type"]) {
             self.stop = &value(self.buf, s)[..] == b"content_block_stop";
+            return;
+        }
+        if path_is(p, &["index"]) {
+            // A string index is not a block index either.
+            self.bad_index = true;
             return;
         }
         let d = if path_is(p, &["delta", "text"]) {
@@ -460,6 +497,8 @@ impl<'a> Visitor<'a> for Ev<'_> {
             | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
                 b.texts.push((Field::ToolResultText, s))
             }
+            // A search result's title (`web_search_result`) is web text the model reads.
+            [Key(b"content"), Index(_), Key(b"title")] => b.texts.push((Field::Meta, s)),
             [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"type")] => {
                 b.source_type = value(self.buf, s).into_owned()
             }
@@ -480,6 +519,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut v = Ev {
             buf,
             index: 0,
+            bad_index: false,
             stop: false,
             redacted: false,
             cited: Vec::new(),
@@ -489,7 +529,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         };
         // An event that is not JSON (or carries several `data:` lines, or a second document after the first)
         // can't be screened: fail rather than pass it.
-        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
+        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() || v.bad_index {
             return Err(ParseError::Malformed("anthropic stream event"));
         }
         if v.redacted {

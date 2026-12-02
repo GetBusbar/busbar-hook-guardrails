@@ -44,7 +44,8 @@ enum Which {
 struct Req<'b> {
     buf: &'b [u8],
     pending: Vec<(u32, Which, JStr)>,
-    /// `(message index, role)`, in message order (the walk visits messages in order).
+    /// `(message index, role)` of the last `messages` array, in message order (the walk visits messages in
+    /// order, and a duplicate `role` key's copies are adjacent).
     roles: Vec<(u32, Cow<'b, [u8]>)>,
     tool_desc: Vec<JStr>,
     logprobs: bool,
@@ -52,6 +53,14 @@ struct Req<'b> {
 }
 
 impl<'a> Visitor<'a> for Req<'a> {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
+        // ones that count. (The earlier array's strings are still screened.)
+        if !is_obj && path_is(p, &["messages"]) {
+            self.roles.clear();
+        }
+    }
+
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         // A tool's description, the legacy `functions[]` one, and every `description` inside its parameter
         // schema: the model reads all of them as instructions.
@@ -131,8 +140,8 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let last_assistant = v
         .roles
         .iter()
-        .filter(|(_, r)| &r[..] == b"assistant")
         .map(|(m, _)| *m)
+        .filter(|&m| role_of(&v.roles, m) == b"assistant")
         .max();
     for &(i, which, s) in &v.pending {
         let kind = match which {
@@ -161,7 +170,9 @@ struct Resp {
 
 impl<'a> Visitor<'a> for Resp {
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        // OpenAI-compatible servers (Mistral) may send `content` as a list of parts, as requests do.
         let kind = if path_is(p, &["choices", "*", "message", "content"])
+            || path_is(p, &["choices", "*", "message", "content", "*", "text"])
             || path_is(p, &["choices", "*", "message", "refusal"])
         {
             SpanKind::Assistant
@@ -169,6 +180,12 @@ impl<'a> Visitor<'a> for Resp {
             SpanKind::Transcript
         } else if path_is(p, &["choices", "*", "message", "reasoning_content"])
             || path_is(p, &["choices", "*", "message", "reasoning"])
+            || path_is(
+                p,
+                &[
+                    "choices", "*", "message", "content", "*", "thinking", "*", "text",
+                ],
+            )
         {
             SpanKind::Reasoning
         } else if path_is(
@@ -234,6 +251,9 @@ struct Ev<'j> {
     choice: u32,
     tool: u32,
     finish: bool,
+    /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real choice or
+    /// tool call 0, so the event fails instead.
+    bad_index: bool,
     /// The current choice's strings: `(family, tool, string)`.
     pending: Vec<(u32, u32, JStr)>,
     /// The current tool call's argument strings.
@@ -302,23 +322,34 @@ impl<'a> Visitor<'a> for Ev<'_> {
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["choices", "*", "index"]) {
-            if let Some(n) = index_num(raw) {
-                self.choice = n;
+            match index_num(raw) {
+                Some(n) => self.choice = n,
+                None => self.bad_index |= raw != b"null",
             }
         } else if path_is(p, &["choices", "*", "delta", "tool_calls", "*", "index"]) {
-            if let Some(n) = index_num(raw) {
-                self.tool = n;
+            match index_num(raw) {
+                Some(n) => self.tool = n,
+                None => self.bad_index |= raw != b"null",
             }
         }
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
-        if path_is(p, &["choices", "*", "delta", "content"]) {
+        // `delta.content` may be a list of parts on OpenAI-compatible servers (Mistral), as in a whole response.
+        if path_is(p, &["choices", "*", "delta", "content"])
+            || path_is(p, &["choices", "*", "delta", "content", "*", "text"])
+        {
             self.pending.push((K_CONTENT, 0, s));
         } else if path_is(p, &["choices", "*", "delta", "refusal"]) {
             self.pending.push((K_REFUSAL, 0, s));
         } else if path_is(p, &["choices", "*", "delta", "reasoning_content"])
             || path_is(p, &["choices", "*", "delta", "reasoning"])
+            || path_is(
+                p,
+                &[
+                    "choices", "*", "delta", "content", "*", "thinking", "*", "text",
+                ],
+            )
         {
             self.pending.push((K_REASONING, 0, s));
         } else if path_is(p, &["choices", "*", "delta", "audio", "transcript"]) {
@@ -351,6 +382,11 @@ impl<'a> Visitor<'a> for Ev<'_> {
             self.pending.push((K_FUNCTION, 0, s));
         } else if path_is(p, &["choices", "*", "finish_reason"]) {
             self.finish = true;
+        } else if path_is(p, &["choices", "*", "index"])
+            || path_is(p, &["choices", "*", "delta", "tool_calls", "*", "index"])
+        {
+            // A string index is not a stream index either.
+            self.bad_index = true;
         }
     }
 }
@@ -371,12 +407,13 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             choice: 0,
             tool: 0,
             finish: false,
+            bad_index: false,
             pending: Vec::new(),
             tool_pending: Vec::new(),
         };
         // Walk within the full buffer so offsets are absolute. An event that is not JSON (or carries several
         // `data:` lines, or a second document after the first) can't be screened: fail rather than pass it.
-        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() {
+        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() || v.bad_index {
             return Err(ParseError::Malformed("openai_chat stream event"));
         }
         // A truncated event never closed its choice.
@@ -385,10 +422,11 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// The role of message `i` (`user` when it has none). `roles` is in message order.
+/// The role of message `i` (`user` when it has none). `roles` is in message order. A duplicate `role` key
+/// resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
 fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
-    let k = roles.partition_point(|(m, _)| *m < i);
-    match roles.get(k) {
+    let k = roles.partition_point(|(m, _)| *m <= i);
+    match k.checked_sub(1).and_then(|k| roles.get(k)) {
         Some((m, r)) if *m == i => &r[..],
         _ => b"user".as_slice(),
     }

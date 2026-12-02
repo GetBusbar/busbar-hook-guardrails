@@ -204,12 +204,17 @@ pub struct SseEvent<'a> {
 /// one JSON document per `data:` line; an event with several `data:` lines (which a client joins with LF) is
 /// reported from its first payload to the end of its last line, so the interleaved `data:` prefixes make the
 /// JSON walk fail instead of silently screening only the first line. A window can start mid-event: everything
-/// before the first line start is skipped (it is in `PRIOR_TAIL`, or was screened by the previous window).
+/// before the first line start is skipped (it is in `PRIOR_TAIL`, or was screened by the previous window). A UTF-8
+/// byte order mark at offset 0 is skipped: the WHATWG UTF-8 decode that SSE clients run strips it, so the first
+/// line still reads as a field there and must here too.
 pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
     let mut out = Vec::new();
     let mut i = from;
+    if i == 0 && buf.starts_with(b"\xEF\xBB\xBF") {
+        i = 3;
+    }
     // Resync to a line start.
-    if i > 0 && !matches!(buf.get(i - 1), Some(b'\n' | b'\r')) {
+    if from > 0 && !matches!(buf.get(i - 1), Some(b'\n' | b'\r')) {
         match memchr::memchr2(b'\n', b'\r', &buf[i..]) {
             Some(off) => {
                 i += off + 1;
