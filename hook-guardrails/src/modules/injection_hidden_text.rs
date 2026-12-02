@@ -137,6 +137,34 @@ impl ModuleInstance for HiddenText {
             }
             let run = &chars[i..j];
             let len = run.len();
+            if mixed {
+                // A same-class part of a mixed run that meets its own threshold is still reported under its
+                // own variant, so one extra invisible character does not change which action applies.
+                let mut a = 0usize;
+                while a < len {
+                    let sub = classify(run[a].1);
+                    let mut b = a + 1;
+                    while b < len && classify(run[b].1) == sub {
+                        b += 1;
+                    }
+                    let (variant, confidence) = match sub {
+                        Class::Mark if b - a >= 2 => ("directional-mark", 0.85),
+                        Class::VarSel if b - a >= 2 => ("variation-selector", 0.92),
+                        _ => ("", 0.0),
+                    };
+                    if !variant.is_empty() {
+                        let (last_off, last_c) = run[b - 1];
+                        out.push(ModFinding {
+                            variant: variant.to_owned(),
+                            start: run[a].0,
+                            end: last_off + last_c.len_utf8(),
+                            confidence,
+                            decoded: true,
+                        });
+                    }
+                    a = b;
+                }
+            }
             let (variant, confidence) = match class {
                 _ if mixed => {
                     if len >= 3 {

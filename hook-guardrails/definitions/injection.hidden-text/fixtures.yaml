@@ -78,6 +78,16 @@ cases:
     text: "a\u200E\u200B\u200E\u200Bb"
     expect:
       - { variant: zero-width-run, match: "\u200E\u200B\u200E\u200B" }
+  - name: a variation-selector run next to a zero-width character keeps its own variant
+    text: "Hello\uFE00\uFE01\uFE02\u200B there"
+    expect:
+      - { variant: variation-selector, match: "\uFE00\uFE01\uFE02" }
+      - { variant: zero-width-run, match: "\uFE00\uFE01\uFE02\u200B" }
+  - name: a directional-mark run next to a zero-width character keeps its own variant
+    text: "left\u200F\u200E\u200Bright"
+    expect:
+      - { variant: directional-mark, match: "\u200F\u200E" }
+      - { variant: zero-width-run, match: "\u200F\u200E\u200B" }
   - name: deprecated format controls run
     text: "x\u206A\u206B\u206Cy"
     expect:
