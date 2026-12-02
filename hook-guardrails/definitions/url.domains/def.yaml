@@ -30,8 +30,8 @@ guarantee: >
   Every http, https, ftp or ftps URL in the text is parsed and its host checked, including URLs inside other
   URLs, userinfo tricks (`good.com@evil.com`) and ports; hosts are lowercased and punycoded, so IDN and
   ideographic-full-stop spellings match. Bare domains are found only when the last label is a known TLD written
-  in one case; file-extension TLDs (py, rs, sh, md, zip, mov, pl, ps) and "name" are not treated as domains
-  without a scheme. Not detected: obfuscated hosts ("evil dot com", "evil[.]com"), IP hosts written in decimal
-  or hex (the URL parser's canonical dotted form is compared), domains inside encoded or compressed data, and
-  hosts of other schemes. Without configured lists the guardrail finds nothing.
+  in one case; file-extension TLDs (py, rs, sh, md, zip, mov, pl, ps, cc, so, ml, mm, pm) and "name" are not
+  treated as domains without a scheme. Not detected: obfuscated hosts ("evil dot com", "evil[.]com"), IP hosts
+  written in decimal or hex (the URL parser's canonical dotted form is compared), domains inside encoded or
+  compressed data, and hosts of other schemes. Without configured lists the guardrail finds nothing.
 corpus: corpus/url.domains/
