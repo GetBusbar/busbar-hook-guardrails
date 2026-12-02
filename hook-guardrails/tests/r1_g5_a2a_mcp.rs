@@ -78,6 +78,7 @@ fn f215_a2a_duplicate_text_and_bytes_are_all_screened() {
 }
 
 #[test]
+// Behaviour guard: kinds under the indexed lookup. Bounded work: r1rev_g5_a2a_mcp::a2a_history_roles_bounded_work.
 fn f270_a2a_long_history_keeps_roles() {
     let mut body = String::from(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"task\",\"id\":\"t\",\"history\":[",
@@ -115,6 +116,7 @@ fn f270_a2a_long_history_keeps_roles() {
 }
 
 #[test]
+// Behaviour guard: join and restart under the index. Bounded work: r1rev_g5_a2a_mcp::a2a_artifact_join_bounded_work.
 fn f319_a2a_many_artifacts_join_and_restart() {
     let mut body = String::new();
     for i in 0..500 {
@@ -172,6 +174,7 @@ fn f209_mcp_malformed_stream_event_fails_non_json_is_skipped() {
 }
 
 #[test]
+// Behaviour guard: kinds under the hashed lookups. Bounded work: r1rev_g5_a2a_mcp::mcp_*_bounded_work.
 fn f271_mcp_many_answers_and_blobs_keep_their_kinds() {
     let mut body = String::from("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"t\",\"inputResponses\":{");
     for i in 0..2000 {

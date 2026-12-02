@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn role_lookup_many_messages_first_role_wins() {
-        // F267/F313: roles are looked up by binary search; kinds stay those of a linear first-match scan.
+        // F267/F313 behaviour guard: kinds stay those of a first-match scan (bounded work: role_lookup_bounded_work).
         let mut body = String::from("{\"messages\":[");
         for i in 0..2000 {
             if i > 0 {
@@ -509,6 +509,49 @@ mod tests {
         assert!(t.contains(&(SpanKind::ToolResult, true, "m1".to_string())));
         assert!(t.contains(&(SpanKind::System, true, "m1998".to_string())));
         assert!(t.contains(&(SpanKind::ToolResult, true, "m1999".to_string())));
+    }
+
+    #[test]
+    fn role_lookup_bounded_work() {
+        // F267/F313: one role lookup per string. 400k messages take seconds with the binary search, even in a
+        // debug build; the old first-match scan (two roles per message) made about 1.6e11 comparisons over a
+        // 19 MB array. Most messages are empty, so they cost a lookup but make no stream.
+        const N: usize = 400_000;
+        const LIMIT: u64 = 30;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut body = String::with_capacity(N * 32);
+            body.push_str("{\"messages\":[");
+            for i in 0..N {
+                if i > 0 {
+                    body.push(',');
+                }
+                let (role, text) = if i % 100_000 == 1 {
+                    ("tool", format!("m{i}"))
+                } else if i % 100_000 == 0 {
+                    ("system", format!("m{i}"))
+                } else {
+                    ("user", String::new())
+                };
+                body.push_str(&format!(
+                    "{{\"role\":\"{role}\",\"role\":\"user\",\"content\":\"{text}\"}}"
+                ));
+            }
+            body.push_str("]}");
+            let _ = tx.send(texts(&parse(
+                body.as_bytes(),
+                Direction::Send,
+                "application/json",
+            )));
+        });
+        let t = rx
+            .recv_timeout(std::time::Duration::from_secs(LIMIT))
+            .unwrap_or_else(|e| panic!("no result within {LIMIT}s ({e:?}): role lookup unbounded"));
+        assert_eq!(t.len(), 2 * N / 100_000);
+        assert!(t.contains(&(SpanKind::System, true, "m0".to_string())));
+        assert!(t.contains(&(SpanKind::ToolResult, true, "m1".to_string())));
+        assert!(t.contains(&(SpanKind::System, true, "m300000".to_string())));
+        assert!(t.contains(&(SpanKind::ToolResult, true, "m300001".to_string())));
     }
 
     #[test]
