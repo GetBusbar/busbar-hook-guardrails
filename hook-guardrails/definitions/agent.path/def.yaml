@@ -32,4 +32,5 @@ guarantee: >
   Literal paths only, after URL-decoding (up to three rounds), backslash conversion and "." / ".." resolution.
   A path built at run time (shell variables, string concatenation, symlinks, globs) is not resolved. The
   outside-root variant is off until the operator sets params {"roots": [...]}, and only judges absolute paths
-  and "~/" paths. Sensitive-path detection is a fixed list, not a policy.
+  and "~/" paths, compared with letter case kept (drive-letter paths ignore case). Sensitive-path detection
+  is a fixed list, not a policy.

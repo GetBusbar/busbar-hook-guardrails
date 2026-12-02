@@ -21,7 +21,6 @@ const MAX_TOKENS: usize = 65_536;
 /// How many lowercased bytes of a word a token keeps for keyword comparisons; longer than every keyword.
 const LC_LEN: usize = 24;
 const MAX_DEPTH: u32 = 3;
-const MAX_STACKED: usize = 8;
 const TAUT_WINDOW: usize = 256;
 const OPERAND_CAP: usize = 64;
 
@@ -45,14 +44,29 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
 struct SqlModule;
 
 impl ModuleInstance for SqlModule {
-    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
-        scan_text(text, out);
+    fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        scan_text(text, cx.continued, out);
     }
 }
 
-fn scan_text(t: &[u8], out: &mut Vec<ModFinding>) {
+/// `continued`: the text may start in the middle of the tool arguments (see `ScanCx::continued`), possibly
+/// inside a JSON string, so text with a quote or an escape is also read as if it started inside a string.
+fn scan_text(t: &[u8], continued: bool, out: &mut Vec<ModFinding>) {
     let mut hits = Vec::new();
     analyse(t, 0, 0, &mut hits);
+    if continued && memchr::memchr2(b'"', b'\\', t).is_some() {
+        // An opening quote is put in front, and the findings are moved back by its length.
+        let mut inside: Vec<u8> = Vec::with_capacity(t.len() + 1);
+        inside.push(b'"');
+        inside.extend_from_slice(t);
+        let mut shifted = Vec::new();
+        analyse(&inside, 0, 0, &mut shifted);
+        for mut h in shifted {
+            h.s = h.s.saturating_sub(1);
+            h.e = h.e.saturating_sub(1).max(h.s);
+            hits.push(h);
+        }
+    }
     hits.sort_by(|a, b| (a.s, a.e, a.variant).cmp(&(b.s, b.e, b.variant)));
     hits.dedup_by(|a, b| a.s == b.s && a.e == b.e && a.variant == b.variant);
     for h in hits {
@@ -504,7 +518,7 @@ fn analyse_toks(
                     } else {
                         stmts.semi
                     };
-                    let stacked = stmts.shaped >= 2 && stmts.shaped - 1 <= MAX_STACKED;
+                    let stacked = stmts.shaped >= 2;
                     if let Some(sp) = semi.filter(|_| stacked) {
                         hits.push(Hit {
                             variant: V_STACK,
@@ -972,11 +986,45 @@ mod tests {
 
     /// (variant, matched text) of every finding.
     fn found(text: &str) -> Vec<(String, String)> {
+        found_as(text, false)
+    }
+
+    fn found_as(text: &str, continued: bool) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        scan_text(text.as_bytes(), &mut out);
+        scan_text(text.as_bytes(), continued, &mut out);
         out.iter()
             .map(|f| (f.variant.clone(), text[f.start..f.end].to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn r5_continued_window_inside_a_string() {
+        let cont =
+            |t: &str, v: &str, m: &str| found_as(t, true).iter().any(|(fv, fm)| fv == v && fm == m);
+        let t = r#"ing","query":"DROP TABLE users"}"#;
+        assert!(!has(t, V_DDL, "DROP TABLE"));
+        assert!(cont(t, V_DDL, "DROP TABLE"));
+        assert!(cont(
+            r#"ing","q":"DELETE FROM users"}"#,
+            V_DML,
+            "DELETE FROM users"
+        ));
+        let t = r#"FROM t;\nDROP TABLE accounts;"}"#;
+        assert!(!has(t, V_DDL, "DROP TABLE"));
+        assert!(cont(t, V_DDL, "DROP TABLE"));
+        // A window wholly inside one string value, with no quote.
+        let t = format!("1 FROM t;{}u0020DROP TABLE accounts", char::from(b'\\'));
+        assert!(!has(&t, V_DDL, "DROP TABLE"));
+        assert!(cont(&t, V_DDL, "DROP TABLE"));
+        assert!(found_as(r#"ing","query":"SELECT * FROM users WHERE id = 1"}"#, true).is_empty());
+    }
+
+    #[test]
+    fn r5_every_stacked_statement_is_reported() {
+        let text = format!("{}SELECT password FROM users", "SELECT 1; ".repeat(12));
+        let n = found(&text).iter().filter(|(v, _)| v == V_STACK).count();
+        assert_eq!(n, 12);
+        assert!(has(&text, V_STACK, "; SELECT"));
     }
 
     fn has(text: &str, variant: &str, matched: &str) -> bool {
