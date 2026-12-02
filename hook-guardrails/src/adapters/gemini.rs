@@ -207,6 +207,9 @@ struct Walk<'b> {
     logprobs: bool,
     // Response chunk.
     cand_index: Vec<(u32, u32)>,
+    /// A candidate `index` that is not a whole `u32` (or `null`): keyed by its array position it could join
+    /// another candidate's stream, so a stream event with one fails instead.
+    bad_index: bool,
     finished: Vec<u32>,
     extra: Vec<JStr>,
     usage_seen: bool,
@@ -225,6 +228,7 @@ impl<'b> Walk<'b> {
             tool_desc: Vec::new(),
             logprobs: false,
             cand_index: Vec::new(),
+            bad_index: false,
             finished: Vec::new(),
             extra: Vec::new(),
             usage_seen: false,
@@ -268,11 +272,13 @@ impl<'b> Walk<'b> {
         }
     }
 
-    /// The candidate index of array position `pos` (`cand_index` is in walk order, so sorted by position).
+    /// The candidate index of array position `pos` (`cand_index` is in walk order, so sorted by position). A
+    /// duplicate `index` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go)
+    /// reads it.
     fn cand_of(&self, pos: u32) -> u32 {
-        let i = self.cand_index.partition_point(|(p, _)| *p < pos);
-        self.cand_index
-            .get(i)
+        let i = self.cand_index.partition_point(|(p, _)| *p <= pos);
+        i.checked_sub(1)
+            .and_then(|i| self.cand_index.get(i))
             .filter(|(p, _)| *p == pos)
             .map_or(pos, |(_, c)| *c)
     }
@@ -321,6 +327,11 @@ impl<'a> Visitor<'a> for Walk<'a> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        if self.mode == Mode::Chunk && at(p, &["candidates", "*", "index"]) {
+            // A string index is not a candidate index either.
+            self.bad_index = true;
+            return;
+        }
         if let Some((_, d)) = self.part_at(p) {
             if p.len() <= d {
                 return;
@@ -445,10 +456,15 @@ impl<'a> Visitor<'a> for Walk<'a> {
             }
             Mode::Chunk => {
                 if at(p, &["candidates", "*", "index"]) {
-                    // An index past u32 is no candidate index: the array position stands.
-                    let n = index_num(raw);
-                    if let (Some(pos), Some(n)) = (index_at(p, 1), n) {
-                        self.cand_index.push((pos, n));
+                    // An index that is not a whole u32 is no candidate index; keying it by its array position
+                    // could join another candidate's stream, so a stream event with one fails.
+                    match index_num(raw) {
+                        Some(n) => {
+                            if let Some(pos) = index_at(p, 1) {
+                                self.cand_index.push((pos, n));
+                            }
+                        }
+                        None => self.bad_index |= raw != b"null",
                     }
                 } else if at(p, &["usageMetadata", "thoughtsTokenCount"])
                     && index_num(raw).is_some_and(|n| n > 0)
@@ -754,6 +770,9 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         // as far as it goes; a malformed one can't be screened, so the body fails.
         walk_one(&buf[..ev.data_end], ev.data_start, &mut w)
             .map_err(|_| ParseError::Malformed("gemini stream event"))?;
+        if w.bad_index {
+            return Err(ParseError::Malformed("gemini stream event"));
+        }
         w.finish();
         j.chunk(out, buf, &w);
     }
@@ -854,7 +873,12 @@ fn parse_elements(
             return Err(i);
         }
         let mut w = Walk::new(buf, Mode::Chunk);
-        match json::walk(buf, i, &mut w) {
+        let walked = json::walk(buf, i, &mut w);
+        if w.bad_index && walked.is_ok() {
+            // An element with a candidate index that can't key a stream: its text would join the wrong one.
+            return Err(usize::MAX);
+        }
+        match walked {
             Ok(End::Complete(end)) => {
                 w.finish();
                 j.chunk(out, buf, &w);
@@ -1193,16 +1217,15 @@ mod tests {
     }
 
     #[test]
-    fn candidate_index_past_u32_does_not_merge_candidates() {
+    fn candidate_index_past_u32_fails_the_event() {
+        // Keyed by its array position, such a candidate could join another candidate's stream.
         let body = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"first\"}],\"role\":\"model\"},\"index\":0},",
             "{\"content\":{\"parts\":[{\"text\":\"second\"}],\"role\":\"model\"},\"index\":4294967296}]}\n\n",
         );
-        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
-        let t = texts(&out);
-        assert_eq!(t.len(), 2);
-        find(&t, "first");
-        find(&t, "second");
+        let c = cx(Direction::Output, "text/event-stream", 0);
+        let mut out = Parsed::default();
+        assert!(ADAPTER.parse(body.as_bytes(), &c, &mut out).is_err());
     }
 
     #[test]
