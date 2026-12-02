@@ -5,15 +5,18 @@
 //!
 //! Params: `{"max": {"max_tokens": 4096, "temperature": 1.0}, "deny": ["logit_bias", "tools"]}`.
 //!
-//! A parameter name is looked up at the top level of the body and inside the known nested containers
-//! `generationConfig` / `generation_config` (Gemini) and `inferenceConfig` / `inference_config` (Bedrock),
-//! both under its own name and its camelCase form, plus these aliases: `max_tokens`, `max_completion_tokens`
-//! and `max_output_tokens` also match `maxOutputTokens` and `maxTokens`; `n` also matches `candidateCount`.
+//! A parameter name is looked up under that name at the top level of the body. Inside the known nested
+//! containers `generationConfig` / `generation_config` (Gemini) and `inferenceConfig` / `inference_config`
+//! (Bedrock) it is looked up under its own name and its camelCase form, plus these aliases (in either case):
+//! `max_tokens`, `max_completion_tokens` and `max_output_tokens` also match `maxOutputTokens` and `maxTokens`;
+//! `n` also matches `candidateCount`. A `max` value may be a number or a string holding one (protobuf JSON, as
+//! Gemini reads it, accepts both).
 //!
 //! A `deny` entry is a finding when the parameter is present with a non-null value. A body that is not JSON is
 //! not checked, except that a JSON Lines body is checked line by line (a line may hold the request under
-//! `body`). A body this module can't screen (JSON nested deeper than the parser's limit, or a JSON Lines body
-//! with more than `MAX_LINES` requests) is reported under every configured variant (fail closed).
+//! `body`). A body this module can't screen (JSON nested deeper than the parser's limit, JSON the parser refuses
+//! that other parsers accept, or a JSON Lines body with more than `MAX_LINES` requests) is reported under every
+//! configured variant (fail closed).
 
 use serde_json::Value;
 
@@ -76,10 +79,19 @@ fn nested_keys(name: &str) -> Vec<String> {
     let mut keys = vec![name.to_owned(), camel(name)];
     match name {
         "max_tokens" | "max_completion_tokens" | "max_output_tokens" => {
-            keys.push("maxOutputTokens".to_owned());
-            keys.push("maxTokens".to_owned());
+            for k in [
+                "maxOutputTokens",
+                "maxTokens",
+                "max_output_tokens",
+                "max_tokens",
+            ] {
+                keys.push(k.to_owned());
+            }
         }
-        "n" => keys.push("candidateCount".to_owned()),
+        "n" => {
+            keys.push("candidateCount".to_owned());
+            keys.push("candidate_count".to_owned());
+        }
         _ => {}
     }
     keys.sort();
@@ -101,11 +113,42 @@ fn any_value(obj: &serde_json::Map<String, Value>, p: &Param, f: impl Fn(&Value)
     })
 }
 
-/// serde_json refused a document only because it nests deeper than its recursion limit. serde_json stops at the
-/// limit before reading the rest, so the document must also be one balanced array or object: text that merely
-/// starts with many `[` or `{` is not JSON.
-fn too_deep(e: &serde_json::Error, doc: &[u8]) -> bool {
-    e.to_string().starts_with("recursion limit exceeded") && balanced(doc)
+/// A `max` parameter's value as a number: a JSON number, or a string holding one (protobuf JSON accepts a string
+/// for a numeric field).
+fn number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// serde_json errors on JSON that the grammar allows (RFC 8259 leaves number range and lone surrogates to the
+/// implementation) or that common lenient parsers accept (`NaN`, `Infinity`, `-Infinity`, raw control
+/// characters, invalid UTF-8, a trailing comma): a provider may still read the request.
+const LENIENT: [&str; 8] = [
+    "number out of range",
+    "lone leading surrogate",
+    "unexpected end of hex escape",
+    "invalid unicode code point",
+    "control character",
+    "expected value",
+    "invalid number",
+    "trailing comma",
+];
+
+/// serde_json refused a document that is JSON this module could not read: valid JSON nested deeper than its
+/// recursion limit, or a document that starts like JSON and fails only on what other parsers accept. serde_json
+/// stops at the recursion limit before reading the rest, so the document must also be one balanced array or
+/// object: text that merely starts with many `[` or `{` is not JSON.
+fn unreadable(e: &serde_json::Error, doc: &[u8]) -> bool {
+    let msg = e.to_string();
+    if msg.starts_with("recursion limit exceeded") {
+        return balanced(doc);
+    }
+    !e.is_eof()
+        && matches!(doc.trim_ascii_start().first(), Some(b'{' | b'['))
+        && LENIENT.iter().any(|p| msg.starts_with(p))
 }
 
 /// Is `doc` one JSON array or object whose brackets balance (strings skipped), with only whitespace around it?
@@ -220,7 +263,7 @@ impl ParamsLimit {
         let over = self
             .max
             .iter()
-            .any(|(p, limit)| any_value(obj, p, |v| v.as_f64().is_some_and(|n| n > *limit)));
+            .any(|(p, limit)| any_value(obj, p, |v| number(v).is_some_and(|n| n > *limit)));
         let denied = self.deny.iter().any(|p| any_value(obj, p, |_| true));
         (over, denied)
     }
@@ -247,9 +290,9 @@ impl ModuleInstance for ParamsLimit {
         let (over, denied) = match serde_json::from_slice::<Value>(cx.bytes) {
             Ok(v) => self.check_value(&v),
             Err(e) => {
-                // Content that could not be screened: valid JSON nested too deeply to read, or JSON Lines
-                // past the line cap.
-                let mut unscreened = too_deep(&e, cx.bytes);
+                // Content that could not be screened: JSON this module could not read (nested too deeply, or
+                // refused by serde_json although other parsers accept it), or JSON Lines past the line cap.
+                let mut unscreened = unreadable(&e, cx.bytes);
                 let (mut over, mut denied) = (false, false);
                 // Only lines that are JSON count toward the cap: a long non-JSON body is not JSON Lines.
                 let mut lines = 0usize;
@@ -268,7 +311,7 @@ impl ModuleInstance for ParamsLimit {
                             over |= o;
                             denied |= d;
                         }
-                        Err(e) => unscreened |= too_deep(&e, line),
+                        Err(e) => unscreened |= unreadable(&e, line),
                     }
                 }
                 if unscreened {
@@ -414,8 +457,64 @@ mod tests {
     #[test]
     fn non_numeric_value_is_not_over_max() {
         let p = json!({"max": {"max_tokens": 10}});
-        assert!(run(p.clone(), r#"{"max_tokens": "999"}"#).is_empty());
+        assert!(run(p.clone(), r#"{"max_tokens": "big"}"#).is_empty());
+        assert!(run(p.clone(), r#"{"max_tokens": "5"}"#).is_empty());
         assert!(run(p, r#"{"max_tokens": null}"#).is_empty());
+    }
+
+    #[test]
+    fn numeric_string_is_compared() {
+        // protobuf JSON (Gemini) reads a string as a number for a numeric field.
+        let p = json!({"max": {"maxOutputTokens": 4096}});
+        assert_eq!(
+            run(
+                p.clone(),
+                r#"{"generationConfig": {"maxOutputTokens": "999999"}}"#
+            ),
+            ["over-max"]
+        );
+        let p = json!({"max": {"max_tokens": 10}});
+        assert_eq!(run(p, r#"{"max_tokens": " 999 "}"#), ["over-max"]);
+    }
+
+    #[test]
+    fn snake_case_aliases_in_containers() {
+        let p = json!({"max": {"max_tokens": 4096, "n": 1}});
+        assert_eq!(
+            run(
+                p.clone(),
+                r#"{"generation_config": {"max_output_tokens": 65536}}"#
+            ),
+            ["over-max"]
+        );
+        assert_eq!(
+            run(
+                p.clone(),
+                r#"{"generation_config": {"candidate_count": 4}}"#
+            ),
+            ["over-max"]
+        );
+        assert!(run(p, r#"{"generation_config": {"max_output_tokens": 100}}"#).is_empty());
+    }
+
+    #[test]
+    fn json_the_parser_refuses_fails_closed() {
+        let p = json!({"max": {"max_tokens": 4096}, "deny": ["logit_bias"]});
+        for body in [
+            r#"{"model":"m","max_tokens":200000,"messages":[{"role":"user","content":"hi \ud800"}]}"#,
+            r#"{"model":"m","max_tokens":1e999,"logit_bias":{"50256":-100}}"#,
+            r#"{"max_tokens":1000000,"temperature":NaN}"#,
+            r#"{"max_tokens":1000000,"temperature":-Infinity}"#,
+        ] {
+            assert_eq!(run(p.clone(), body), ["over-max", "denied-param"], "{body}");
+        }
+        // The same in one line of a JSON Lines body.
+        let jsonl =
+            "{\"body\":{\"max_tokens\":1}}\n{\"body\":{\"max_tokens\":9,\"temperature\":NaN}}\n";
+        assert_eq!(run(p.clone(), jsonl), ["over-max", "denied-param"]);
+        // Text that no parser reads as JSON is still not checked.
+        assert!(run(p.clone(), "{{{{").is_empty());
+        assert!(run(p, "see below\nnot json").is_empty());
     }
 
     #[test]
