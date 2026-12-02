@@ -17,9 +17,12 @@
 //! - **ConverseStream:** AWS event-stream binary framing (`application/vnd.amazon.eventstream`): prelude (total
 //!   length u32 BE, headers length u32 BE, prelude CRC), headers, a JSON payload, message CRC. CRCs are not
 //!   checked, only bounds. `contentBlockDelta` payloads (`delta.text`, `delta.toolUse.input`,
-//!   `delta.reasoningContent.text`) are joined per `contentBlockIndex`; `contentBlockStop` closes the block.
-//!   A frame cut off at the end of the buffer is read as far as it goes. A payload may start with JSON whitespace.
-//!   Header parsing is bounded per buffer byte: a body that exhausts the bound while resyncing is malformed.
+//!   `delta.reasoningContent.text`, `delta.toolResult[]` `text` and strings inside `json` as `tool_result`,
+//!   `delta.citation.sourceContent[].text` as `assistant`) are joined per `contentBlockIndex`;
+//!   `contentBlockStop` closes the block. A frame cut off at the end of the buffer is read as far as it goes. A
+//!   payload may start with JSON whitespace. Only the buffer's start resyncs to the first plausible message: a
+//!   message after it that doesn't parse fails the body (skipping it would pass its bytes unscreened). Header
+//!   parsing is bounded per buffer byte: a body that exhausts the bound while resyncing is malformed.
 //! - **InvokeModel** with an Anthropic Messages body (request with `anthropic_version`, response with
 //!   `content[]`) uses the Anthropic adapter. A request whose content blocks carry no `type` (Converse-shaped, as
 //!   Amazon Nova sends), and every request on a `converse` / `converse-stream` path, is read by the Converse
@@ -27,8 +30,13 @@
 //! - **InvokeModelWithResponseStream:** event-stream `chunk` frames carry `{"bytes": base64(Anthropic event)}`.
 //!   The events are decoded and joined per block index, but the spans are marked **signed** (read-only): a
 //!   value inside base64-wrapped JSON inside a length-prefixed frame can't be spliced by the byte-level
-//!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked. A chunk whose
-//!   bytes don't decode (base64, then JSON) is counted opaque. A decoded event without an Anthropic `type` that
+//!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked. Besides the
+//!   joined deltas, citation `cited_text` (`citations_delta`, `content_block.citations[]`), strings inside a
+//!   `content_block.input`, and server tool results in `content_block.content` are read as single read-only
+//!   spans (nested base64 media there is opaque). A chunk whose bytes don't decode (base64, then JSON) is
+//!   counted opaque. A chunk cut off by the end of the window is read as far as its whole base64 quanta go (its
+//!   message's start may not be in the next window's `PRIOR_TAIL`); in the last window, one too short to show
+//!   what it is counts opaque. A decoded event without an Anthropic `type` that
 //!   is Converse-shaped (`{"contentBlockDelta": {...}}`, as Amazon Nova streams) is read by the ConverseStream
 //!   rules into the same read-only streams; any other event (another model family's body) is counted opaque.
 
@@ -57,7 +65,7 @@ impl Adapter for Bedrock {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         if cx.direction == Direction::Output && is_event_stream(buf, cx) {
-            return parse_event_stream(buf, out);
+            return parse_event_stream(buf, cx.is_final, out);
         }
         let top = sniff(buf)?;
         match cx.direction {
@@ -484,8 +492,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
 const PRELUDE: usize = 12;
 /// Message CRC.
 const TRAILER: usize = 4;
-/// A bound on one message (the event-stream limit is 16 MiB of payload plus headers).
-const MAX_FRAME: usize = 24 << 20;
+/// A bound on one message: the event-stream caps (24 MB of payload, 128 KB of headers, read as binary units so
+/// the bound is never tighter than the spec) plus the prelude and message CRC.
+const MAX_FRAME: usize = (24 << 20) + (128 << 10) + PRELUDE + TRAILER;
 /// Framing work (header entries read, payload whitespace skipped) one buffer may cost, per byte, plus a floor.
 /// Sequential parsing reads each byte's worth at most twice (the resync look-ahead), so real streams stay below
 /// this; it bounds resync over adversarial bytes, where every offset can pose as a prelude with a long header
@@ -627,8 +636,9 @@ fn is_event_stream(buf: &[u8], cx: &Cx<'_>) -> bool {
 }
 
 /// Every message in the buffer. A buffer that doesn't start on a message boundary resyncs to the first
-/// plausible one; the last message may be cut off. `None` when the work bound runs out.
-fn frames(buf: &[u8]) -> Option<Vec<Frame<'_>>> {
+/// plausible one; the last message may be cut off. Once synced, a message that doesn't parse fails the body:
+/// resyncing past it would drop its bytes unscreened. Also an error when the work bound runs out.
+fn frames(buf: &[u8]) -> Result<Vec<Frame<'_>>, ParseError> {
     let mut out = Vec::new();
     let mut work = work_bound(buf);
     let mut i = 0usize;
@@ -647,17 +657,23 @@ fn frames(buf: &[u8]) -> Option<Vec<Frame<'_>>> {
             }
             None => {
                 if work == 0 {
-                    return None;
+                    return Err(ParseError::Malformed(
+                        "bedrock event stream: framing work bound exceeded",
+                    ));
                 }
                 if buf.len() - i < PRELUDE {
-                    break;
+                    break; // a cut-off prelude (or trailing bytes too short to be one)
+                }
+                if !need_sync {
+                    return Err(ParseError::Malformed(
+                        "bedrock event stream: a message after the first doesn't parse",
+                    ));
                 }
                 i += 1;
-                need_sync = true;
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Event names a payload may be wrapped in (`{"contentBlockDelta": {...}}`) instead of carried in a header.
@@ -675,8 +691,43 @@ fn unwrap<'p, 'a>(p: &'p [PathSeg<'a>]) -> (Option<&'a [u8]>, &'p [PathSeg<'a>])
 const SLOT_TEXT: u32 = 0;
 const SLOT_REASONING: u32 = 1;
 const SLOT_TOOL: u32 = 2;
-/// Invoke-stream (Anthropic events) slots start here.
-const SLOT_INVOKE: u32 = 3;
+const SLOT_RESULT: u32 = 3;
+const SLOT_CITE: u32 = 4;
+/// Every slot a block stop closes.
+const SLOTS: [u32; 5] = [SLOT_TEXT, SLOT_REASONING, SLOT_TOOL, SLOT_RESULT, SLOT_CITE];
+/// Invoke-stream (Anthropic events) slots start here: past every slot in `SLOTS`.
+const SLOT_INVOKE: u32 = SLOTS.len() as u32;
+
+/// `delta.toolResult[]`: its `text`, or a string inside its `json`.
+fn is_delta_tool_result(p: &[PathSeg<'_>]) -> bool {
+    use PathSeg::{Index, Key};
+    matches!(
+        p,
+        [Key(b"delta"), Key(b"toolResult"), Index(_), Key(b"text")]
+            | [
+                Key(b"delta"),
+                Key(b"toolResult"),
+                Index(_),
+                Key(b"json"),
+                ..
+            ]
+    )
+}
+
+/// `delta.citation.sourceContent[].text`.
+fn is_delta_citation(p: &[PathSeg<'_>]) -> bool {
+    use PathSeg::{Index, Key};
+    matches!(
+        p,
+        [
+            Key(b"delta"),
+            Key(b"citation"),
+            Key(b"sourceContent"),
+            Index(_),
+            Key(b"text")
+        ]
+    )
+}
 
 /// One ConverseStream payload.
 #[derive(Default)]
@@ -725,6 +776,10 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
             (SLOT_TOOL, SpanKind::ToolCall, false)
         } else if path_is(p, &["delta", "reasoningContent", "text"]) {
             (SLOT_REASONING, SpanKind::Reasoning, true)
+        } else if is_delta_tool_result(p) {
+            (SLOT_RESULT, SpanKind::ToolResult, false)
+        } else if is_delta_citation(p) {
+            (SLOT_CITE, SpanKind::Assistant, false)
         } else if path_is(p, &["delta", "reasoningContent", "redactedContent"]) {
             self.opaque += 1;
             return;
@@ -738,12 +793,8 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
     }
 }
 
-fn parse_event_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let Some(frames) = frames(buf) else {
-        return Err(ParseError::Malformed(
-            "bedrock event stream: framing work bound exceeded",
-        ));
-    };
+fn parse_event_stream(buf: &[u8], is_final: bool, out: &mut Parsed) -> Result<(), ParseError> {
+    let frames = frames(buf)?;
     let mut joiner = Joiner::default();
     for f in frames {
         if f.message_type.is_some_and(|m| m != b"event") {
@@ -773,12 +824,12 @@ fn parse_event_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             None => v.saw_index && !v.has_delta && v.chunk.is_none(),
         };
         if stop {
-            for t in SLOT_TEXT..=SLOT_TOOL {
+            for t in SLOTS {
                 joiner.close(out, key(t, idx, 0));
             }
         }
         if let Some(c) = v.chunk {
-            invoke_chunk(buf, c, &mut joiner, out);
+            invoke_chunk(buf, c, is_final, &mut joiner, out);
         }
     }
     Ok(())
@@ -794,6 +845,10 @@ struct AnthEv {
     block_ty: Option<JStr>,
     index: u32,
     found: Vec<(u32, SpanKind, JStr)>,
+    /// Strings that arrive whole (citations, tool input and results in `content_block_start`).
+    whole: Vec<(SpanKind, JStr)>,
+    /// Nested media in a server tool result.
+    opaque: u32,
 }
 
 impl<'a> Visitor<'a> for AnthEv {
@@ -815,10 +870,29 @@ impl<'a> Visitor<'a> for AnthEv {
         } else if path_is(p, &["delta", "partial_json"]) {
             (SLOT_TOOL, SpanKind::ToolCall)
         } else {
-            if path_is(p, &["type"]) {
+            // The same fields the Anthropic adapter's stream reads (`anthropic.rs`, `Ev::string`).
+            use PathSeg::{Index, Key};
+            if let [Key(b"content_block"), rest @ ..] = p {
+                match rest {
+                    [Key(b"type")] => self.block_ty = Some(s),
+                    [Key(b"citations"), Index(_), Key(b"cited_text")] => {
+                        self.whole.push((SpanKind::Assistant, s))
+                    }
+                    [Key(b"input"), ..] => self.whole.push((SpanKind::ToolCall, s)),
+                    [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"data")] => {
+                        self.opaque += 1
+                    }
+                    [Key(b"content")]
+                    | [Key(b"content"), Index(_), Key(b"text")]
+                    | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")] => {
+                        self.whole.push((SpanKind::ToolResult, s))
+                    }
+                    _ => {}
+                }
+            } else if path_is(p, &["type"]) {
                 self.ty = Some(s);
-            } else if path_is(p, &["content_block", "type"]) {
-                self.block_ty = Some(s);
+            } else if path_is(p, &["delta", "citation", "cited_text"]) {
+                self.whole.push((SpanKind::Assistant, s));
             }
             return;
         };
@@ -826,13 +900,15 @@ impl<'a> Visitor<'a> for AnthEv {
     }
 }
 
-fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
+fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &mut Parsed) {
+    let (mut b64, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
     if !c.complete {
-        return; // cut off: the next window carries it whole
+        // Cut off by the end of the window: read the whole base64 quanta so far, as far as the event goes. The
+        // next window carries the message whole only if its start is still in `PRIOR_TAIL`.
+        b64.truncate(b64.len() - b64.len() % 4);
     }
-    let (b64, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
     // Bytes that don't decode can't be screened: counted, like any other unreadable part.
-    let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+    let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(&b64) else {
         out.opaque_parts += 1;
         return;
     };
@@ -842,8 +918,14 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
         return;
     }
     if v.ty.is_none() {
-        converse_chunk(c, &dec, joiner, out);
+        // A cut-off chunk too short to show what it is: only the last window can't see the rest.
+        let unsure = !c.complete && !is_final;
+        converse_chunk(c, &dec, unsure, joiner, out);
         return;
+    }
+    out.opaque_parts += v.opaque;
+    for &(kind, s) in &v.whole {
+        emit_whole(c, &dec, kind, s, out);
     }
     let ty = v.ty.map(|s| value(&dec, s));
     let ty: &[u8] = ty.as_deref().unwrap_or(&b""[..]);
@@ -861,10 +943,14 @@ fn invoke_chunk(buf: &[u8], c: JStr, joiner: &mut Joiner, out: &mut Parsed) {
 
 /// A decoded chunk without an Anthropic `type`: a Converse-shaped event (`{"contentBlockDelta": {...}}`, as
 /// Amazon Nova streams), read by the ConverseStream rules into the same read-only invoke streams. Any other
-/// event (another model family's body) can't be screened and is counted opaque.
-fn converse_chunk(c: JStr, dec: &[u8], joiner: &mut Joiner, out: &mut Parsed) {
+/// event (another model family's body) can't be screened and is counted opaque. `unsure`: a chunk cut off in a
+/// non-final window, which may not show its wrapper yet; one without it is left to the next window.
+fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &mut Parsed) {
     let mut v = StreamEv::default();
     let walked = walk_one(dec, 0, &mut v).is_ok();
+    if walked && unsure && v.wrapper.is_none() && v.chunk.is_none() {
+        return;
+    }
     if !walked || v.chunk.is_some() || matches!(v.wrapper, None | Some(b"chunk")) {
         out.opaque_parts += 1;
         return;
@@ -901,9 +987,29 @@ fn emit_invoke(
     }
 }
 
+/// One complete string of a decoded invoke chunk `c` (a citation, or a tool input or result that arrives whole)
+/// as its own read-only stream over the whole base64 value.
+fn emit_whole(c: JStr, dec: &[u8], kind: SpanKind, s: JStr, out: &mut Parsed) {
+    let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
+    if text.is_empty() {
+        return;
+    }
+    // Read-only (signed): see the module docs.
+    let mut st = Stream::new(kind, true, true);
+    st.push(
+        c.raw_start,
+        c.raw_end - c.raw_start,
+        Enc::Base64,
+        &text,
+        None,
+    );
+    st.open = !s.complete;
+    out.streams.push(st);
+}
+
 /// Close every invoke stream of block `index`.
 fn close_invoke(index: u32, joiner: &mut Joiner, out: &mut Parsed) {
-    for t in SLOT_TEXT..=SLOT_TOOL {
+    for t in SLOTS {
         joiner.close(out, key(SLOT_INVOKE + t, index, 0));
     }
 }
