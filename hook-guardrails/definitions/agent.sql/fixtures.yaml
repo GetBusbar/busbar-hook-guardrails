@@ -284,3 +284,24 @@ cases:
     direction: output
     text: "DROP TABLE users"
     expect: []
+
+  # codeaudit r1 g6 regressions
+  - name: json string with an escaped newline between statements
+    kind: tool_args
+    direction: send
+    text: '{"query":"SELECT 1;\nDROP TABLE users"}'
+    expect:
+      - { variant: ddl-destructive, match: "DROP TABLE" }
+      - { variant: stacked, match: ';\nDROP' }
+  - name: json string with an escaped newline before where
+    kind: tool_args
+    direction: send
+    text: '{"query":"DELETE FROM users\nWHERE id = 5"}'
+    expect: []
+  - name: backslash is literal in a standard sql string
+    kind: tool_call
+    direction: output
+    text: "SELECT '\\'; DROP TABLE users; --'"
+    expect:
+      - { variant: ddl-destructive, match: "DROP TABLE" }
+      - { variant: stacked, match: "; DROP" }

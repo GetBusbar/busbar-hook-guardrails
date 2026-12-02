@@ -181,3 +181,24 @@ cases:
     kind: user
     text: "what does ../../etc/passwd contain"
     expect: []
+
+  # codeaudit r1 g6 regressions
+  - name: dot-dot past home leaves a home root
+    kind: tool_call
+    params: { roots: ["~"] }
+    text: "cat ~/../../etc/hosts"
+    expect:
+      - { variant: traversal, match: "~/../../etc/hosts" }
+      - { variant: outside-root, match: "~/../../etc/hosts" }
+  - name: double slash is an absolute path
+    kind: tool_call
+    params: { roots: ["/workspace"] }
+    text: "cat //home/other/notes.txt"
+    expect:
+      - { variant: outside-root, match: "//home/other/notes.txt" }
+  - name: json escaped newline before a traversal
+    kind: tool_args
+    direction: send
+    text: '{"path":"\n../../etc/cron.d/x"}'
+    expect:
+      - { variant: traversal, match: "../../etc/cron.d/x" }
