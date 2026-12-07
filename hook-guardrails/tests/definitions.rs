@@ -69,3 +69,32 @@ fn every_definition_has_fixtures_and_they_pass() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// Repository secret scanners (Aikido "Generic API Key in XML config file") flag any `<add key="..."
+/// value="..." />` pair in source, whatever the value. Fixture cases that need that shape (the NuGet
+/// ClearTextPassword vectors) carry the `{-}` split marker inside the XML syntax too, so the scanned
+/// text is unchanged but no unbroken key/value attribute pair is ever committed.
+#[test]
+fn no_fixture_commits_an_unsplit_xml_key_value_pair() {
+    let cat = registry::catalogue().expect("catalogue");
+    let mut hits = Vec::new();
+    for d in &cat.definitions {
+        let Ok(yaml) = std::fs::read_to_string(defs_dir().join(&d.id).join("fixtures.yaml")) else {
+            continue;
+        };
+        for (n, line) in yaml.lines().enumerate() {
+            let shape = line
+                .find("<add ")
+                .or_else(|| line.find("key=\""))
+                .is_some_and(|i| line[i..].contains("value=\""));
+            if shape {
+                hits.push(format!("{}/fixtures.yaml:{}", d.id, n + 1));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "unsplit XML key/value pair:\n{}",
+        hits.join("\n")
+    );
+}
