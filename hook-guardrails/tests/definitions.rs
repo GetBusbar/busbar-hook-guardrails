@@ -69,3 +69,68 @@ fn every_definition_has_fixtures_and_they_pass() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// Repository secret scanners (Aikido "Generic API Key in XML config file") flag any `<add key="..."
+/// value="..." />` pair in source, whatever the value. Fixture cases that need that shape (the NuGet
+/// ClearTextPassword vectors) carry the `{-}` split marker inside the XML syntax too, so the scanned
+/// text is unchanged but no unbroken key/value attribute pair is ever committed.
+#[test]
+fn no_fixture_commits_an_unsplit_xml_key_value_pair() {
+    let cat = registry::catalogue().expect("catalogue");
+    let mut hits = Vec::new();
+    for d in &cat.definitions {
+        let Ok(yaml) = std::fs::read_to_string(defs_dir().join(&d.id).join("fixtures.yaml")) else {
+            continue;
+        };
+        for (n, line) in yaml.lines().enumerate() {
+            let shape = line
+                .find("<add ")
+                .or_else(|| line.find("key=\""))
+                .is_some_and(|i| line[i..].contains("value=\""));
+            if shape {
+                hits.push(format!("{}/fixtures.yaml:{}", d.id, n + 1));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "unsplit XML key/value pair:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// Repository secret scanners read fixtures.yaml raw, before the test kit removes the `{-}` split marker.
+/// An `ftp://user:password@host` URL is flagged as a leaked credential when the marker sits inside the
+/// password, so the marker must break the `://` itself. Every fixture is checked as it sits on disk.
+#[test]
+fn fixtures_never_carry_a_whole_ftp_url_with_a_password() {
+    let cat = registry::catalogue().expect("catalogue");
+    let mut hits = Vec::new();
+    for d in &cat.definitions {
+        let Ok(yaml) = std::fs::read_to_string(defs_dir().join(&d.id).join("fixtures.yaml")) else {
+            continue;
+        };
+        for (n, line) in yaml.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            let mut rest = lower.as_str();
+            while let Some(at) = rest.find("ftp://") {
+                let tail = &rest[at + "ftp://".len()..];
+                let authority = tail
+                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '/'))
+                    .next()
+                    .unwrap_or("");
+                if let Some(userinfo) = authority.rsplit_once('@').map(|(u, _)| u) {
+                    if userinfo.contains(':') {
+                        hits.push(format!("{}/fixtures.yaml:{}: {}", d.id, n + 1, line.trim()));
+                    }
+                }
+                rest = tail;
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "split the scheme as `ftp:{{-}}//` so no scanner sees a whole credential URL:\n{}",
+        hits.join("\n")
+    );
+}

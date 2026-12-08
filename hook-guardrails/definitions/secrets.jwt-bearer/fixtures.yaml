@@ -58,7 +58,7 @@ cases:
     expect:
       - { variant: url-credentials, match: "p4ss:w0{-}rd" }
   - name: url password with parentheses
-    text: "ftp://u:s3cr(e{-})t9@files.example.com/"
+    text: "ftp:{-}//u:s3cr(e{-})t9@files.example.com/"
     expect:
       - { variant: url-credentials, match: "s3cr(e{-})t9" }
   - name: url credentials over https
@@ -67,7 +67,7 @@ cases:
       - { variant: url-credentials, match: "gh_A{-}bC123xyz" }
   - name: url credentials percent-encoded password in a url span
     kind: url
-    text: "ftp://backup:p%40ssw0rd%21@file{-}s.corp.test/"
+    text: "ftp:{-}//backup:p%40ssw0rd%21@file{-}s.corp.test/"
     expect:
       - { variant: url-credentials, match: "p%40ssw0rd%21" }
   - name: url credentials at output
@@ -77,7 +77,7 @@ cases:
     expect:
       - { variant: url-credentials, match: "Zx9-Qw7_Lm" }
   - name: url password that contains a placeholder word is still a password
-    text: "ftp://deploy:Pass{-}word2024!@files.corp.net/x"
+    text: "ftp:{-}//deploy:Pass{-}word2024!@files.corp.net/x"
     expect:
       - { variant: url-credentials, match: "Pass{-}word2024!" }
   - name: url password that contains example is still a password

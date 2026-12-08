@@ -57,7 +57,7 @@ cases:
     expect:
       - { variant: pypi-upload-token, match: "pypi{-}-AgEIcHlwaS5vcmc49McW2fGuB6voBlpT8UQJ9PO8DzldfaZd-S9k2bXstzKpmtdYdLDURNdvIL4" }
   - name: path-dependent nuget password still matches without the path (default log)
-    text: '<add key="Clea{-}rTextPassword" value="9xQm{-}P2vLr7wZ" />'
+    text: '<ad{-}d ke{-}y="Clea{-}rTextPassword" val{-}ue="9xQm{-}P2vLr7wZ" />'
     expect:
       - { variant: nuget-config-password, match: "9xQm{-}P2vLr7wZ" }
 
@@ -170,7 +170,7 @@ cases:
     text: "curl -u admin:changeme https://ex{-}ample.com/api"
     expect: []
   - name: nuget password that is an environment variable is allowlisted
-    text: '<add key="Clea{-}rTextPassword" value="%NUGE{-}T_PASSWORD%" />'
+    text: '<ad{-}d ke{-}y="Clea{-}rTextPassword" val{-}ue="%NUGE{-}T_PASSWORD%" />'
     expect: []
   - name: private key header without a body
     text: "-----BEGIN OPENSSH PRIVATE KEY----- (redacted)"

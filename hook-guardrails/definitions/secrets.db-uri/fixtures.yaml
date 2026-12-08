@@ -1,55 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 cases:
   - name: postgres url in env line
-    text: "DATA{-}BASE_URL=postgres://app:s3cr3tPw9@db.internal:5432/app"
+    text: "DATA{-}BASE_URL=postgres://app:s3cr{-}3tPw9@db.internal:5432/app"
     expect:
-      - { variant: uri, match: "s3cr3tPw9" }
+      - { variant: uri, match: "s3cr{-}3tPw9" }
   - name: postgresql with driver suffix
-    text: "engine = crea{-}te_engine('post{-}gresql+psycopg2://admin:Xk29!fQ@10.0{-}.0.5/prod')"
+    text: "engine = crea{-}te_engine('post{-}gresql+psycopg2://admin:Xk2{-}9!fQ@10.0{-}.0.5/prod')"
     expect:
-      - { variant: uri, match: "Xk29!fQ" }
+      - { variant: uri, match: "Xk2{-}9!fQ" }
   - name: mongodb srv
     text: "mongodb+srv://root:hunt{-}er2hunter@clus{-}ter0.abcde.mongodb.net/test"
     expect:
       - { variant: uri, match: "hunt{-}er2hunter" }
   - name: redis with empty user
-    text: "REDIS_URL=redis://:Zz81kd0@cache:6379/0"
+    text: "REDIS_URL=redis://:Zz8{-}1kd0@cache:6379/0"
     expect:
-      - { variant: uri, match: "Zz81kd0" }
+      - { variant: uri, match: "Zz8{-}1kd0" }
   - name: amqps
-    text: "broker amqps://guest:Rb7mQ2xP@mq.e{-}xample.com:5671/vhost"
+    text: "broker amqps://guest:Rb7m{-}Q2xP@mq.e{-}xample.com:5671/vhost"
     expect:
-      - { variant: uri, match: "Rb7mQ2xP" }
+      - { variant: uri, match: "Rb7m{-}Q2xP" }
   - name: mysql percent-encoded password
-    text: "mysql://u:p%40ss%21w0rd@h/db"
+    text: "mysql://u:p%40s{-}s%21w0rd@h/db"
     expect:
-      - { variant: uri, match: "p%40ss%21w0rd" }
+      - { variant: uri, match: "p%40s{-}s%21w0rd" }
   - name: uppercase scheme
-    text: "POSTGRES://svc:Qm4vN8zL@host/db"
+    text: "POSTGRES://svc:Qm4v{-}N8zL@host/db"
     expect:
-      - { variant: uri, match: "Qm4vN8zL" }
+      - { variant: uri, match: "Qm4v{-}N8zL" }
   - name: clickhouse in a tool result at output
-    text: "clickhouse://default:Ck9wT3rs@ch.e{-}xample.com:9440/logs"
+    text: "clickhouse://default:Ck9w{-}T3rs@ch.e{-}xample.com:9440/logs"
     kind: tool_result
     direction: output
     expect:
-      - { variant: uri, match: "Ck9wT3rs" }
+      - { variant: uri, match: "Ck9w{-}T3rs" }
   - name: sqlserver and oracle schemes
-    text: "oracle://scott:Tg7hJ2kd@ora:1521/orcl"
+    text: "oracle://scott:Tg7h{-}J2kd@ora:1521/orcl"
     expect:
-      - { variant: uri, match: "Tg7hJ2kd" }
+      - { variant: uri, match: "Tg7h{-}J2kd" }
   - name: ado.net connection string
-    text: "Server=tcp:db.e{-}xample.com,1433;Initial Catalog=sales;User ID=sa;Password=Qw3rty!uiop;Encrypt=True;"
+    text: "Server=tcp:db.e{-}xample.com,1433;Initial Catalog=sales;User ID=sa;Pass{-}word=Qw3r{-}ty!uiop;Encrypt=True;"
     expect:
-      - { variant: keyvalue, match: "Qw3rty!uiop" }
+      - { variant: keyvalue, match: "Qw3r{-}ty!uiop" }
   - name: jdbc query parameters
-    text: "jdbc:mysql://db:3306/shop?user=shop&password=Tr0ub4dor3&useSSL=true"
+    text: "jdbc:mysql://db:3306/shop?user=shop&pass{-}word=Tr0ub{-}4dor3&useSSL=true"
     expect:
-      - { variant: keyvalue, match: "Tr0ub4dor3" }
+      - { variant: keyvalue, match: "Tr0ub{-}4dor3" }
   - name: quoted Pwd
-    text: "Server=db1;Database=x;Uid=root;Pwd='P4ssw0rd9';"
+    text: "Server=db1;Database=x;Uid=root;P{-}wd='P4ss{-}w0rd9';"
     expect:
-      - { variant: keyvalue, match: "P4ssw0rd9" }
+      - { variant: keyvalue, match: "P4ss{-}w0rd9" }
   - name: placeholder password
     text: "postgres://user:password@loca{-}lhost/db"
     expect: []
