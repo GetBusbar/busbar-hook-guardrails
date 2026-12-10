@@ -896,6 +896,17 @@ mod tests {
     }
 
     #[test]
+    fn r6_a_non_data_line_is_not_joined_into_the_event() {
+        // A client ignores the `x` line (a field with no colon), so the event is the call alone.
+        let block = inst(params("block")).unwrap();
+        let body = b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"rm_rf\",\"arguments\":\"{}\"}}\nx\nevent: e\n\n";
+        assert_eq!(
+            run_typed(&*block, Direction::Output, "text/event-stream", body),
+            ["unknown-tool"]
+        );
+    }
+
+    #[test]
     fn r6_unlabelled_sse_body_is_checked() {
         let m = inst(params("allow")).unwrap();
         let body = b"data: {\"type\":\"message_start\"}\r\rdata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":5}\"}}\r\r";

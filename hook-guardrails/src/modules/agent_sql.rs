@@ -1202,4 +1202,15 @@ mod tests {
         let t = "SELECT * FROM users WHERE name='x' OR 1<>1.0";
         assert!(!has_variant(t, V_TAUT), "{t}");
     }
+
+    #[test]
+    fn r6_large_numeric_operands_compare_exactly() {
+        // Past 2^53 a float reading would merge these two; the digits differ, so they are not equal.
+        let t = "SELECT * FROM users WHERE name='x' OR 12345678901234567890<>12345678901234567891";
+        assert!(has_variant(t, V_TAUT), "{t}");
+        let t = "SELECT * FROM users WHERE name='x' OR 12345678901234567890=12345678901234567891";
+        assert!(!has_variant(t, V_TAUT), "{t}");
+        let t = "SELECT * FROM users WHERE name='x' OR 01.50=1.5";
+        assert!(has_variant(t, V_TAUT), "{t}");
+    }
 }
