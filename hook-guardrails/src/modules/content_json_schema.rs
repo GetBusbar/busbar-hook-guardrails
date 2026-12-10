@@ -129,7 +129,6 @@ impl ModuleInstance for Instance {
 
 fn check(validator: &Validator, text: &[u8], out: &mut Vec<ModFinding>) {
     let ok = match std::str::from_utf8(text) {
-        Ok(s) if s.trim().is_empty() => return,
         Ok(s) => match serde_json::from_str::<Value>(strip_fence(s)) {
             Ok(v) => validator.is_valid(&v),
             Err(_) => false,
@@ -165,5 +164,22 @@ mod tests {
         assert!(has_remote_ref(&v));
         let v: Value = serde_json::json!({"$defs": {"a": {"type": "string"}}, "$ref": "#/$defs/a"});
         assert!(!has_remote_ref(&v));
+    }
+
+    #[test]
+    fn whitespace_only_reply_emits_schema_mismatch() {
+        let schema = serde_json::json!({"type": "object"});
+        let validator = compile("content.json-schema", "default", &schema).expect("compile");
+        let cases: &[&[u8]] = &[b" ", b"  \n\t\r  ", b"```json\n   \n```"];
+        for ws in cases {
+            let mut out = Vec::new();
+            check(&validator, ws, &mut out);
+            assert_eq!(out.len(), 1, "expected schema-mismatch for {ws:?}");
+            assert_eq!(out[0].variant, VARIANT);
+            assert_eq!(
+                (out[0].start, out[0].end, out[0].decoded),
+                (0, ws.len(), true)
+            );
+        }
     }
 }
