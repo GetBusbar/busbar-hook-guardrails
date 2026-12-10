@@ -72,6 +72,8 @@ pub struct Stream {
     pub new: bool,
     /// Signed (never edited, GUARDRAILS §2).
     pub signed: bool,
+    /// Scanned only by output taps (never gates, e.g. duplicated logprob token strings).
+    pub tap_only: bool,
     /// Still growing: a streamed delta stream with no end yet, or a string cut off at the end of the buffer.
     pub open: bool,
     /// The request message this text belongs to (its index in the request's message list), when the adapter
@@ -102,6 +104,7 @@ impl Stream {
             kind,
             new,
             signed,
+            tap_only: false,
             open: false,
             msg: None,
             text: Vec::new(),

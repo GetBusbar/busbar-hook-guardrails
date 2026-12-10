@@ -83,6 +83,9 @@ enum Slot {
 /// position within `history[]`/`artifacts[]`.
 type HKey = (u32, u32, Slot, u32);
 
+/// One event or task entry within a JSON document: `(batch element, tasks[] position)`.
+type EvKey = (u32, u32);
+
 /// One part's strings, held until the whole document is read (the discriminator can come last).
 struct Part<'b> {
     holder: HKey,
@@ -141,6 +144,34 @@ impl ArtifactMeta<'_> {
     }
 }
 
+/// Per-event task identity and `final` status flag.
+#[derive(Default)]
+struct EventMeta<'b> {
+    /// Explicit `taskId` / `task_id` (v0.2/v0.3/v1.0).
+    task_id: Option<Cow<'b, [u8]>>,
+    /// `id` inside `result` / `tasks[]` / wrapper (v0.1 task id).
+    result_id: Option<Cow<'b, [u8]>>,
+    /// Top-level `id` when there is no JSON-RPC envelope (v0.1 HTTP+JSON).
+    root_id: Option<Cow<'b, [u8]>>,
+    /// The batch item carries a JSON-RPC envelope (`jsonrpc` or `result`), so top-level `id` is the RPC id.
+    has_envelope: bool,
+    final_: bool,
+}
+
+impl EventMeta<'_> {
+    fn task_ident(&self) -> &[u8] {
+        self.task_id
+            .as_deref()
+            .or(self.result_id.as_deref())
+            .or_else(|| {
+                (!self.has_envelope)
+                    .then_some(self.root_id.as_deref())
+                    .flatten()
+            })
+            .unwrap_or(&[])
+    }
+}
+
 /// One JSON document (a body, or one SSE event's data).
 struct Doc<'b> {
     buf: &'b [u8],
@@ -150,7 +181,10 @@ struct Doc<'b> {
     parts: Vec<Part<'b>>,
     /// Each artifact update's identity and append/close flags, by holder.
     artifacts: HashMap<HKey, ArtifactMeta<'b>>,
-    final_: bool,
+    /// Per-event task identity and `final` flag.
+    events: HashMap<EvKey, EventMeta<'b>>,
+    /// Distinct events seen, in visit order (for single-event fast path and deterministic batch emission).
+    event_order: Vec<EvKey>,
 }
 
 impl<'b> Doc<'b> {
@@ -161,12 +195,28 @@ impl<'b> Doc<'b> {
             holders: HashMap::new(),
             parts: Vec::new(),
             artifacts: HashMap::new(),
-            final_: false,
+            events: HashMap::new(),
+            event_order: Vec::new(),
         }
+    }
+
+    fn note_event(&mut self, ev: EvKey) {
+        if self.event_order.last() != Some(&ev) {
+            self.event_order.push(ev);
+        }
+    }
+
+    fn task_ident(&self, ev: EvKey) -> &[u8] {
+        self.events.get(&ev).map_or(&[], EventMeta::task_ident)
+    }
+
+    fn is_final(&self, ev: EvKey) -> bool {
+        self.events.get(&ev).is_some_and(|e| e.final_)
     }
 
     /// The part being read (a part's strings are contiguous in the document).
     fn part(&mut self, holder: HKey, idx: u32) -> &mut Part<'b> {
+        self.note_event((holder.0, holder.1));
         let hit = matches!(self.parts.last(), Some(x) if x.holder == holder && x.idx == idx);
         if !hit {
             self.parts.push(Part::new(holder, idx));
@@ -198,39 +248,64 @@ impl<'b> Doc<'b> {
     }
 }
 
-/// Strip the envelope: `(batch element, tasks[] slot, path relative to the A2A object)`.
-fn strip_root<'p, 'b>(
-    p: &'p [PathSeg<'b>],
-    request: bool,
-) -> Option<(u32, u32, &'p [PathSeg<'b>])> {
+/// Result of stripping the JSON-RPC / wrapper envelope from a path.
+struct RootPath<'p, 'b> {
+    batch: u32,
+    task: u32,
+    in_body: bool,
+    has_result: bool,
+    rest: &'p [PathSeg<'b>],
+}
+
+/// Strip the envelope to locate the A2A object and its batch/task slot.
+fn strip_root<'p, 'b>(p: &'p [PathSeg<'b>], request: bool) -> Option<RootPath<'p, 'b>> {
     let (batch, p) = match p {
         [PathSeg::Index(n), rest @ ..] => (*n, rest),
         _ => (0, p),
     };
     if request {
         return match p {
-            [PathSeg::Key(b"params"), PathSeg::Key(b"message"), rest @ ..] => {
-                Some((batch, 0, rest))
-            }
-            // HTTP+JSON: the body is the SendMessageRequest.
-            [PathSeg::Key(b"message" | b"request"), rest @ ..] => Some((batch, 0, rest)),
+            [PathSeg::Key(b"params"), PathSeg::Key(b"message"), rest @ ..]
+            | [PathSeg::Key(b"message" | b"request"), rest @ ..] => Some(RootPath {
+                batch,
+                task: 0,
+                in_body: true,
+                has_result: false,
+                rest,
+            }),
             _ => None,
         };
     }
-    let p = match p {
-        [PathSeg::Key(b"result"), rest @ ..] => rest,
-        _ => p,
+    let (has_result, p) = match p {
+        [PathSeg::Key(b"result"), rest @ ..] => (true, rest),
+        _ => (false, p),
     };
     Some(match p {
         // Protobuf field names too: `msg` (v0.3), `status_update`, `artifact_update`.
         [PathSeg::Key(
             b"task" | b"message" | b"msg" | b"statusUpdate" | b"status_update" | b"artifactUpdate"
             | b"artifact_update",
-        ), rest @ ..] => (batch, 0, rest),
-        [PathSeg::Key(b"tasks"), PathSeg::Index(t), rest @ ..] => {
-            (batch, t.saturating_add(1), rest)
-        }
-        _ => (batch, 0, p),
+        ), rest @ ..] => RootPath {
+            batch,
+            task: 0,
+            in_body: true,
+            has_result,
+            rest,
+        },
+        [PathSeg::Key(b"tasks"), PathSeg::Index(t), rest @ ..] => RootPath {
+            batch,
+            task: t.saturating_add(1),
+            in_body: true,
+            has_result,
+            rest,
+        },
+        _ => RootPath {
+            batch,
+            task: 0,
+            in_body: has_result,
+            has_result,
+            rest: p,
+        },
     })
 }
 
@@ -248,16 +323,67 @@ fn classify<'p, 'b>(rest: &'p [PathSeg<'b>]) -> (Slot, u32, &'p [PathSeg<'b>]) {
 }
 
 impl<'b> Visitor<'b> for Doc<'b> {
+    fn enter(&mut self, p: &[PathSeg<'b>], is_obj: bool) {
+        if self.request {
+            return;
+        }
+        let Some(RootPath {
+            batch,
+            task,
+            has_result,
+            rest,
+            ..
+        }) = strip_root(p, false)
+        else {
+            return;
+        };
+        if has_result {
+            self.events.entry((batch, task)).or_default().has_envelope = true;
+        }
+        if is_obj && matches!(rest, [PathSeg::Key(b"artifact")]) {
+            self.note_event((batch, task));
+            self.artifacts
+                .entry((batch, task, Slot::ArtifactUpdate, 0))
+                .or_default();
+        }
+    }
+
     fn string(&mut self, p: &[PathSeg<'b>], s: JStr) {
-        let Some((batch, task, rest)) = strip_root(p, self.request) else {
+        let Some(RootPath {
+            batch,
+            task,
+            in_body,
+            has_result,
+            rest,
+        }) = strip_root(p, self.request)
+        else {
             return;
         };
         let (slot, item, r) = classify(rest);
         let key = (batch, task, slot, item);
         let buf = self.buf;
+        if !self.request && has_result {
+            self.events.entry((batch, task)).or_default().has_envelope = true;
+        }
         match r {
+            [PathSeg::Key(b"jsonrpc")] if !self.request && !in_body && slot == Slot::Root => {
+                self.events.entry((batch, task)).or_default().has_envelope = true;
+            }
+            [PathSeg::Key(b"taskId" | b"task_id")] if !self.request && slot == Slot::Root => {
+                self.note_event((batch, task));
+                self.events.entry((batch, task)).or_default().task_id = Some(value(buf, s));
+            }
+            [PathSeg::Key(b"id")] if !self.request && slot == Slot::Root => {
+                let ev = self.events.entry((batch, task)).or_default();
+                if in_body {
+                    ev.result_id = Some(value(buf, s));
+                } else {
+                    ev.root_id = Some(value(buf, s));
+                }
+            }
             [PathSeg::Key(b"role")] => self.set_role(key, value(buf, s)),
             [PathSeg::Key(b"artifactId" | b"artifact_id")] if slot == Slot::ArtifactUpdate => {
+                self.note_event((batch, task));
                 self.artifacts.entry(key).or_default().id = Some(value(buf, s));
             }
             // `content[]`: a v0.3 protobuf-JSON message's parts.
@@ -286,26 +412,46 @@ impl<'b> Visitor<'b> for Doc<'b> {
         if self.request {
             return;
         }
-        let Some((batch, task, rest)) = strip_root(p, false) else {
+        let Some(RootPath {
+            batch,
+            task,
+            has_result,
+            rest,
+            ..
+        }) = strip_root(p, false)
+        else {
             return;
         };
+        if has_result {
+            self.events.entry((batch, task)).or_default().has_envelope = true;
+        }
         let on = raw == b"true";
         let holder = (batch, task, Slot::ArtifactUpdate, 0);
         match rest {
             // v0.2+: beside the artifact; v0.1: inside it.
             [PathSeg::Key(b"append")] | [PathSeg::Key(b"artifact"), PathSeg::Key(b"append")] => {
+                self.note_event((batch, task));
+                let meta = self.artifacts.entry(holder).or_default();
                 if on {
-                    self.artifacts.entry(holder).or_default().append = true;
+                    meta.append = true;
                 }
             }
             [PathSeg::Key(b"lastChunk" | b"last_chunk")]
             | [PathSeg::Key(b"artifact"), PathSeg::Key(b"lastChunk" | b"last_chunk")] => {
+                self.note_event((batch, task));
+                let meta = self.artifacts.entry(holder).or_default();
                 if on {
-                    self.artifacts.entry(holder).or_default().last_chunk = true;
+                    meta.last_chunk = true;
                 }
             }
-            [PathSeg::Key(b"final")] => self.final_ |= on,
+            [PathSeg::Key(b"final")] => {
+                if on {
+                    self.note_event((batch, task));
+                    self.events.entry((batch, task)).or_default().final_ = true;
+                }
+            }
             [PathSeg::Key(b"artifact"), PathSeg::Key(b"index")] => {
+                self.note_event((batch, task));
                 self.artifacts.entry(holder).or_default().index = super::index_num(raw);
             }
             _ => {}
@@ -313,25 +459,41 @@ impl<'b> Visitor<'b> for Doc<'b> {
     }
 }
 
-/// Artifact streams joined across `append` chunks of one SSE body.
+/// Per-task artifact stream state within one SSE body.
 #[derive(Default)]
-struct ArtJoin {
+struct TaskStreams {
     by_id: HashMap<Vec<u8>, usize>,
-    /// Every stream opened since the last `final: true` (each time it went from closed to open; some may have
-    /// closed since). A `final` closes these only, so repeated `final` events don't each walk every artifact.
+    /// Every stream opened for this task since its last `final: true` (each time it went from closed to open;
+    /// some may have closed since). A `final` closes these only, so repeated `final` events don't each walk
+    /// every artifact.
     opened: Vec<usize>,
 }
 
+/// Artifact streams joined across `append` chunks of one SSE body, isolated by task identity.
+#[derive(Default)]
+struct ArtJoin {
+    by_task: HashMap<Vec<u8>, TaskStreams>,
+}
+
 impl ArtJoin {
-    /// The stream for artifact `id`: the existing one when `append`, otherwise a fresh one (the old one closes).
-    fn stream(&mut self, out: &mut Parsed, id: &[u8], append: bool) -> usize {
+    fn task_mut(&mut self, task_id: &[u8]) -> &mut TaskStreams {
+        if !self.by_task.contains_key(task_id) {
+            self.by_task
+                .insert(task_id.to_vec(), TaskStreams::default());
+        }
+        self.by_task.get_mut(task_id).expect("task entry inserted")
+    }
+
+    /// The stream for `(task_id, id)`: the existing one when `append`, otherwise a fresh one (the old one closes).
+    fn stream(&mut self, out: &mut Parsed, task_id: &[u8], id: &[u8], append: bool) -> usize {
         let fresh = |out: &mut Parsed| {
             out.streams
                 .push(Stream::new(SpanKind::AgentMessage, true, false));
             out.streams.len() - 1
         };
         work(1);
-        match self.by_id.get_mut(id) {
+        let ts = self.task_mut(task_id);
+        match ts.by_id.get_mut(id) {
             Some(i) if append => *i,
             Some(i) => {
                 out.streams[*i].open = false;
@@ -341,27 +503,50 @@ impl ArtJoin {
             }
             None => {
                 let n = fresh(out);
-                self.by_id.insert(id.to_vec(), n);
+                ts.by_id.insert(id.to_vec(), n);
                 n
             }
         }
     }
 
-    /// Set stream `i` open or closed, remembering it when it opens.
-    fn set_open(&mut self, out: &mut Parsed, i: usize, open: bool) {
+    /// Set stream `i` open or closed for `task_id`, remembering it when it opens.
+    fn set_open(&mut self, out: &mut Parsed, task_id: &[u8], i: usize, open: bool) {
         let st = &mut out.streams[i];
         if open && !st.open {
-            self.opened.push(i);
+            self.task_mut(task_id).opened.push(i);
         }
         st.open = open;
     }
 
-    /// Close every artifact stream (a `final: true` status update). Only streams opened since the last call
-    /// can be open, so the work is one step per opening, not per artifact per `final`.
-    fn close_all(&mut self, out: &mut Parsed) {
-        for i in self.opened.drain(..) {
-            work(1);
+    /// Apply artifact lifecycle flags when an artifact update carries no text parts.
+    fn apply_no_text(
+        &mut self,
+        out: &mut Parsed,
+        task_id: &[u8],
+        id: &[u8],
+        append: bool,
+        last_chunk: bool,
+    ) {
+        let Some(ts) = self.by_task.get_mut(task_id) else {
+            return;
+        };
+        if !append {
+            if let Some(i) = ts.by_id.remove(id) {
+                out.streams[i].open = false;
+            }
+        } else if let Some(&i) = last_chunk.then(|| ts.by_id.get(id)).flatten() {
             out.streams[i].open = false;
+        }
+    }
+
+    /// Close every open artifact stream belonging to `task_id` (a `final: true` status update). Only streams
+    /// opened since that task's last `final` can be open, so the work is one step per opening.
+    fn close_task(&mut self, out: &mut Parsed, task_id: &[u8]) {
+        if let Some(ts) = self.by_task.get_mut(task_id) {
+            for i in ts.opened.drain(..) {
+                work(1);
+                out.streams[i].open = false;
+            }
         }
     }
 }
@@ -384,57 +569,109 @@ fn work(n: u64) {
 #[inline(always)]
 fn work(_: u64) {}
 
-/// Turn a read document into streams. `arts` joins artifact-update text (streams only).
-fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin>) {
-    // The first text part of an artifact update starts or continues that artifact; later ones in the same
-    // holder continue it. Each holder's stream is looked up once, not once per text (each lookup hashes the id).
-    let mut art_streams: HashMap<HKey, usize> = HashMap::new();
-    for part in &d.parts {
-        let kind = d.kind_of(part.holder);
-        let new = d.is_new(part.holder);
-        let from = out.streams.len();
-        if part.is(b"text") {
-            for &s in &part.text {
-                match (part.holder.2, arts.as_deref_mut()) {
-                    (Slot::ArtifactUpdate, Some(j)) => {
-                        let i = *art_streams.entry(part.holder).or_insert_with(|| {
-                            let meta = d.artifacts.get(&part.holder);
-                            let ident = meta.map_or(Cow::Borrowed(&[][..]), ArtifactMeta::ident);
-                            let append = meta.is_some_and(|m| m.append);
-                            let last_chunk = meta.is_some_and(|m| m.last_chunk);
-                            let i = j.stream(out, &ident, append);
-                            j.set_open(out, i, !last_chunk);
-                            i
-                        });
-                        push_json(&mut out.streams[i], buf, s);
-                    }
-                    _ => push_single(out, buf, s, kind, new, false),
+fn emit_part(
+    d: &Doc<'_>,
+    part: &Part<'_>,
+    buf: &[u8],
+    out: &mut Parsed,
+    arts: &mut Option<&mut ArtJoin>,
+    art_stream: &mut Option<(usize, bool, bool)>,
+) {
+    let kind = d.kind_of(part.holder);
+    let new = d.is_new(part.holder);
+    let from = out.streams.len();
+    if part.is(b"text") {
+        for &s in &part.text {
+            match (part.holder.2, arts.as_deref_mut()) {
+                (Slot::ArtifactUpdate, Some(j)) => {
+                    let (i, _, truncated) = art_stream.get_or_insert_with(|| {
+                        let task_id = d.task_ident((part.holder.0, part.holder.1));
+                        let meta = d.artifacts.get(&part.holder);
+                        let ident = meta.map_or(Cow::Borrowed(&[][..]), ArtifactMeta::ident);
+                        let append = meta.is_some_and(|m| m.append);
+                        let i = j.stream(out, task_id, &ident, append);
+                        let was_open = out.streams[i].open;
+                        (i, was_open, false)
+                    });
+                    *truncated |= !s.complete;
+                    push_json(&mut out.streams[*i], buf, s);
                 }
+                _ => push_single(out, buf, s, kind, new, false),
             }
         }
-        if part.is(b"data") {
-            for &s in &part.data {
-                push_single(out, buf, s, kind, new, false);
-            }
+    }
+    if part.is(b"data") {
+        for &s in &part.data {
+            push_single(out, buf, s, kind, new, false);
         }
-        if part.is(b"file") {
-            let text = part.text_media;
-            for &s in &part.bytes {
-                let mut st = Stream::new(kind, new, false);
-                if text && push_base64(&mut st, buf, s) {
-                    out.streams.push(st);
-                } else {
-                    out.opaque_parts += 1;
-                }
-            }
-            if part.bytes.is_empty() && part.uri {
+    }
+    if part.is(b"file") {
+        let text = part.text_media;
+        for &s in &part.bytes {
+            let mut st = Stream::new(kind, new, false);
+            if text && push_base64(&mut st, buf, s) {
+                out.streams.push(st);
+            } else {
                 out.opaque_parts += 1;
             }
         }
-        // A request carries one message per (batch) element: its parts count as one message.
-        if d.request {
-            tag_msg(out, from, Some(part.holder.0));
+        if part.bytes.is_empty() && part.uri {
+            out.opaque_parts += 1;
         }
+    }
+    // A request carries one message per (batch) element: its parts count as one message.
+    if d.request {
+        tag_msg(out, from, Some(part.holder.0));
+    }
+}
+
+fn finish_event(
+    d: &Doc<'_>,
+    ev: EvKey,
+    out: &mut Parsed,
+    arts: &mut Option<&mut ArtJoin>,
+    art_stream: Option<(usize, bool, bool)>,
+) {
+    let Some(j) = arts.as_deref_mut() else {
+        return;
+    };
+    let task_id = d.task_ident(ev);
+    let art_holder = (ev.0, ev.1, Slot::ArtifactUpdate, 0);
+    if let Some((i, was_open, truncated)) = art_stream {
+        let last_chunk = d.artifacts.get(&art_holder).is_some_and(|m| m.last_chunk);
+        out.streams[i].open = was_open;
+        j.set_open(out, task_id, i, !last_chunk || truncated);
+    } else if let Some(meta) = d.artifacts.get(&art_holder) {
+        j.apply_no_text(out, task_id, &meta.ident(), meta.append, meta.last_chunk);
+    }
+    if d.is_final(ev) {
+        j.close_task(out, task_id);
+    }
+}
+
+/// Turn a read document into streams. `arts` joins artifact-update text and applies task/artifact lifecycle (streams only).
+fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin>) {
+    if d.event_order.len() <= 1 {
+        let ev = d.event_order.first().copied().unwrap_or((0, 0));
+        let mut art_stream = None;
+        for part in &d.parts {
+            emit_part(d, part, buf, out, &mut arts, &mut art_stream);
+        }
+        finish_event(d, ev, out, &mut arts, art_stream);
+        return;
+    }
+
+    let mut ev_keys = d.event_order.clone();
+    ev_keys.sort_unstable();
+    ev_keys.dedup();
+    for ev in ev_keys {
+        let mut art_stream = None;
+        for part in &d.parts {
+            if (part.holder.0, part.holder.1) == ev {
+                emit_part(d, part, buf, out, &mut arts, &mut art_stream);
+            }
+        }
+        finish_event(d, ev, out, &mut arts, art_stream);
     }
 }
 
@@ -454,9 +691,6 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         super::walk_one(&buf[..ev.data_end], ev.data_start, &mut d)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, buf, out, Some(&mut arts));
-        if d.final_ {
-            arts.close_all(out);
-        }
     }
     Ok(())
 }
@@ -656,5 +890,87 @@ mod tests {
         assert!(!out.streams[0].open);
         assert_eq!(out.streams[1].text, b"beta-end");
         assert!(!out.streams[1].open);
+    }
+
+    #[test]
+    fn batched_tasks_isolate_artifact_join_and_final_close() {
+        // Two tasks in one batched SSE stream reusing artifact index 0 must keep separate streams,
+        // and a final status update for one task must close only that task's open artifacts.
+        let v03 = concat!(
+            "data: [",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"t1-a\"}]},\"append\":false,\"lastChunk\":false}},",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t2\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"t2-a\"}]},\"append\":false,\"lastChunk\":false}}",
+            "]\n\n",
+            "data: [",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"-b\"}]},\"append\":true,\"lastChunk\":false}},",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t2\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"-b\"}]},\"append\":true,\"lastChunk\":false}},",
+            "{\"result\":{\"kind\":\"status-update\",\"taskId\":\"t1\",\"status\":{\"state\":\"completed\"},\"final\":true}}",
+            "]\n\n",
+        );
+        let out = parse(v03.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].text, b"t1-a-b");
+        assert!(!out.streams[0].open, "t1 final status must close t1 stream");
+        assert_eq!(out.streams[1].text, b"t2-a-b");
+        assert!(
+            out.streams[1].open,
+            "t1 final status must not close t2 stream"
+        );
+
+        // v0.1 uses result.id for task identity and artifact.index inside artifact.
+        let v01 = concat!(
+            "data: [",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"task-1\",\"artifact\":{\"index\":0,\"parts\":[{\"type\":\"text\",\"text\":\"left\"}]}}},",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"id\":\"task-2\",\"artifact\":{\"index\":0,\"parts\":[{\"type\":\"text\",\"text\":\"other\"}]}}}",
+            "]\n\n",
+            "data: [",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"id\":\"task-1\",\"artifact\":{\"index\":0,\"append\":true,\"parts\":[{\"type\":\"text\",\"text\":\"-right\"}]}}},",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"id\":\"task-1\",\"status\":{\"state\":\"completed\"},\"final\":true}}",
+            "]\n\n",
+        );
+        let out = parse(v01.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].text, b"left-right");
+        assert!(!out.streams[0].open);
+        assert_eq!(out.streams[1].text, b"other");
+        assert!(out.streams[1].open);
+    }
+
+    #[test]
+    fn non_text_last_chunk_closes_earlier_artifact_stream() {
+        // A final artifact chunk carrying only a file or data part must still close earlier text.
+        let with_data = concat!(
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"part1\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"data\",\"data\":{\"done\":\"yes\"}}]},\"append\":true,\"lastChunk\":true}}\n\n",
+        );
+        let out = parse(with_data.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].text, b"part1");
+        assert!(
+            !out.streams[0].open,
+            "data-only lastChunk must close earlier text stream"
+        );
+
+        let with_file = concat!(
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"part1\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"file\",\"file\":{\"mimeType\":\"image/png\",\"bytes\":\"iVBORw0KGgo=\"}}]},\"append\":true,\"lastChunk\":true}}\n\n",
+        );
+        let out = parse(with_file.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"part1");
+        assert!(
+            !out.streams[0].open,
+            "file-only lastChunk must close earlier text stream"
+        );
+        assert_eq!(out.opaque_parts, 1);
+
+        // Non-append replacement without text closes the earlier text stream too.
+        let replaced = concat!(
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"old\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[]},\"append\":false,\"lastChunk\":false}}\n\n",
+        );
+        let out = parse(replaced.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert!(!out.streams[0].open);
     }
 }

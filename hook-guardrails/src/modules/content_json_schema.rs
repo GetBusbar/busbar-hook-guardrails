@@ -93,22 +93,28 @@ fn has_remote_ref(v: &Value) -> bool {
     }
 }
 
-/// Strip one surrounding ```json (or bare ```) fence, if present.
+/// RFC 8259 §2 JSON whitespace: space, horizontal tab, line feed, carriage return.
+#[inline]
+fn is_json_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Strip one surrounding ```json (or bare ```) fence, if present, trimming only RFC 8259 §2 JSON whitespace.
 fn strip_fence(s: &str) -> &str {
-    let t = s.trim();
+    let t = s.trim_matches(is_json_ws);
     let Some(rest) = t.strip_prefix("```") else {
         return t;
     };
     let Some(nl) = rest.find('\n') else {
         return t;
     };
-    let lang = rest[..nl].trim();
+    let lang = rest[..nl].trim_matches(is_json_ws);
     if !(lang.is_empty() || lang.eq_ignore_ascii_case("json")) {
         return t;
     }
-    let body = rest[nl + 1..].trim_end();
+    let body = rest[nl + 1..].trim_end_matches(is_json_ws);
     match body.strip_suffix("```") {
-        Some(inner) => inner.trim(),
+        Some(inner) => inner.trim_matches(is_json_ws),
         None => t,
     }
 }
@@ -180,6 +186,38 @@ mod tests {
                 (out[0].start, out[0].end, out[0].decoded),
                 (0, ws.len(), true)
             );
+        }
+    }
+
+    #[test]
+    fn unicode_whitespace_outside_json_ws_emits_schema_mismatch() {
+        let schema = serde_json::json!({"type": "object"});
+        let validator = compile("content.json-schema", "default", &schema).expect("compile");
+        let malformed: &[&str] = &[
+            "\u{00A0}{\"a\":1}",
+            "{\"a\":1}\u{00A0}",
+            "\u{2003}{\"a\":1}",
+            "\u{000B}{\"a\":1}",
+            "\u{000C}{\"a\":1}",
+            "```json\n\u{00A0}{\"a\":1}\n```",
+            "\u{00A0}```json\n{\"a\":1}\n```",
+        ];
+        for bad in malformed {
+            let mut out = Vec::new();
+            check(&validator, bad.as_bytes(), &mut out);
+            assert_eq!(out.len(), 1, "expected schema-mismatch for {bad:?}");
+            assert_eq!(out[0].variant, VARIANT);
+        }
+
+        let valid: &[&str] = &[
+            " \t\r\n{\"a\":1}\r\n\t ",
+            " \t```json\r\n {\"a\":1} \r\n```\t ",
+            "```\n{\"a\":1}\n```",
+        ];
+        for good in valid {
+            let mut out = Vec::new();
+            check(&validator, good.as_bytes(), &mut out);
+            assert!(out.is_empty(), "expected valid JSON for {good:?}");
         }
     }
 }

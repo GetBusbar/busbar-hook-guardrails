@@ -304,6 +304,9 @@ impl Guardrails {
         scratch.findings.clear();
         scratch.errors.clear();
         for (si, st) in parsed.streams.iter_mut().enumerate() {
+            if gate && st.tap_only {
+                continue;
+            }
             // Checked before each stream (its normalisation included) and, inside it, before each variant's
             // regex and each module.
             let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {
