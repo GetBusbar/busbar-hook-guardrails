@@ -1154,4 +1154,25 @@ mod tests {
             assert!(has(text, V_DML, "DELETE FROM users"), "{text}");
         }
     }
+
+    fn has_variant(text: &str, variant: &str) -> bool {
+        found(text).iter().any(|(v, _)| v == variant)
+    }
+
+    #[test]
+    fn r6_double_dash_without_space_is_not_a_mysql_comment() {
+        // MySQL reads `1--1` as 1 - -1, so the DROP is a live statement.
+        assert!(has_variant("SELECT 1; DROP TABLE users", V_DDL));
+        assert!(has_variant("SELECT 1--1; DROP TABLE users", V_DDL));
+    }
+
+    #[test]
+    fn r6_numeric_operands_compare_numerically() {
+        let t = "SELECT * FROM users WHERE name='x' OR 1=1.0";
+        assert!(has_variant(t, V_TAUT), "{t}");
+        let t = "SELECT * FROM users WHERE name='x' OR 01=1";
+        assert!(has_variant(t, V_TAUT), "{t}");
+        let t = "SELECT * FROM users WHERE name='x' OR 1<>1.0";
+        assert!(!has_variant(t, V_TAUT), "{t}");
+    }
 }

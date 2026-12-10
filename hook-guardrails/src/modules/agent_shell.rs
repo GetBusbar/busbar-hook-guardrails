@@ -2283,4 +2283,21 @@ mod tests {
         let src = b"$(echo \"`\" ) `";
         assert_eq!(match_parens(src), vec![(1, 11)]);
     }
+
+    #[test]
+    fn r6_argv_with_a_non_string_element_is_still_analysed() {
+        let plain = found("{\"argv\":[\"rm\",\"-rf\",\"/\"]}");
+        assert!(plain.iter().any(|(v, _)| v == DESTRUCTIVE));
+        for t in [
+            "{\"argv\":[\"rm\",\"-rf\",\"/\",null]}",
+            "{\"argv\":[\"rm\",\"-rf\",\"/\",1]}",
+            "{\"argv\":[\"rm\",\"-rf\",\"/\",true]}",
+        ] {
+            assert!(
+                found(t).iter().any(|(v, _)| v == DESTRUCTIVE),
+                "{t}: {:?}",
+                found(t)
+            );
+        }
+    }
 }

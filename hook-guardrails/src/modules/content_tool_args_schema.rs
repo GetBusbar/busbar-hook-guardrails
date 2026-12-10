@@ -804,4 +804,24 @@ mod tests {
         let cut = &body[..body.len() - 3];
         assert_eq!(run_event_stream(&*block, cut), ["unknown-tool"]);
     }
+
+    #[test]
+    fn r6_sse_event_split_over_data_lines_is_checked() {
+        let block = inst(params("block")).unwrap();
+        let body = b"data: {\"type\":\"response.output_item.done\",\"item\":\ndata: {\"type\":\"function_call\",\"name\":\"rm_rf\",\"arguments\":\"{}\"}}\n\n";
+        assert_eq!(
+            run_typed(&*block, Direction::Output, "text/event-stream", body),
+            ["unknown-tool"]
+        );
+    }
+
+    #[test]
+    fn r6_unlabelled_sse_body_is_checked() {
+        let m = inst(params("allow")).unwrap();
+        let body = b"data: {\"type\":\"message_start\"}\r\rdata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":5}\"}}\r\r";
+        assert_eq!(
+            run_typed(&*m, Direction::Output, "", body),
+            ["args-invalid"]
+        );
+    }
 }

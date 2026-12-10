@@ -1643,4 +1643,26 @@ mod tests {
         }
         assert_eq!(norm_label("ı I".as_bytes()), "ı i");
     }
+
+    #[test]
+    fn r6_fqdn_allow_host_matches_a_trailing_dot_url() {
+        const D: &str = "c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY";
+        let plain = format!("![x](https://cdn.example.com/p.png?d={D})");
+        let dotted = format!("![x](https://cdn.example.com./p.png?d={D})");
+        let other = format!("![x](https://evil.example./p.png?d={D})");
+        assert!(run(&["cdn.example.com"], plain.as_bytes()).is_empty());
+        assert_eq!(run(&["cdn.example.com"], other.as_bytes()).len(), 1);
+        assert!(run(&["cdn.example.com"], dotted.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn r6_signed_numeric_reference_is_not_decoded() {
+        const D: &str = "c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY";
+        let ok = format!("![x](&#104;ttps://evil.example/p.png?d={D})");
+        let signed = format!("![x](&#+104;ttps://evil.example/p.png?d={D})");
+        let signed_hex = format!("![x](&#x+68;ttps://evil.example/p.png?d={D})");
+        assert_eq!(run(&[], ok.as_bytes()).len(), 1);
+        assert!(run(&[], signed.as_bytes()).is_empty());
+        assert!(run(&[], signed_hex.as_bytes()).is_empty());
+    }
 }
