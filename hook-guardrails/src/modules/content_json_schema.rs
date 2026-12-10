@@ -182,4 +182,36 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn unicode_whitespace_outside_json_ws_emits_schema_mismatch() {
+        let schema = serde_json::json!({"type": "object"});
+        let validator = compile("content.json-schema", "default", &schema).expect("compile");
+        let malformed: &[&str] = &[
+            "\u{00A0}{\"a\":1}",
+            "{\"a\":1}\u{00A0}",
+            "\u{2003}{\"a\":1}",
+            "\u{000B}{\"a\":1}",
+            "\u{000C}{\"a\":1}",
+            "```json\n\u{00A0}{\"a\":1}\n```",
+            "\u{00A0}```json\n{\"a\":1}\n```",
+        ];
+        for bad in malformed {
+            let mut out = Vec::new();
+            check(&validator, bad.as_bytes(), &mut out);
+            assert_eq!(out.len(), 1, "expected schema-mismatch for {bad:?}");
+            assert_eq!(out[0].variant, VARIANT);
+        }
+
+        let valid: &[&str] = &[
+            " \t\r\n{\"a\":1}\r\n\t ",
+            " \t```json\r\n {\"a\":1} \r\n```\t ",
+            "```\n{\"a\":1}\n```",
+        ];
+        for good in valid {
+            let mut out = Vec::new();
+            check(&validator, good.as_bytes(), &mut out);
+            assert!(out.is_empty(), "expected valid JSON for {good:?}");
+        }
+    }
 }

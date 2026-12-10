@@ -657,4 +657,86 @@ mod tests {
         assert_eq!(out.streams[1].text, b"beta-end");
         assert!(!out.streams[1].open);
     }
+
+    #[test]
+    fn batched_tasks_isolate_artifact_join_and_final_close() {
+        // Two tasks in one batched SSE stream reusing artifact index 0 must keep separate streams,
+        // and a final status update for one task must close only that task's open artifacts.
+        let v03 = concat!(
+            "data: [",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"t1-a\"}]},\"append\":false,\"lastChunk\":false}},",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t2\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"t2-a\"}]},\"append\":false,\"lastChunk\":false}}",
+            "]\n\n",
+            "data: [",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"-b\"}]},\"append\":true,\"lastChunk\":false}},",
+            "{\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t2\",\"artifact\":{\"index\":0,\"parts\":[{\"text\":\"-b\"}]},\"append\":true,\"lastChunk\":false}},",
+            "{\"result\":{\"kind\":\"status-update\",\"taskId\":\"t1\",\"status\":{\"state\":\"completed\"},\"final\":true}}",
+            "]\n\n",
+        );
+        let out = parse(v03.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].text, b"t1-a-b");
+        assert!(!out.streams[0].open, "t1 final status must close t1 stream");
+        assert_eq!(out.streams[1].text, b"t2-a-b");
+        assert!(
+            out.streams[1].open,
+            "t1 final status must not close t2 stream"
+        );
+
+        // v0.1 uses result.id for task identity and artifact.index inside artifact.
+        let v01 = concat!(
+            "data: [",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"task-1\",\"artifact\":{\"index\":0,\"parts\":[{\"type\":\"text\",\"text\":\"left\"}]}}},",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"id\":\"task-2\",\"artifact\":{\"index\":0,\"parts\":[{\"type\":\"text\",\"text\":\"other\"}]}}}",
+            "]\n\n",
+            "data: [",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"id\":\"task-1\",\"artifact\":{\"index\":0,\"append\":true,\"parts\":[{\"type\":\"text\",\"text\":\"-right\"}]}}},",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"id\":\"task-1\",\"status\":{\"state\":\"completed\"},\"final\":true}}",
+            "]\n\n",
+        );
+        let out = parse(v01.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].text, b"left-right");
+        assert!(!out.streams[0].open);
+        assert_eq!(out.streams[1].text, b"other");
+        assert!(out.streams[1].open);
+    }
+
+    #[test]
+    fn non_text_last_chunk_closes_earlier_artifact_stream() {
+        // A final artifact chunk carrying only a file or data part must still close earlier text.
+        let with_data = concat!(
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"part1\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"data\",\"data\":{\"done\":\"yes\"}}]},\"append\":true,\"lastChunk\":true}}\n\n",
+        );
+        let out = parse(with_data.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].text, b"part1");
+        assert!(
+            !out.streams[0].open,
+            "data-only lastChunk must close earlier text stream"
+        );
+
+        let with_file = concat!(
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"part1\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"file\",\"file\":{\"mimeType\":\"image/png\",\"bytes\":\"iVBORw0KGgo=\"}}]},\"append\":true,\"lastChunk\":true}}\n\n",
+        );
+        let out = parse(with_file.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"part1");
+        assert!(
+            !out.streams[0].open,
+            "file-only lastChunk must close earlier text stream"
+        );
+        assert_eq!(out.opaque_parts, 1);
+
+        // Non-append replacement without text closes the earlier text stream too.
+        let replaced = concat!(
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"old\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
+            "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[]},\"append\":false,\"lastChunk\":false}}\n\n",
+        );
+        let out = parse(replaced.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 1);
+        assert!(!out.streams[0].open);
+    }
 }
