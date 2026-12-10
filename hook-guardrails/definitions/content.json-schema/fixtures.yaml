@@ -31,11 +31,12 @@ cases:
     kind: user
     params: *p
     expect: []
-  - name: empty text is skipped
+  - name: empty text fails schema
     text: ''
     kind: assistant
     params: *p
-    expect: []
+    expect:
+      - { variant: schema-mismatch, match: '' }
   - name: tool_call span is not checked
     text: 'not json'
     kind: tool_call
