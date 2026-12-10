@@ -91,6 +91,12 @@ impl ModuleInstance for Size {
                 hit("body-bytes");
             }
         }
+        if self.max_messages.is_none()
+            && self.max_message_chars.is_none()
+            && self.max_total_chars.is_none()
+        {
+            return;
+        }
         // A message's parts and blocks are separate streams that share the adapter's message index: they count
         // as one message, and its length is their sum. A stream with no index stands alone.
         let mut per_msg: Vec<(u32, u64)> = Vec::new();
@@ -269,5 +275,24 @@ mod tests {
         assert!(run(serde_json::json!({"max_messages": 0}), 0, &p).is_err());
         assert!(run(serde_json::json!({"max_messages": "3"}), 0, &p).is_err());
         assert!(run(serde_json::json!({"max_bytes": 3}), 0, &p).is_err());
+    }
+
+    #[test]
+    fn body_bytes_only_returns_without_counting_messages() {
+        let mut p = parsed(&[
+            (SpanKind::User, "first part"),
+            (SpanKind::User, "second part"),
+            (SpanKind::Assistant, "reply"),
+        ]);
+        p.streams[0].msg = Some(1);
+        p.streams[1].msg = Some(1);
+        p.streams[2].msg = Some(2);
+        assert!(run(serde_json::json!({"max_body_bytes": 10}), 10, &p)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            run(serde_json::json!({"max_body_bytes": 10}), 11, &p).unwrap(),
+            ["body-bytes"]
+        );
     }
 }
