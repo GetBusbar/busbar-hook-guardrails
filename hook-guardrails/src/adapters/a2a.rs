@@ -120,6 +120,27 @@ impl Part<'_> {
     }
 }
 
+/// Per-holder metadata for an artifact update (`artifactId`/`index`, `append`, `lastChunk`).
+#[derive(Default)]
+struct ArtifactMeta<'b> {
+    append: bool,
+    last_chunk: bool,
+    /// The `artifactId`, escapes decoded: a receiver joins `ab` and `a\u0062` as one artifact.
+    id: Option<Cow<'b, [u8]>>,
+    index: Option<u32>,
+}
+
+impl ArtifactMeta<'_> {
+    /// The identity artifact chunks are joined by.
+    fn ident(&self) -> Cow<'_, [u8]> {
+        match (&self.id, self.index) {
+            (Some(id), _) => Cow::Borrowed(id.as_ref()),
+            (None, Some(n)) => Cow::Owned(format!("#{n}").into_bytes()),
+            (None, None) => Cow::Borrowed(&[]),
+        }
+    }
+}
+
 /// One JSON document (a body, or one SSE event's data).
 struct Doc<'b> {
     buf: &'b [u8],
@@ -127,12 +148,9 @@ struct Doc<'b> {
     /// Each message's role (which may come after its parts), by holder.
     holders: HashMap<HKey, Cow<'b, [u8]>>,
     parts: Vec<Part<'b>>,
-    append: bool,
-    last_chunk: bool,
+    /// Each artifact update's identity and append/close flags, by holder.
+    artifacts: HashMap<HKey, ArtifactMeta<'b>>,
     final_: bool,
-    /// The `artifactId`, escapes decoded: a receiver joins `ab` and `a\u0062` as one artifact.
-    artifact_id: Option<Cow<'b, [u8]>>,
-    artifact_index: Option<u32>,
 }
 
 impl<'b> Doc<'b> {
@@ -142,11 +160,8 @@ impl<'b> Doc<'b> {
             request,
             holders: HashMap::new(),
             parts: Vec::new(),
-            append: false,
-            last_chunk: false,
+            artifacts: HashMap::new(),
             final_: false,
-            artifact_id: None,
-            artifact_index: None,
         }
     }
 
@@ -180,15 +195,6 @@ impl<'b> Doc<'b> {
 
     fn is_new(&self, key: HKey) -> bool {
         self.request || key.2 != Slot::History
-    }
-
-    /// The identity artifact chunks are joined by.
-    fn artifact_ident(&self) -> Vec<u8> {
-        match (&self.artifact_id, self.artifact_index) {
-            (Some(id), _) => id.to_vec(),
-            (None, Some(n)) => format!("#{n}").into_bytes(),
-            (None, None) => Vec::new(),
-        }
     }
 }
 
@@ -252,7 +258,7 @@ impl<'b> Visitor<'b> for Doc<'b> {
         match r {
             [PathSeg::Key(b"role")] => self.set_role(key, value(buf, s)),
             [PathSeg::Key(b"artifactId" | b"artifact_id")] if slot == Slot::ArtifactUpdate => {
-                self.artifact_id = Some(value(buf, s));
+                self.artifacts.entry(key).or_default().id = Some(value(buf, s));
             }
             // `content[]`: a v0.3 protobuf-JSON message's parts.
             [PathSeg::Key(b"parts" | b"content"), PathSeg::Index(j), tail @ ..] => {
@@ -280,22 +286,27 @@ impl<'b> Visitor<'b> for Doc<'b> {
         if self.request {
             return;
         }
-        let Some((_, _, rest)) = strip_root(p, false) else {
+        let Some((batch, task, rest)) = strip_root(p, false) else {
             return;
         };
         let on = raw == b"true";
+        let holder = (batch, task, Slot::ArtifactUpdate, 0);
         match rest {
             // v0.2+: beside the artifact; v0.1: inside it.
             [PathSeg::Key(b"append")] | [PathSeg::Key(b"artifact"), PathSeg::Key(b"append")] => {
-                self.append |= on
+                if on {
+                    self.artifacts.entry(holder).or_default().append = true;
+                }
             }
             [PathSeg::Key(b"lastChunk" | b"last_chunk")]
             | [PathSeg::Key(b"artifact"), PathSeg::Key(b"lastChunk" | b"last_chunk")] => {
-                self.last_chunk |= on
+                if on {
+                    self.artifacts.entry(holder).or_default().last_chunk = true;
+                }
             }
             [PathSeg::Key(b"final")] => self.final_ |= on,
             [PathSeg::Key(b"artifact"), PathSeg::Key(b"index")] => {
-                self.artifact_index = super::index_num(raw);
+                self.artifacts.entry(holder).or_default().index = super::index_num(raw);
             }
             _ => {}
         }
@@ -375,10 +386,9 @@ fn work(_: u64) {}
 
 /// Turn a read document into streams. `arts` joins artifact-update text (streams only).
 fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin>) {
-    let ident = d.artifact_ident();
-    // The first text part of an artifact update starts or continues the artifact; later ones in the same event
-    // continue it. Its stream is looked up once per event, not once per text (each lookup hashes the id).
-    let mut art: Option<usize> = None;
+    // The first text part of an artifact update starts or continues that artifact; later ones in the same
+    // holder continue it. Each holder's stream is looked up once, not once per text (each lookup hashes the id).
+    let mut art_streams: HashMap<HKey, usize> = HashMap::new();
     for part in &d.parts {
         let kind = d.kind_of(part.holder);
         let new = d.is_new(part.holder);
@@ -387,15 +397,15 @@ fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin
             for &s in &part.text {
                 match (part.holder.2, arts.as_deref_mut()) {
                     (Slot::ArtifactUpdate, Some(j)) => {
-                        let i = match art {
-                            Some(i) => i,
-                            None => {
-                                let i = j.stream(out, &ident, d.append);
-                                art = Some(i);
-                                i
-                            }
-                        };
-                        j.set_open(out, i, !d.last_chunk);
+                        let i = *art_streams.entry(part.holder).or_insert_with(|| {
+                            let meta = d.artifacts.get(&part.holder);
+                            let ident = meta.map_or(Cow::Borrowed(&[][..]), ArtifactMeta::ident);
+                            let append = meta.is_some_and(|m| m.append);
+                            let last_chunk = meta.is_some_and(|m| m.last_chunk);
+                            let i = j.stream(out, &ident, append);
+                            j.set_open(out, i, !last_chunk);
+                            i
+                        });
                         push_json(&mut out.streams[i], buf, s);
                     }
                     _ => push_single(out, buf, s, kind, new, false),

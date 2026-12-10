@@ -129,7 +129,6 @@ impl ModuleInstance for Instance {
 
 fn check(validator: &Validator, text: &[u8], out: &mut Vec<ModFinding>) {
     let ok = match std::str::from_utf8(text) {
-        Ok(s) if s.trim().is_empty() => return,
         Ok(s) => match serde_json::from_str::<Value>(strip_fence(s)) {
             Ok(v) => validator.is_valid(&v),
             Err(_) => false,
