@@ -166,4 +166,21 @@ mod tests {
         let v: Value = serde_json::json!({"$defs": {"a": {"type": "string"}}, "$ref": "#/$defs/a"});
         assert!(!has_remote_ref(&v));
     }
+
+    #[test]
+    fn whitespace_only_reply_emits_schema_mismatch() {
+        let schema = serde_json::json!({"type": "object"});
+        let validator = compile("content.json-schema", "default", &schema).expect("compile");
+        let cases: &[&[u8]] = &[b" ", b"  \n\t\r  ", b"```json\n   \n```"];
+        for ws in cases {
+            let mut out = Vec::new();
+            check(&validator, ws, &mut out);
+            assert_eq!(out.len(), 1, "expected schema-mismatch for {ws:?}");
+            assert_eq!(out[0].variant, VARIANT);
+            assert_eq!(
+                (out[0].start, out[0].end, out[0].decoded),
+                (0, ws.len(), true)
+            );
+        }
+    }
 }

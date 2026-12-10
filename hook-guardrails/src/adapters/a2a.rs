@@ -611,4 +611,40 @@ mod tests {
         assert!(t.contains(&(SpanKind::User, false, b"h1500".to_vec())));
         assert!(t.contains(&(SpanKind::AgentMessage, false, b"h1501".to_vec())));
     }
+
+    #[test]
+    fn batched_sse_artifacts_keep_distinct_streams_and_flags() {
+        let body = concat!(
+            "data: [",
+            "{\"result\":{\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"text\":\"one\"}]},\"append\":false,\"lastChunk\":true}},",
+            "{\"result\":{\"artifact\":{\"artifactId\":\"a2\",\"parts\":[{\"text\":\"two\"}]},\"append\":false,\"lastChunk\":false}}",
+            "]\n\n",
+            "data: [",
+            "{\"result\":{\"artifact\":{\"artifactId\":\"a2\",\"parts\":[{\"text\":\"-more\"}]},\"append\":true,\"lastChunk\":false}},",
+            "{\"result\":{\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"text\":\"-fresh\"}]},\"append\":false,\"lastChunk\":true}}",
+            "]\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 3);
+        assert_eq!(out.streams[0].text, b"one");
+        assert!(!out.streams[0].open);
+        assert_eq!(out.streams[1].text, b"two-more");
+        assert!(out.streams[1].open);
+        assert_eq!(out.streams[2].text, b"-fresh");
+        assert!(!out.streams[2].open);
+
+        let v01 = concat!(
+            "data: [",
+            "{\"result\":{\"artifact\":{\"index\":0,\"append\":false,\"lastChunk\":true,\"parts\":[{\"text\":\"alpha\"}]}}},",
+            "{\"result\":{\"artifact\":{\"index\":1,\"append\":false,\"lastChunk\":false,\"parts\":[{\"text\":\"beta\"}]}}},",
+            "{\"result\":{\"artifact\":{\"index\":1,\"append\":true,\"lastChunk\":true,\"parts\":[{\"text\":\"-end\"}]}}}",
+            "]\n\n",
+        );
+        let out = parse(v01.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].text, b"alpha");
+        assert!(!out.streams[0].open);
+        assert_eq!(out.streams[1].text, b"beta-end");
+        assert!(!out.streams[1].open);
+    }
 }
