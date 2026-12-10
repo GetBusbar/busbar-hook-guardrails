@@ -247,7 +247,8 @@ fn skip_ws(text: &[u8], mut j: usize) -> usize {
 
 /// A JSON array of two or more strings at `open`, analysed as one argv command line (`["rm","-rf","/"]`,
 /// the usual shape of an exec tool's arguments): each element is single-quoted as one word and the words
-/// joined. Findings cover the elements, from the first to the last. Anything else at `open` is ignored.
+/// joined. A scalar literal element (a number, `true`, `false`, `null`) counts as a word too; any other
+/// element (an array, an object) ends the scan. Findings cover the elements, from the first to the last. Anything else at `open` is ignored.
 fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>) {
     let n = text.len();
     let mut line: Vec<u8> = Vec::new();
@@ -255,28 +256,46 @@ fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>) {
     let (mut first, mut last) = (0usize, 0usize);
     let mut j = skip_ws(text, open + 1);
     loop {
-        if j >= n || text[j] != b'"' {
+        if j >= n {
             return;
         }
-        let start = j + 1;
-        let mut k = start;
-        let mut esc = false;
-        while k < n && text[k] != b'"' {
-            if text[k] == b'\\' {
-                esc = true;
-                k += 1;
-            }
-            k += 1;
-        }
-        if k >= n {
-            return;
-        }
-        let raw = &text[start..k];
-        let dec: std::borrow::Cow<'_, [u8]> = if esc {
-            std::borrow::Cow::Owned(json_unescape(raw))
-        } else {
-            std::borrow::Cow::Borrowed(raw)
-        };
+        // `start..k` is the element's content; `after` is where its closing delimiter (if any) ends.
+        let (start, k, after, dec): (usize, usize, usize, std::borrow::Cow<'_, [u8]>) =
+            if text[j] == b'"' {
+                let start = j + 1;
+                let mut k = start;
+                let mut esc = false;
+                while k < n && text[k] != b'"' {
+                    if text[k] == b'\\' {
+                        esc = true;
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                if k >= n {
+                    return;
+                }
+                let raw = &text[start..k];
+                let dec = if esc {
+                    std::borrow::Cow::Owned(json_unescape(raw))
+                } else {
+                    std::borrow::Cow::Borrowed(raw)
+                };
+                (start, k, k + 1, dec)
+            } else {
+                // A JSON scalar literal (a number, `true`, `false`, `null`) is one word too.
+                let mut k = j;
+                while k < n && !matches!(text[k], b',' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                    k += 1;
+                }
+                let lit = &text[j..k];
+                let ok = matches!(lit, b"true" | b"false" | b"null")
+                    || lit.first().is_some_and(|&b| b == b'-' || b.is_ascii_digit());
+                if !ok {
+                    return;
+                }
+                (j, k, k, std::borrow::Cow::Borrowed(lit))
+            };
         if count == 0 {
             first = start;
         } else {
@@ -293,7 +312,7 @@ fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>) {
         line.push(b'\'');
         count += 1;
         last = k;
-        j = skip_ws(text, k + 1);
+        j = skip_ws(text, after);
         match text.get(j) {
             Some(b',') => j = skip_ws(text, j + 1),
             Some(b']') => break,
@@ -2282,5 +2301,22 @@ mod tests {
         // Inside a substitution a backtick in a string is not read (as in `scan_close`).
         let src = b"$(echo \"`\" ) `";
         assert_eq!(match_parens(src), vec![(1, 11)]);
+    }
+
+    #[test]
+    fn r6_argv_with_a_non_string_element_is_still_analysed() {
+        let plain = found("{\"argv\":[\"rm\",\"-rf\",\"/\"]}");
+        assert!(plain.iter().any(|(v, _)| v == DESTRUCTIVE));
+        for t in [
+            "{\"argv\":[\"rm\",\"-rf\",\"/\",null]}",
+            "{\"argv\":[\"rm\",\"-rf\",\"/\",1]}",
+            "{\"argv\":[\"rm\",\"-rf\",\"/\",true]}",
+        ] {
+            assert!(
+                found(t).iter().any(|(v, _)| v == DESTRUCTIVE),
+                "{t}: {:?}",
+                found(t)
+            );
+        }
     }
 }

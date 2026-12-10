@@ -347,6 +347,7 @@ impl Guardrails {
                 content_type: input.content_type,
                 parsed: &parsed,
                 is_final: input.is_final,
+                framing,
             };
             for cm in &c.modules {
                 // The deadline is checked before each whole-call module too, as before each stream.

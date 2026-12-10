@@ -702,6 +702,11 @@ fn frames(buf: &[u8], keep: usize) -> Result<Vec<Frame<'_>>, ParseError> {
                     ));
                 }
                 if buf.len() - i < PRELUDE {
+                    if need_sync && i < keep && buf.len() > keep {
+                        return Err(ParseError::Malformed(
+                        "bedrock event stream: no message boundary before the window's own bytes",
+                    ));
+                    }
                     break; // a cut-off prelude (or trailing bytes too short to be one)
                 }
                 if !need_sync {

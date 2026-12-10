@@ -82,6 +82,8 @@ pub struct CallCx<'a> {
     pub parsed: &'a Parsed,
     /// The last window of the unit (`S_FINAL`).
     pub is_final: bool,
+    /// How the engine framed the body (the module reads it the same way).
+    pub framing: crate::framing::Framing,
 }
 
 impl<'a> CallCx<'a> {

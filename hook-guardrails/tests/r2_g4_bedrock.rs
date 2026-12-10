@@ -140,3 +140,21 @@ fn audio_block_is_counted_opaque() {
     find(&out, "listen");
     assert_eq!(out.opaque_parts, 1);
 }
+
+/// A continued window whose released context holds no frame boundary and which adds fewer than a prelude of new
+/// bytes must fail the body like the longer window does, not pass unscreened.
+#[test]
+fn r6_short_continued_tail_after_boundaryless_context_fails() {
+    let mut buf = vec![b'x'; 20];
+    buf.extend_from_slice(&[b'y'; 7]);
+    let c = Cx {
+        direction: Direction::Output,
+        path: "/model/m/converse-stream",
+        content_type: "application/vnd.amazon.eventstream",
+        prefix_len: 20,
+        continued: true,
+        is_final: true,
+    };
+    let (r, _) = try_parse(&buf, &c);
+    assert!(matches!(r, Err(ParseError::Malformed(_))), "{r:?}");
+}

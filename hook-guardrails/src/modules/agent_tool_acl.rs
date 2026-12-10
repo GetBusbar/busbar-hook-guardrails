@@ -148,7 +148,8 @@ impl Policy {
 fn values(cx: &CallCx<'_>) -> (Vec<Value>, bool) {
     let mut out = Vec::new();
     let b = cx.bytes;
-    let unread = match Framing::detect(cx.content_type, cx.path, b, &[]) {
+    // The body is read as the engine framed it (`CallCx::framing`), as the adapters read it.
+    let unread = match cx.framing {
         Framing::Sse => sse(b, cx.prefix_len, &mut out),
         Framing::JsonArray => array(b, cx.prefix_len, &mut out),
         Framing::EventStream => event_stream(b, cx.prefix_len, &mut out),
@@ -473,6 +474,7 @@ mod tests {
                 content_type: ct,
                 parsed: &parsed,
                 is_final,
+                framing: Framing::detect(ct, "/", body, b""),
             },
             &mut out,
         );
