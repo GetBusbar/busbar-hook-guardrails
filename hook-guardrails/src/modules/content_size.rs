@@ -104,10 +104,12 @@ impl ModuleInstance for Size {
         let mut longest = 0u64;
         let mut total = 0u64;
         for s in &cx.parsed.streams {
-            if !matches!(
-                s.kind,
-                SpanKind::User | SpanKind::System | SpanKind::Assistant | SpanKind::ToolResult
-            ) {
+            if s.tap_only
+                || !matches!(
+                    s.kind,
+                    SpanKind::User | SpanKind::System | SpanKind::Assistant | SpanKind::ToolResult
+                )
+            {
                 continue;
             }
             let n = chars(&s.text);

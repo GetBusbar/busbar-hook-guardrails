@@ -93,22 +93,28 @@ fn has_remote_ref(v: &Value) -> bool {
     }
 }
 
-/// Strip one surrounding ```json (or bare ```) fence, if present.
+/// RFC 8259 §2 JSON whitespace: space, horizontal tab, line feed, carriage return.
+#[inline]
+fn is_json_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Strip one surrounding ```json (or bare ```) fence, if present, trimming only RFC 8259 §2 JSON whitespace.
 fn strip_fence(s: &str) -> &str {
-    let t = s.trim();
+    let t = s.trim_matches(is_json_ws);
     let Some(rest) = t.strip_prefix("```") else {
         return t;
     };
     let Some(nl) = rest.find('\n') else {
         return t;
     };
-    let lang = rest[..nl].trim();
+    let lang = rest[..nl].trim_matches(is_json_ws);
     if !(lang.is_empty() || lang.eq_ignore_ascii_case("json")) {
         return t;
     }
-    let body = rest[nl + 1..].trim_end();
+    let body = rest[nl + 1..].trim_end_matches(is_json_ws);
     match body.strip_suffix("```") {
-        Some(inner) => inner.trim(),
+        Some(inner) => inner.trim_matches(is_json_ws),
         None => t,
     }
 }

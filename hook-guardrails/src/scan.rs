@@ -67,95 +67,95 @@ pub fn scan_stream(
 ) -> bool {
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let (text, _) = st.scan_text();
-    // A span of only invisible characters normalises to nothing; modules still see `decoded`.
-    if text.is_empty() && st.text.is_empty() {
-        return true;
-    }
     let kbit = st.kind.bit();
-    let n = c.variants.len();
-    scratch.triggered.clear();
-    scratch.triggered.resize(n, false);
+    // Skip keyword and regex matching on empty scan text; modules still see `decoded` (including
+    // explicit empty assistant replies for schema validation and invisible-only spans).
+    if !text.is_empty() {
+        let n = c.variants.len();
+        scratch.triggered.clear();
+        scratch.triggered.resize(n, false);
 
-    if let Some(ac) = &c.kw {
-        for m in ac.find_overlapping_iter(text) {
-            for &v in &c.kw_owner[m.pattern().as_usize()] {
-                scratch.triggered[v as usize] = true;
+        if let Some(ac) = &c.kw {
+            for m in ac.find_overlapping_iter(text) {
+                for &v in &c.kw_owner[m.pattern().as_usize()] {
+                    scratch.triggered[v as usize] = true;
+                }
             }
         }
-    }
-    if let Some(re) = &c.unkeyed {
-        let ps = scratch
-            .patset
-            .get_or_insert_with(|| PatternSet::new(re.pattern_len()));
-        if ps.capacity() != re.pattern_len() {
-            *ps = PatternSet::new(re.pattern_len());
+        if let Some(re) = &c.unkeyed {
+            let ps = scratch
+                .patset
+                .get_or_insert_with(|| PatternSet::new(re.pattern_len()));
+            if ps.capacity() != re.pattern_len() {
+                *ps = PatternSet::new(re.pattern_len());
+            }
+            ps.clear();
+            re.which_overlapping_matches(&Input::new(text), ps);
+            for pid in ps.iter() {
+                scratch.triggered[c.unkeyed_ids[pid.as_usize()] as usize] = true;
+            }
         }
-        ps.clear();
-        re.which_overlapping_matches(&Input::new(text), ps);
-        for pid in ps.iter() {
-            scratch.triggered[c.unkeyed_ids[pid.as_usize()] as usize] = true;
-        }
-    }
 
-    for vi in 0..n {
-        if !scratch.triggered[vi] {
-            continue;
-        }
-        let v = &c.variants[vi];
-        if v.kinds & kbit == 0 {
-            continue;
-        }
-        let Some(re) = &v.regex else { continue };
-        if expired() {
-            return false;
-        }
-        // Leftmost-first matches, non-overlapping. A candidate a validator rejects (a short digit group
-        // absorbed in front of a card number) may hide a valid value starting inside it, so the search resumes
-        // one character after its start instead of at its end.
-        let mut caps = (v.secret_group != 0).then(|| re.create_captures());
-        let mut at = 0usize;
-        while at <= text.len() {
-            let input = Input::new(text).range(at..);
-            let (m, sec) = match caps.as_mut() {
-                None => match re.find(input) {
-                    Some(m) => (m.range(), m.range()),
-                    None => break,
-                },
-                Some(caps) => {
-                    re.captures(input, caps);
-                    let Some(m) = caps.get_match() else { break };
-                    match caps.get_group(v.secret_group) {
-                        Some(sec) => (m.range(), sec.range()),
-                        None => {
-                            at = next_at(text, m.start(), m.end());
-                            continue;
+        for vi in 0..n {
+            if !scratch.triggered[vi] {
+                continue;
+            }
+            let v = &c.variants[vi];
+            if v.kinds & kbit == 0 {
+                continue;
+            }
+            let Some(re) = &v.regex else { continue };
+            if expired() {
+                return false;
+            }
+            // Leftmost-first matches, non-overlapping. A candidate a validator rejects (a short digit group
+            // absorbed in front of a card number) may hide a valid value starting inside it, so the search resumes
+            // one character after its start instead of at its end.
+            let mut caps = (v.secret_group != 0).then(|| re.create_captures());
+            let mut at = 0usize;
+            while at <= text.len() {
+                let input = Input::new(text).range(at..);
+                let (m, sec) = match caps.as_mut() {
+                    None => match re.find(input) {
+                        Some(m) => (m.range(), m.range()),
+                        None => break,
+                    },
+                    Some(caps) => {
+                        re.captures(input, caps);
+                        let Some(m) = caps.get_match() else { break };
+                        match caps.get_group(v.secret_group) {
+                            Some(sec) => (m.range(), sec.range()),
+                            None => {
+                                at = next_at(text, m.start(), m.end());
+                                continue;
+                            }
                         }
                     }
+                };
+                match accept(
+                    v,
+                    text,
+                    m.start,
+                    m.end,
+                    sec.start,
+                    sec.end,
+                    &mut scratch.lower,
+                ) {
+                    Check::Accepted(conf) => {
+                        // The secret is what gets masked.
+                        out.push(Finding {
+                            var: vi as u32,
+                            stream: si,
+                            start: sec.start,
+                            end: sec.end,
+                            confidence: conf,
+                            decoded: false,
+                        });
+                        at = next_at(text, m.start, m.end);
+                    }
+                    Check::FailedValidator => at = next_char(text, m.start),
+                    Check::Rejected => at = next_at(text, m.start, m.end),
                 }
-            };
-            match accept(
-                v,
-                text,
-                m.start,
-                m.end,
-                sec.start,
-                sec.end,
-                &mut scratch.lower,
-            ) {
-                Check::Accepted(conf) => {
-                    // The secret is what gets masked.
-                    out.push(Finding {
-                        var: vi as u32,
-                        stream: si,
-                        start: sec.start,
-                        end: sec.end,
-                        confidence: conf,
-                        decoded: false,
-                    });
-                    at = next_at(text, m.start, m.end);
-                }
-                Check::FailedValidator => at = next_char(text, m.start),
-                Check::Rejected => at = next_at(text, m.start, m.end),
             }
         }
     }

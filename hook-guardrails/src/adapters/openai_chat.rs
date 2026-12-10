@@ -164,23 +164,120 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     Ok(())
 }
 
+fn is_logprob_token(p: &[PathSeg<'_>]) -> bool {
+    path_is(p, &["choices", "*", "logprobs", "content", "*", "token"])
+        || path_is(
+            p,
+            &[
+                "choices",
+                "*",
+                "logprobs",
+                "content",
+                "*",
+                "top_logprobs",
+                "*",
+                "token",
+            ],
+        )
+        || path_is(p, &["choices", "*", "logprobs", "refusal", "*", "token"])
+        || path_is(
+            p,
+            &[
+                "choices",
+                "*",
+                "logprobs",
+                "refusal",
+                "*",
+                "top_logprobs",
+                "*",
+                "token",
+            ],
+        )
+}
+
+fn push_logprob_token(out: &mut Parsed, buf: &[u8], s: JStr) {
+    let mut st = Stream::new(SpanKind::Assistant, true, true);
+    st.tap_only = true;
+    push_json(&mut st, buf, s);
+    if !st.text.is_empty() {
+        out.streams.push(st);
+    }
+}
+
+enum RespItem {
+    /// `choices[c].message.content` or `choices[c].message.content[*].text`.
+    ChoiceContent(u32, JStr),
+    /// Explicit empty `choices[c].message.content: []`.
+    EmptyChoiceContent(u32),
+    /// Any other choice/message string (`refusal`, `audio.transcript`, `reasoning`, `tool_calls`).
+    Other(SpanKind, JStr),
+    /// Read-only logprob token string (`choices[].logprobs...token`) for tap scanning.
+    LogprobToken(JStr),
+}
+
 struct Resp {
-    found: Vec<(SpanKind, JStr)>,
+    found: Vec<RespItem>,
+    /// Tracks an open `choices[c].message.content` array until any element is seen inside it.
+    empty_content_arr: Option<u32>,
     /// Audio output (`message.audio.data`): base64 audio that can't be screened.
     opaque: u32,
 }
 
 impl<'a> Visitor<'a> for Resp {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if self.empty_content_arr.is_some()
+            && p.len() > 4
+            && path_starts(p, &["choices", "*", "message", "content"])
+        {
+            self.empty_content_arr = None;
+        }
+        if !is_obj && path_is(p, &["choices", "*", "message", "content"]) {
+            self.empty_content_arr = index_at(p, 1);
+        }
+    }
+
+    fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if is_obj || !path_is(p, &["choices", "*", "message", "content"]) {
+            return;
+        }
+        if let Some(c) = self.empty_content_arr.take() {
+            self.found.push(RespItem::EmptyChoiceContent(c));
+        }
+    }
+
+    fn scalar(&mut self, p: &[PathSeg<'a>], _raw: &'a [u8]) {
+        if self.empty_content_arr.is_some()
+            && p.len() > 4
+            && path_starts(p, &["choices", "*", "message", "content"])
+        {
+            self.empty_content_arr = None;
+        }
+    }
+
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        if self.empty_content_arr.is_some()
+            && p.len() > 4
+            && path_starts(p, &["choices", "*", "message", "content"])
+        {
+            self.empty_content_arr = None;
+        }
         if path_is(p, &["choices", "*", "message", "audio", "data"]) {
             self.opaque += 1;
             return;
         }
+        if is_logprob_token(p) {
+            self.found.push(RespItem::LogprobToken(s));
+            return;
+        }
         // OpenAI-compatible servers (Mistral) may send `content` as a list of parts, as requests do.
-        let kind = if path_is(p, &["choices", "*", "message", "content"])
+        if path_is(p, &["choices", "*", "message", "content"])
             || path_is(p, &["choices", "*", "message", "content", "*", "text"])
-            || path_is(p, &["choices", "*", "message", "refusal"])
         {
+            self.found
+                .push(RespItem::ChoiceContent(index_at(p, 1).unwrap_or(0), s));
+            return;
+        }
+        let kind = if path_is(p, &["choices", "*", "message", "refusal"]) {
             SpanKind::Assistant
         } else if path_is(p, &["choices", "*", "message", "audio", "transcript"]) {
             SpanKind::Transcript
@@ -224,18 +321,38 @@ impl<'a> Visitor<'a> for Resp {
         } else {
             return;
         };
-        self.found.push((kind, s));
+        self.found.push(RespItem::Other(kind, s));
     }
 }
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp {
         found: Vec::new(),
+        empty_content_arr: None,
         opaque: 0,
     };
     walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))?;
-    for &(kind, s) in &v.found {
-        push_single(out, buf, s, kind, true, false);
+    let mut content_streams: HashMap<u32, usize> = HashMap::new();
+    for item in &v.found {
+        match *item {
+            RespItem::ChoiceContent(c, s) => {
+                let i = *content_streams.entry(c).or_insert_with(|| {
+                    out.streams
+                        .push(Stream::new(SpanKind::Assistant, true, false));
+                    out.streams.len() - 1
+                });
+                push_json(&mut out.streams[i], buf, s);
+            }
+            RespItem::EmptyChoiceContent(c) => {
+                content_streams.entry(c).or_insert_with(|| {
+                    out.streams
+                        .push(Stream::new(SpanKind::Assistant, true, false));
+                    out.streams.len() - 1
+                });
+            }
+            RespItem::Other(kind, s) => push_single(out, buf, s, kind, true, false),
+            RespItem::LogprobToken(s) => push_logprob_token(out, buf, s),
+        }
     }
     out.opaque_parts += v.opaque;
     Ok(())
@@ -268,6 +385,8 @@ struct Ev<'j> {
     pending: Vec<(u32, u32, JStr)>,
     /// The current tool call's argument strings.
     tool_pending: Vec<JStr>,
+    /// Logprob token strings on this choice (read-only tap spans).
+    logprob_tokens: Vec<JStr>,
 }
 
 impl Ev<'_> {
@@ -296,6 +415,9 @@ impl Ev<'_> {
             let st: &mut Stream = &mut self.out.streams[i];
             push_json(st, self.buf, s);
             st.open = true;
+        }
+        for s in self.logprob_tokens.drain(..) {
+            push_logprob_token(self.out, self.buf, s);
         }
         if std::mem::take(&mut self.finish) {
             for fam in [K_CONTENT, K_REFUSAL, K_REASONING, K_FUNCTION, K_AUDIO] {
@@ -393,6 +515,8 @@ impl<'a> Visitor<'a> for Ev<'_> {
             self.tool_pending.push(s);
         } else if path_is(p, &["choices", "*", "delta", "function_call", "arguments"]) {
             self.pending.push((K_FUNCTION, 0, s));
+        } else if is_logprob_token(p) {
+            self.logprob_tokens.push(s);
         } else if path_is(p, &["choices", "*", "finish_reason"]) {
             self.finish = true;
         } else if path_is(p, &["choices", "*", "index"])
@@ -423,6 +547,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             bad_index: false,
             pending: Vec::new(),
             tool_pending: Vec::new(),
+            logprob_tokens: Vec::new(),
         };
         // Walk within the full buffer so offsets are absolute. An event that is not JSON (or carries several
         // `data:` lines, or a second document after the first) can't be screened: fail rather than pass it.
