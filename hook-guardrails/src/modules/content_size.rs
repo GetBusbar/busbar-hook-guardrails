@@ -168,6 +168,7 @@ mod tests {
             content_type: "application/json",
             parsed: p,
             is_final: true,
+            framing: crate::framing::Framing::Document,
         };
         let mut out = Vec::new();
         inst.check_call(&cx, &mut out);

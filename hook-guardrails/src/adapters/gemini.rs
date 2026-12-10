@@ -31,7 +31,7 @@
 //! shows no thinking, it signs its candidate's model text and its own tool calls.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
     index_num, is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value,
@@ -206,13 +206,16 @@ impl Part {
         }
     }
 
-    /// The `jsonPath` of streamed argument fragment `n` (empty when it has none).
+    /// The `jsonPath` of streamed argument fragment `n` (empty when it has none; the last entry for `n` wins).
+    /// `arg_paths` is pushed in document order, so for a well-formed part `n` is non-decreasing and a binary search
+    /// finds it (a malformed part, such as a repeated `partialArgs` key, may get another path for `n` or none; never
+    /// a panic).
     fn arg_path(&self, n: u32) -> &[u8] {
-        self.arg_paths
-            .iter()
-            .rev()
-            .find(|(m, _)| *m == n)
-            .map_or(&[][..], |(_, p)| &p[..])
+        let i = self.arg_paths.partition_point(|(m, _)| *m <= n);
+        match i.checked_sub(1).and_then(|k| self.arg_paths.get(k)) {
+            Some((m, p)) if *m == n => &p[..],
+            _ => &[],
+        }
     }
 
     /// Whether this part signs its turn's model text.
@@ -708,7 +711,7 @@ struct Joined {
     /// Non-text streams of cut-off parts (tool calls, results, decoded data), signed with the cut candidates.
     cut_spans: Vec<usize>,
     /// `(candidate index, jsonPath)` → stream index of streamed function-call arguments.
-    args: HashMap<(u32, Vec<u8>), usize>,
+    args: BTreeMap<(u32, Vec<u8>), usize>,
     usage_seen: bool,
     thoughts: bool,
 }
@@ -795,10 +798,12 @@ impl Joined {
                     out.streams[i].open = false;
                 }
             }
-            for (&(c, _), &i) in &self.args {
-                if c == cand {
-                    out.streams[i].open = false;
-                }
+            for (_, &i) in self
+                .args
+                .range((cand, Vec::new())..)
+                .take_while(|((c, _), _)| *c == cand)
+            {
+                out.streams[i].open = false;
             }
         }
         self.usage_seen |= w.usage_seen;
@@ -973,6 +978,19 @@ fn parse_elements(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arg_path_returns_the_last_path_for_an_index() {
+        let mut p = Part::new(Owner::System);
+        for (n, s) in [(0u32, "a"), (1, "b"), (1, "c"), (3, "d")] {
+            p.arg_paths.push((n, s.as_bytes().to_vec()));
+        }
+        assert_eq!(p.arg_path(0), b"a");
+        assert_eq!(p.arg_path(1), b"c");
+        assert!(p.arg_path(2).is_empty());
+        assert_eq!(p.arg_path(3), b"d");
+        assert!(p.arg_path(4).is_empty());
+    }
 
     fn cx(direction: Direction, content_type: &str, prefix_len: usize) -> Cx<'_> {
         Cx {

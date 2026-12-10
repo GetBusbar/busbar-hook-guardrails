@@ -1015,9 +1015,13 @@ fn char_ref(s: &str, html: bool) -> Option<(char, usize)> {
     let semi = s.bytes().take(34).position(|b| b == b';')?;
     let body = &s[1..semi];
     let c = if let Some(num) = body.strip_prefix('#') {
+        // Digits only: `from_str_radix` and `parse` would also take a leading `+`, which no renderer reads.
         let v = match num.strip_prefix(['x', 'X']) {
-            Some(h) => u32::from_str_radix(h, 16).ok()?,
-            None => num.parse::<u32>().ok()?,
+            Some(h) if h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                u32::from_str_radix(h, 16).ok()?
+            }
+            None if num.bytes().all(|b| b.is_ascii_digit()) => num.parse::<u32>().ok()?,
+            _ => return None,
         };
         char::from_u32(v)?
     } else {
@@ -1128,7 +1132,7 @@ fn suspicious(raw: &str, allow: &[String], truncated: bool) -> bool {
     let Some(host) = u.host_str() else {
         return false;
     };
-    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     if allow.iter().any(|a| {
         host == *a
             || (host.len() > a.len()

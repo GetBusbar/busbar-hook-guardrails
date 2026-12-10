@@ -21,7 +21,7 @@ use jsonschema::Validator;
 use serde_json::Value;
 
 use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx};
-use crate::framing::first_frame;
+use crate::framing::{first_frame, Framing};
 use crate::types::Direction;
 
 /// The module name used by `module:` in the definition.
@@ -311,7 +311,7 @@ fn event_stream_payloads(b: &[u8], from: usize) -> Vec<&[u8]> {
 impl ModuleInstance for Instance {
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
         let ct = cx.content_type.trim().to_ascii_lowercase();
-        if ct.starts_with("application/vnd.amazon.eventstream") {
+        if cx.framing == Framing::EventStream {
             // Binary frames: each payload is one JSON event (`contentBlockStart` names the call).
             for payload in event_stream_payloads(cx.bytes, cx.prefix_len) {
                 match serde_json::from_slice::<Value>(payload) {
@@ -355,9 +355,13 @@ impl ModuleInstance for Instance {
         // SSE or NDJSON: each line (after an optional `data:` prefix) that is a JSON document. A line that ends within
         // the released context was read with an earlier window; one straddling the window start is read whole. SSE
         // lines end in LF, CRLF or a bare CR (WHATWG SSE, as `adapters::sse_events` reads them).
-        let sse = ct.starts_with("text/event-stream");
-        let mut at = cx.bytes.len() - body.len();
-        for line in body.split(|&b| b == b'\n' || (sse && b == b'\r')) {
+        let base = cx.bytes.len() - body.len();
+        if cx.framing == Framing::Sse {
+            self.check_sse(cx, body, base, strict, out);
+            return;
+        }
+        let mut at = base;
+        for line in body.split(|&b| b == b'\n') {
             let end = at + line.len();
             at = end + 1;
             if end <= cx.prefix_len {
@@ -379,6 +383,78 @@ impl ModuleInstance for Instance {
             if out.len() >= MAX_CALLS {
                 break;
             }
+        }
+    }
+}
+
+impl Instance {
+    /// An SSE body: each event's `data:` lines are joined with LF into one JSON document (WHATWG SSE, as
+    /// `adapters::sse_events` reads them). Lines end in LF, CRLF or a bare CR; a blank line, or the end of the
+    /// body, ends an event. An event whose last line ends within the released context was read with an earlier
+    /// window. `base` is the offset of `body` in `cx.bytes`.
+    fn check_sse(
+        &self,
+        cx: &CallCx<'_>,
+        body: &[u8],
+        base: usize,
+        strict: bool,
+        out: &mut Vec<ModFinding>,
+    ) {
+        let mut data: Vec<u8> = Vec::new();
+        let mut has_data = false;
+        // End (in `cx.bytes`) of the current event's last data line.
+        let mut ev_end = 0usize;
+        let mut i = 0usize;
+        loop {
+            let at_end = i >= body.len();
+            let (line, next) = if at_end {
+                (&body[body.len()..], i)
+            } else {
+                let e = body[i..]
+                    .iter()
+                    .position(|&b| b == b'\n' || b == b'\r')
+                    .map_or(body.len(), |p| i + p);
+                let next = if body[e..].starts_with(b"\r\n") {
+                    e + 2
+                } else {
+                    (e + 1).min(body.len())
+                };
+                (&body[i..e], next)
+            };
+            if at_end || line.is_empty() {
+                if has_data && ev_end > cx.prefix_len && data.trim_ascii() != b"[DONE]" {
+                    match serde_json::from_slice::<Value>(&data) {
+                        Ok(v) => self.event(&v, cx.direction, out),
+                        Err(e) if json_fail(&e, &data, true, strict) == JsonFail::Unread => {
+                            out.push(finding("args-invalid"));
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                    if out.len() >= MAX_CALLS {
+                        return;
+                    }
+                }
+                data.clear();
+                has_data = false;
+                if at_end {
+                    return;
+                }
+            } else if let Some(v) = line
+                .strip_prefix(b"data:")
+                .or_else(|| (line == b"data").then_some(&b""[..]))
+            {
+                // A `data` field. Every other line (`event`, `id`, `retry`, a comment, an unknown field or a line
+                // with no colon) is not part of the event's data (WHATWG SSE), as a client reads it.
+                let v = v.strip_prefix(b" ").unwrap_or(v);
+                if has_data {
+                    data.push(b'\n');
+                }
+                data.extend_from_slice(v);
+                has_data = true;
+                ev_end = base + i + line.len();
+            }
+            i = next;
         }
     }
 }
@@ -427,6 +503,7 @@ mod tests {
             content_type: "application/json",
             parsed: &parsed,
             is_final: true,
+            framing: Framing::detect("application/json", "/v1/x", bytes, b""),
         };
         let mut out = Vec::new();
         m.check_call(&cx, &mut out);
@@ -678,6 +755,7 @@ mod tests {
             content_type: ct,
             parsed: &parsed,
             is_final: true,
+            framing: Framing::detect(ct, "/v1/x", bytes, b""),
         };
         let mut out = Vec::new();
         m.check_call(&cx, &mut out);
@@ -746,6 +824,7 @@ mod tests {
             content_type: "application/vnd.amazon.eventstream",
             parsed: &parsed,
             is_final: true,
+            framing: Framing::EventStream,
         };
         let mut out = Vec::new();
         m.check_call(&cx, &mut out);
@@ -769,6 +848,7 @@ mod tests {
                 content_type: "text/event-stream",
                 parsed: &parsed,
                 is_final: true,
+                framing: Framing::Sse,
             };
             let mut out = Vec::new();
             block.check_call(&cx, &mut out);

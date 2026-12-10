@@ -166,8 +166,9 @@ fn word_cont(b: u8) -> bool {
 
 /// Tokens from `from`, one batch: up to the first `;` after `MAX_TOKENS` tokens.
 /// `standard`: a backslash is an ordinary byte in `'...'` (standard SQL, PostgreSQL, SQLite, SQL Server, Oracle)
-/// instead of an escape (MySQL). Returns the tokens, where the next batch starts, and whether a `\'` was seen
-/// in a `'...'` literal (the two readings differ).
+/// instead of an escape (MySQL), and `--` is always a line comment (MySQL needs whitespace or a control
+/// character after it). Returns the tokens, where the next batch starts, and whether a `\'` was seen in a
+/// `'...'` literal or a `--` that MySQL does not read as a comment (the two readings differ).
 fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
     let n = t.len();
     let mut v: Vec<Tok> = Vec::new();
@@ -194,8 +195,12 @@ fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
             continue;
         }
         if b == b'-' && t.get(i + 1) == Some(&b'-') {
-            i = memchr::memchr(b'\n', &t[i..]).map_or(n, |p| i + p + 1);
-            continue;
+            // MySQL reads `--` as a comment only before whitespace or a control character (`1--1` is 1 - -1).
+            if standard || t.get(i + 2).is_none_or(|&c| c <= b' ') {
+                i = memchr::memchr(b'\n', &t[i..]).map_or(n, |p| i + p + 1);
+                continue;
+            }
+            ambiguous = true;
         }
         if b == b'/' && t.get(i + 1) == Some(&b'*') {
             if t.get(i + 2) == Some(&b'!') {
@@ -283,7 +288,8 @@ struct Stmts {
 }
 
 /// Analyse `t` (at `base` in the scan text). Read with backslash escapes in `'...'` first; when a `\'` makes
-/// that reading differ from standard SQL's, read it the standard way too, so neither dialect hides a statement.
+/// that reading differ from standard SQL's (a `\'`, or a `--` not followed by whitespace), read it the standard
+/// way too, so neither dialect hides a statement.
 fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
     if analyse_as(t, base, depth, false, hits) {
         analyse_as(t, base, depth, true, hits);
@@ -931,6 +937,18 @@ fn num(b: &[u8]) -> Option<u64> {
     Some(b.iter().fold(0u64, |a, &c| a * 10 + u64::from(c - b'0')))
 }
 
+/// A number operand (`digits` or `digits.digits`) as its integer and fraction digits, without leading zeros on
+/// the integer or trailing zeros on the fraction, so equal values have equal parts (`01.50` and `1.5`).
+fn canonical_num(b: &[u8]) -> (&[u8], &[u8]) {
+    let (int, frac) = match b.iter().position(|&c| c == b'.') {
+        Some(p) => (&b[..p], &b[p + 1..]),
+        None => (b, &b""[..]),
+    };
+    let int = &int[int.iter().take_while(|&&c| c == b'0').count()..];
+    let frac = &frac[..frac.len() - frac.iter().rev().take_while(|&&c| c == b'0').count()];
+    (int, frac)
+}
+
 /// Parses an always-true condition starting at `pos` (just after `OR` or `WHERE`) and returns its end:
 /// `1=1`, `'a'='a'`, `'1'='1` (the application's closing quote), `1<2`, `2<>3`, `x LIKE x`, `true`.
 fn taut_core(t: &[u8], pos: usize) -> Option<usize> {
@@ -954,7 +972,16 @@ fn taut_core(t: &[u8], pos: usize) -> Option<usize> {
     let i2 = skip_ws(t, after, lim);
     let (rk, rs, re, rend) = operand(t, i2, lim)?;
     let r = &t[rs..re];
+    // Two numbers compare by value (`1=1.0`, `01=1` hold; `1<>1.0` does not), not as text: exactly, as their
+    // canonical decimal digits, whatever their size.
+    let numeric = if lk == Od::Num && rk == Od::Num && matches!(op, Op::Eq | Op::Ne) {
+        Some(canonical_num(l) == canonical_num(r))
+    } else {
+        None
+    };
     let ok = match op {
+        Op::Eq if numeric.is_some() => numeric == Some(true),
+        Op::Ne if numeric.is_some() => numeric == Some(false),
         Op::Eq => (lk == rk || (lk != Od::Word && rk != Od::Word)) && l.eq_ignore_ascii_case(r),
         Op::Ne => lk == rk && lk != Od::Word && !l.eq_ignore_ascii_case(r),
         Op::Lt | Op::Gt | Op::Le | Op::Ge => {
