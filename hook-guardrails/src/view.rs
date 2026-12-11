@@ -76,6 +76,10 @@ pub struct Stream {
     pub tap_only: bool,
     /// Still growing: a streamed delta stream with no end yet, or a string cut off at the end of the buffer.
     pub open: bool,
+    /// Wire offset in the parse buffer where this stream transitioned from open to closed, if closed by a
+    /// streaming event. Taps compare this against `prefix_len` so a deferred finding is counted once when
+    /// the current window closes the stream without adding text.
+    pub closed_at: Option<usize>,
     /// The request message this text belongs to (its index in the request's message list), when the adapter
     /// knows it: a message's parts and blocks share it. `None`: the stream stands alone (system text, tool
     /// definitions, output).
@@ -106,10 +110,31 @@ impl Stream {
             signed,
             tap_only: false,
             open: false,
+            closed_at: None,
             msg: None,
             text: Vec::new(),
             segs: SmallVec::new(),
             norm: None,
+        }
+    }
+
+    /// Mark this stream closed at wire offset `at` when currently open.
+    #[inline]
+    pub fn close_at(&mut self, at: usize) {
+        if self.open {
+            self.open = false;
+            self.closed_at = Some(at);
+        }
+    }
+
+    /// Set whether this stream is open, recording `at` on open→closed transitions and clearing it on reopen.
+    #[inline]
+    pub fn set_open(&mut self, open: bool, at: usize) {
+        if open {
+            self.open = true;
+            self.closed_at = None;
+        } else {
+            self.close_at(at);
         }
     }
 

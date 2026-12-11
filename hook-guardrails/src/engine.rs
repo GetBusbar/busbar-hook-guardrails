@@ -485,7 +485,7 @@ impl Guardrails {
             // Released context: entirely before the content → already handled; straddling → split. A tap counts a
             // finding that ends at or after the PRIOR_TAIL boundary (O20), and one the previous window deferred:
             // the last text of its stream there (its raw end may precede the event's closing bytes), followed
-            // only by text from this window, or by none while the stream is still open.
+            // only by text from this window, or by none while the stream is still open or closed in this window.
             if prefix_len > 0 && last_raw <= prefix_len {
                 let deferred = !gate
                     && (last_raw == prefix_len
@@ -494,7 +494,7 @@ impl Guardrails {
                                 .first()
                                 .is_some_and(|p| p.1 as usize >= prefix_len)
                         } else {
-                            st.open
+                            st.open || st.closed_at.is_some_and(|at| at >= prefix_len)
                         });
                 if !deferred {
                     continue;
