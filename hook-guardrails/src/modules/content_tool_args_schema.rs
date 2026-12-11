@@ -808,12 +808,7 @@ impl Instance {
                     Err(_) => {}
                 }
                 if out.len() >= MAX_CALLS {
-                    exhausted = true;
-                    return if out.is_empty() {
-                        ModuleOutcome::BudgetExhausted
-                    } else {
-                        ModuleOutcome::Complete
-                    };
+                    return ModuleOutcome::Complete;
                 }
             }
             asm.finish(self, out, &mut exhausted);
