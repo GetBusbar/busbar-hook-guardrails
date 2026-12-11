@@ -458,11 +458,9 @@ fn collect_mcp<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
                 collect_mcp(e, out);
             }
         }
-        Value::Object(_) => {
-            if v.get("method").and_then(Value::as_str) == Some("tools/call") {
-                if let Some(n) = v.get("params").and_then(name_of) {
-                    out.push(n);
-                }
+        Value::Object(_) if v.get("method").and_then(Value::as_str) == Some("tools/call") => {
+            if let Some(n) = v.get("params").and_then(name_of) {
+                out.push(n);
             }
         }
         _ => {}

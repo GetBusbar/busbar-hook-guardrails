@@ -152,7 +152,7 @@ fn stopwords_cached<'a>(
     Ok(Some(ac))
 }
 
-fn build_regex(pattern: &str) -> Result<Regex, regex_automata::meta::BuildError> {
+fn build_regex(pattern: &str) -> Result<Regex, String> {
     Regex::builder()
         .configure(
             Regex::config()
@@ -160,13 +160,14 @@ fn build_regex(pattern: &str) -> Result<Regex, regex_automata::meta::BuildError>
                 .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
         )
         .build(pattern)
+        .map_err(|e| e.to_string())
 }
 
 fn build_regex_many(
     patterns: &[String],
     match_kind: MatchKind,
     nfa_limit: usize,
-) -> Result<Regex, regex_automata::meta::BuildError> {
+) -> Result<Regex, String> {
     Regex::builder()
         .configure(
             Regex::config()
@@ -175,6 +176,7 @@ fn build_regex_many(
                 .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
         )
         .build_many(patterns)
+        .map_err(|e| e.to_string())
 }
 
 /// Compile one (role, direction).

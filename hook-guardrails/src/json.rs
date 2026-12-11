@@ -259,7 +259,7 @@ fn after_value<'a>(
     b: &'a [u8],
     i: &mut usize,
     path: &mut Vec<PathSeg<'a>>,
-    frames: &mut Vec<Frame>,
+    frames: &mut [Frame],
 ) -> Option<Result<End, Malformed>> {
     let Some(f) = frames.last_mut() else {
         return Some(Ok(End::Complete(*i)));
