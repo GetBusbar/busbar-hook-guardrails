@@ -34,10 +34,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    index_num, is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value,
-    walk_one, Adapter, Cx, ParseError, Parsed,
+    index_num, is_text_media, last_at, last_role, push_base64_single, push_json, push_single,
+    role_of, sse_events, tag_msg, value, walk_one, Adapter, Cx, ParseError, Parsed,
 };
-use crate::json::{self, index_at, End, JStr, PathSeg, Visitor};
+use crate::json::{self, index_at, skip_ws, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -140,13 +140,6 @@ fn partial_arg<'a>(rest: &[PathSeg<'a>]) -> Option<(u32, &'a [u8])> {
     }
 }
 
-fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    i
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // One walk over a request body or one response chunk.
 
@@ -211,11 +204,7 @@ impl Part {
     /// finds it (a malformed part, such as a repeated `partialArgs` key, may get another path for `n` or none; never
     /// a panic).
     fn arg_path(&self, n: u32) -> &[u8] {
-        let i = self.arg_paths.partition_point(|(m, _)| *m <= n);
-        match i.checked_sub(1).and_then(|k| self.arg_paths.get(k)) {
-            Some((m, p)) if *m == n => &p[..],
-            _ => &[],
-        }
+        last_at(&self.arg_paths, n).map_or(&[], |p| &p[..])
     }
 
     /// Whether this part signs its turn's model text.
@@ -311,11 +300,7 @@ impl<'b> Walk<'b> {
     /// duplicate `index` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go)
     /// reads it.
     fn cand_of(&self, pos: u32) -> u32 {
-        let i = self.cand_index.partition_point(|(p, _)| *p <= pos);
-        i.checked_sub(1)
-            .and_then(|i| self.cand_index.get(i))
-            .filter(|(p, _)| *p == pos)
-            .map_or(pos, |(_, c)| *c)
+        last_at(&self.cand_index, pos).copied().unwrap_or(pos)
     }
 }
 
@@ -529,12 +514,7 @@ fn push_data(out: &mut Parsed, buf: &[u8], part: &Part, s: JStr, kind: SpanKind,
         out.opaque_parts += 1;
         return;
     }
-    let mut st = Stream::new(kind, new, part.sig);
-    if push_base64(&mut st, buf, s) {
-        out.streams.push(st);
-    } else {
-        out.opaque_parts += 1;
-    }
+    push_base64_single(out, buf, s, kind, new, part.sig, false);
 }
 
 /// Emit a complete part as one stream per string. `text_signed`: its turn's model text is signed.
@@ -600,27 +580,12 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
-/// The role of content `m` (`user` when it has none; `roles` is in walk order, so sorted by index). A duplicate
-/// `role` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
-fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> &'r [u8] {
-    let i = roles.partition_point(|(j, _)| *j <= m);
-    i.checked_sub(1)
-        .and_then(|i| roles.get(i))
-        .filter(|(j, _)| *j == m)
-        .map_or(b"user".as_slice(), |(_, r)| &r[..])
-}
-
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Request);
     walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))?;
     w.finish();
     let is_model = |m: u32| matches!(role_of(&w.roles, m), b"model" | b"assistant");
-    let last_model = w
-        .roles
-        .iter()
-        .map(|(m, _)| *m)
-        .filter(|&m| is_model(m))
-        .max();
+    let last_model = last_role(&w.roles, |r| matches!(r, b"model" | b"assistant"));
     let mut signed_msgs: Vec<u32> = w
         .parts
         .iter()

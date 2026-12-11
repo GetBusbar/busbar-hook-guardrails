@@ -1,40 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The MCP adapter on MCP 2025-06-18 / 2025-11-25 wire shapes and the plane's MRTR relay.
+//! The MCP adapter on MCP 2025-06-18 / 2025-11-25 wire shapes, the plane's MRTR relay, and regressions.
 
-use busbar_hook_guardrails::adapters::{mcp, Adapter, Cx, Parsed};
+mod common;
+
+use busbar_hook_guardrails::adapters::{mcp, Adapter, ParseError, Parsed};
 use busbar_hook_guardrails::{Direction, SpanKind};
+use common::{kind_new_texts as texts, kind_texts as spans};
 
-fn parse(body: &str, direction: Direction, content_type: &str) -> Parsed {
-    let cx = Cx {
-        direction,
-        path: "/mcp",
-        content_type,
-        prefix_len: 0,
-        continued: false,
-        is_final: true,
-    };
-    let mut out = Parsed::default();
-    mcp::ADAPTER
-        .parse(body.as_bytes(), &cx, &mut out)
-        .expect("parses");
-    out
+fn try_parse(
+    adapter: &dyn Adapter,
+    buf: &[u8],
+    direction: Direction,
+    content_type: &str,
+) -> Result<Parsed, ParseError> {
+    common::try_parse_at(adapter, buf, direction, "/mcp", content_type)
 }
 
-fn spans(p: &Parsed) -> Vec<(SpanKind, String)> {
-    p.streams
-        .iter()
-        .map(|s| (s.kind, String::from_utf8_lossy(&s.text).into_owned()))
-        .collect()
+fn parse(body: &str, direction: Direction, content_type: &str) -> Parsed {
+    try_parse(&mcp::ADAPTER, body.as_bytes(), direction, content_type).expect("parses")
 }
 
 fn send(body: &str) -> Vec<(SpanKind, String)> {
-    spans(&parse(body, Direction::Send, "application/json"))
+    spans(&parse(body, Direction::Send, common::JSON))
 }
 
 fn output(body: &str) -> Vec<(SpanKind, String)> {
-    spans(&parse(body, Direction::Output, "application/json"))
+    spans(&parse(body, Direction::Output, common::JSON))
 }
 
 fn s(kind: SpanKind, text: &str) -> (SpanKind, String) {
@@ -321,14 +314,213 @@ fn truncated_message_yields_an_open_span() {
 
 #[test]
 fn not_json_rpc_is_malformed() {
-    let cx = Cx {
-        direction: Direction::Send,
-        path: "/mcp",
-        content_type: "application/json",
-        prefix_len: 0,
-        continued: false,
-        is_final: true,
-    };
-    let mut out = Parsed::default();
-    assert!(mcp::ADAPTER.parse(b"hello", &cx, &mut out).is_err());
+    assert!(try_parse(&mcp::ADAPTER, b"hello", Direction::Send, common::JSON).is_err());
+}
+
+#[test]
+fn f209_mcp_malformed_stream_event_fails_non_json_is_skipped() {
+    let bad = concat!(
+        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"}]},NaN}\n\n",
+        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"two\"}]}}\n\n",
+    );
+    assert!(try_parse(
+        &mcp::ADAPTER,
+        bad.as_bytes(),
+        Direction::Output,
+        "text/event-stream"
+    )
+    .is_err());
+
+    // The legacy transport's `endpoint` event and an empty priming event carry no message.
+    let ok = concat!(
+        "event: endpoint\ndata: /messages?sessionId=abc\n\n",
+        "id: 1\ndata:\n\n",
+        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"two\"}]}}\n\n",
+    );
+    let p = try_parse(
+        &mcp::ADAPTER,
+        ok.as_bytes(),
+        Direction::Output,
+        "text/event-stream",
+    )
+    .expect("parse");
+    assert_eq!(
+        texts(&p),
+        vec![(SpanKind::ToolResult, true, "two".to_string())]
+    );
+}
+
+#[test]
+// Behaviour guard: kinds under the hashed lookups. Bounded work: src/adapters/mcp.rs tests::elicitation_answers_one_lookup_per_string and tests::blob_media_types_one_lookup_per_blob.
+fn f271_mcp_many_answers_and_blobs_keep_their_kinds() {
+    let mut body = String::from("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"t\",\"inputResponses\":{");
+    for i in 0..2000 {
+        if i > 0 {
+            body.push(',');
+        }
+        if i % 2 == 0 {
+            // Elicitation answer: every content string.
+            body.push_str(&format!(
+                "\"k{i}\":{{\"content\":{{\"v\":\"e{i}\"}},\"action\":\"accept\"}}"
+            ));
+        } else {
+            // Sampling answer: only the block's text.
+            body.push_str(&format!(
+                "\"k{i}\":{{\"role\":\"assistant\",\"content\":{{\"type\":\"text\",\"text\":\"s{i}\"}}}}"
+            ));
+        }
+    }
+    body.push_str("}}}");
+    let cx = |d| try_parse(&mcp::ADAPTER, body.as_bytes(), d, "application/json");
+    let t = texts(&cx(Direction::Send).expect("parse"));
+    assert_eq!(t.len(), 2000);
+    assert!(t.contains(&(SpanKind::User, true, "e0".to_string())));
+    assert!(t.contains(&(SpanKind::User, true, "s1".to_string())));
+    assert!(t.contains(&(SpanKind::User, true, "e1998".to_string())));
+    assert!(t.contains(&(SpanKind::User, true, "s1999".to_string())));
+    assert!(!t.iter().any(|(_, _, s)| s == "text" || s == "assistant"));
+
+    // `dGV4dA==` is "text".
+    let mut res = String::from("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"contents\":[");
+    for i in 0..1000 {
+        if i > 0 {
+            res.push(',');
+        }
+        let mime = if i % 2 == 0 {
+            "text/plain"
+        } else {
+            "image/png"
+        };
+        res.push_str(&format!(
+            "{{\"uri\":\"file:///{i}\",\"blob\":\"dGV4dA==\",\"mimeType\":\"{mime}\"}}"
+        ));
+    }
+    res.push_str("]}}");
+    let p = try_parse(
+        &mcp::ADAPTER,
+        res.as_bytes(),
+        Direction::Output,
+        "application/json",
+    )
+    .expect("parse");
+    assert_eq!(p.streams.len(), 500);
+    assert!(p
+        .streams
+        .iter()
+        .all(|s| s.kind == SpanKind::ToolResult && s.text == b"text"));
+    assert_eq!(p.opaque_parts, 500);
+}
+
+#[test]
+fn mcp_elicitation_answers_many_entries() {
+    // F271: accepted answers are looked up per entry.
+    const N: usize = 3000;
+    let mut body = String::with_capacity(N * 56);
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"t\",\"inputResponses\":{");
+    for i in 0..N {
+        if i > 0 {
+            body.push(',');
+        }
+        let v = if i.is_multiple_of(1000) {
+            format!("e{i}")
+        } else {
+            String::new()
+        };
+        body.push_str(&format!(
+            "\"k{i:07}\":{{\"content\":{{\"v\":\"{v}\"}},\"action\":\"accept\"}}"
+        ));
+    }
+    // A sampling answer: only the block's text, not its `type`.
+    body.push_str(
+        ",\"s\":{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"sampled\"}}}}}",
+    );
+    let p = try_parse(
+        &mcp::ADAPTER,
+        body.as_bytes(),
+        Direction::Send,
+        "application/json",
+    )
+    .expect("parse");
+    let t = texts(&p);
+    assert_eq!(t.len(), N / 1000 + 1);
+    assert!(t.contains(&(SpanKind::User, true, "e0".to_string())));
+    assert!(t.contains(&(SpanKind::User, true, "e2000".to_string())));
+    assert!(t.contains(&(SpanKind::User, true, "sampled".to_string())));
+    assert!(!t.iter().any(|(_, _, s)| s == "text" || s == "assistant"));
+}
+
+#[test]
+fn mcp_blob_media_types_many_blobs() {
+    // F320: each blob's media type is looked up by its owner.
+    const N: usize = 3000;
+    let mut body = String::with_capacity(N * 64);
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"contents\":[");
+    for i in 0..N {
+        if i > 0 {
+            body.push(',');
+        }
+        // `dGV4dA==` is "text".
+        let mime = if i.is_multiple_of(1000) {
+            "text/plain"
+        } else {
+            "image/png"
+        };
+        body.push_str(&format!(
+            "{{\"uri\":\"f{i}\",\"blob\":\"dGV4dA==\",\"mimeType\":\"{mime}\"}}"
+        ));
+    }
+    body.push_str("]}}");
+    let p = try_parse(
+        &mcp::ADAPTER,
+        body.as_bytes(),
+        Direction::Output,
+        "application/json",
+    )
+    .expect("parse");
+    assert_eq!(p.streams.len(), N / 1000);
+    assert!(p
+        .streams
+        .iter()
+        .all(|s| s.kind == SpanKind::ToolResult && s.text == b"text"));
+    assert_eq!(p.opaque_parts as usize, N - N / 1000);
+}
+
+// R47: an event whose first `data:` line is empty was skipped as non-JSON (the first non-blank byte was the next
+// line's `data:` prefix), although a client joins the lines into a JSON message. It now fails as malformed.
+#[test]
+fn mcp_sse_empty_first_data_line_is_not_skipped() {
+    let body = "event: message\ndata:\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hidden\"}]}}\n\n";
+    assert!(try_parse(
+        &mcp::ADAPTER,
+        body.as_bytes(),
+        Direction::Output,
+        "text/event-stream"
+    )
+    .is_err());
+
+    // The legacy transport's `endpoint` event is still skipped, and an empty event carries nothing.
+    let body = "event: endpoint\ndata: /messages?session=1\n\nevent: message\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n";
+    let p = parse(body, Direction::Output, "text/event-stream");
+    assert_eq!(spans(&p), vec![s(SpanKind::ToolResult, "ok")]);
+}
+
+// R4: tools offered in a sampling request (MCP 2025-11-25) were not read, though the same descriptions in
+// `tools/list` are `tool_description`.
+#[test]
+fn mcp_sampling_tools_are_tool_description() {
+    let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}],\"tools\":[{\"name\":\"x\",\"description\":\"tool doc\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\",\"description\":\"field doc\"}}}}],\"toolChoice\":{\"mode\":\"auto\"},\"maxTokens\":5}}\n\n";
+    let p = parse(body, Direction::Output, "text/event-stream");
+    assert_eq!(
+        spans(&p),
+        vec![
+            s(SpanKind::AgentMessage, "hi"),
+            s(SpanKind::ToolDescription, "tool doc"),
+            s(SpanKind::ToolDescription, "field doc"),
+        ]
+    );
+
+    // Relayed through `inputRequests` too.
+    let body = r#"{"jsonrpc":"2.0","id":1,"result":{"inputRequests":{"d":{"method":"sampling/createMessage","params":{"messages":[],"tools":[{"name":"x","description":"relayed doc","inputSchema":{}}],"maxTokens":5}}},"resultType":"input_required"}}"#;
+    let p = parse(body, Direction::Output, "application/json");
+    assert_eq!(spans(&p), vec![s(SpanKind::ToolDescription, "relayed doc")]);
 }
