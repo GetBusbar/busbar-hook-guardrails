@@ -279,7 +279,7 @@ impl CorpusScanner {
 
 /// The marker fixtures put inside fake secrets (`AKIA{-}…`) so no repository secret scanner sees a whole
 /// token in the source. It is removed before a case is scanned and before matches are compared.
-const SPLIT: &str = "{-}";
+pub const SPLIT: &str = "{-}";
 
 /// A fixture string with the split marker removed.
 pub fn unsplit(s: &str) -> String {
