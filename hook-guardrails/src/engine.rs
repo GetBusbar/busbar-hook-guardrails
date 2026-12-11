@@ -11,7 +11,7 @@ use crate::adapters::{self, Cx, Parsed};
 use crate::compile::{compile, Compiled};
 use crate::def::{Definition, PackDef};
 use crate::framing::Framing;
-use crate::modules::CallCx;
+use crate::modules::{CallCx, Sha256Fn};
 use crate::registry;
 use crate::rewrite::{self, Edits, Op};
 use crate::scan::{scan_stream, Finding, ModuleError, Scratch as ScanScratch};
@@ -66,6 +66,7 @@ pub struct Guardrails {
     settings: Settings,
     pack: Option<PackDef>,
     scope: Scope,
+    block_only: bool,
     compiled: [OnceLock<Result<Compiled, String>>; 4],
 }
 
@@ -82,7 +83,36 @@ impl Guardrails {
     /// Open from the settings document. Every pattern, validator and module named is compiled here, so a bad
     /// setting fails at open, never on traffic.
     pub fn open(settings_json: &[u8]) -> Result<Guardrails, String> {
+        Self::open_inner(settings_json, false)
+    }
+
+    /// Open for 1.6.0 detect + block / shadow-audit only (no live redaction / `VERB_REWRITE`).
+    ///
+    /// Explicit operator `mask` / `strip` actions in `rules` are rejected at open so the settings contract and
+    /// runtime match; pack and definition `mask` / `strip` defaults enforce as `block` at a gate and
+    /// shadow-audit at a tap.
+    pub fn open_block_only(settings_json: &[u8]) -> Result<Guardrails, String> {
+        Self::open_inner(settings_json, true)
+    }
+
+    fn open_inner(settings_json: &[u8], block_only: bool) -> Result<Guardrails, String> {
         let settings = Settings::parse(settings_json)?;
+        if block_only {
+            for (key, rule) in &settings.rules {
+                if matches!(rule.action, Some(Action::Mask | Action::Strip)) {
+                    return Err(format!(
+                        "settings: rules.{key}.action: mask/strip redaction is not enabled in 1.6.0 (use off, log, alert, or block)"
+                    ));
+                }
+                for (kind, action) in &rule.action_by_kind {
+                    if matches!(action, Action::Mask | Action::Strip) {
+                        return Err(format!(
+                            "settings: rules.{key}.action_by_kind.{kind:?}: mask/strip redaction is not enabled in 1.6.0 (use off, log, alert, or block)"
+                        ));
+                    }
+                }
+            }
+        }
         let cat = registry::catalogue()?;
         settings.check(&cat.definitions)?;
         let pack = match &settings.pack {
@@ -101,6 +131,7 @@ impl Guardrails {
             settings,
             pack,
             scope,
+            block_only,
             compiled: Default::default(),
         };
         // Every slot is compiled here, so the first call on the request path never pays for it.
@@ -134,9 +165,19 @@ impl Guardrails {
 
     /// Screen one call.
     pub fn screen(&self, input: &Input<'_>, scratch: &mut Scratch) -> Verdict {
+        self.screen_with_sha256(input, scratch, None)
+    }
+
+    /// Screen one call with a host-supplied FIPS SHA-256 digester (used for `injection.tool-description` pinning).
+    pub fn screen_with_sha256(
+        &self,
+        input: &Input<'_>,
+        scratch: &mut Scratch,
+        sha256: Option<Sha256Fn<'_>>,
+    ) -> Verdict {
         let mut counts = Vec::new();
         let decision = match self.compiled_for(input.role, input.direction) {
-            Ok(c) => self.screen_with(c, input, scratch, &mut counts),
+            Ok(c) => self.screen_with(c, input, sha256, scratch, &mut counts),
             Err(_) => Decision::Fail(FailReason::Malformed),
         };
         let decision = match (input.role, decision) {
@@ -151,6 +192,7 @@ impl Guardrails {
         &self,
         c: &Compiled,
         input: &Input<'_>,
+        sha256: Option<Sha256Fn<'_>>,
         scratch: &mut Scratch,
         counts: &mut Vec<Count>,
     ) -> Decision {
@@ -174,7 +216,7 @@ impl Guardrails {
         }
 
         // Adapter.
-        let adapter = match adapters::for_format(input.wire_format) {
+        let adapter = match adapters::for_format_with_path(input.wire_format, input.path) {
             Some(a) => a,
             None => {
                 if is_textual(input.content_type) {
@@ -319,6 +361,7 @@ impl Guardrails {
                     input.path,
                     input.deadline,
                     continued,
+                    sha256,
                     &mut scratch.scan,
                     &mut scratch.findings,
                     &mut scratch.errors,
@@ -362,7 +405,9 @@ impl Guardrails {
                     return Decision::Abstain;
                 }
                 let mut out = Vec::new();
-                let r = catch_unwind(AssertUnwindSafe(|| cm.instance.check_call(&ccx, &mut out)));
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    cm.instance.check_call_with_sha256(&ccx, sha256, &mut out)
+                }));
                 if r.is_err() {
                     scratch.errors.push(ModuleError {
                         gid: cm.gid.clone(),
@@ -565,6 +610,11 @@ impl Guardrails {
                 }
                 continue;
             }
+            if self.block_only && matches!(action, Action::Mask | Action::Strip) {
+                // 1.6.0 ships detect + block / shadow-audit only: pack/definition mask & strip defaults
+                // enforce as block at a gate (never emitting VERB_REWRITE).
+                action = Action::Block;
+            }
             // A block edits nothing, so a block in a new signed span is enforced like any other (GUARDRAILS §1.1);
             // `signed_finding` governs the mask- and strip-level findings that would have to edit it (§2).
             if st.signed && !(action == Action::Block && st.new) {
@@ -586,6 +636,15 @@ impl Guardrails {
                 && !st.new
                 && self.scope.block_scope == BlockScope::New
             {
+                if self.block_only {
+                    // Without redaction, history under `block_scope: new` is shadow-audited so prior turns do
+                    // not lock out the rest of the conversation.
+                    if counted && !held {
+                        count(counts, Metric::Detected, Some(&gid));
+                        count(counts, Metric::Logged, Some(&agid));
+                    }
+                    continue;
+                }
                 // History: a block would refuse every later turn; mask instead (GUARDRAILS §2).
                 action = Action::Mask;
             }

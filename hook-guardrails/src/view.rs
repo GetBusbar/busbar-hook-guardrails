@@ -84,6 +84,9 @@ pub struct Stream {
     /// knows it: a message's parts and blocks share it. `None`: the stream stands alone (system text, tool
     /// definitions, output).
     pub msg: Option<u32>,
+    /// Extracted from a structured JSON tool definition (`tools[]`), so pinning verifies the whole canonical
+    /// tool object by name in `check_call` rather than matching standalone description text.
+    pub from_structured_tool: bool,
     /// The decoded text.
     pub text: Vec<u8>,
     /// Its segments, in order.
@@ -92,13 +95,74 @@ pub struct Stream {
     pub norm: Option<Norm>,
 }
 
-/// A normalised view (NFKC, default-ignorables dropped, decimal digits folded to ASCII), with a map back.
+/// One contiguous run in the sparse normalised-to-decoded offset map.
+#[derive(Clone, Copy, Debug)]
+struct NormRun {
+    /// Start offset in `Norm::text`.
+    norm_start: u32,
+    /// Start offset in the decoded `Stream::text`.
+    src_start: u32,
+    /// Length in `Norm::text` (always > 0).
+    norm_len: u32,
+    /// Length in `Stream::text`.
+    src_len: u32,
+    /// When true, `norm_len == src_len` and norm byte `norm_start + k` came from decoded byte `src_start + k`.
+    /// When false, every byte in `norm_start..norm_start + norm_len` came from the single decoded character at
+    /// `src_start..src_start + src_len`.
+    identity: bool,
+}
+
+/// A normalised view (NFKC, default-ignorables dropped, decimal digits folded to ASCII), with a sparse offset
+/// map back to the decoded text.
 #[derive(Clone, Debug)]
 pub struct Norm {
     /// The normalised bytes.
     pub text: Vec<u8>,
-    /// `back[i]` is the decoded offset normalised byte i came from; `back[len]` is the decoded length.
-    pub back: Vec<u32>,
+    /// Sparse runs mapping `text` offsets back to decoded offsets.
+    runs: Vec<NormRun>,
+    /// Total length of the decoded source text.
+    src_len: u32,
+}
+
+impl Norm {
+    /// The decoded start offset corresponding to normalised byte position `pos` (`pos <= self.text.len()`).
+    fn back_at(&self, pos: usize) -> usize {
+        if pos >= self.text.len() {
+            return self.src_len as usize;
+        }
+        let p = pos as u32;
+        let idx = self
+            .runs
+            .partition_point(|r| r.norm_start + r.norm_len <= p);
+        let r = self.runs[idx];
+        if r.identity {
+            (r.src_start + (p - r.norm_start)) as usize
+        } else {
+            r.src_start as usize
+        }
+    }
+
+    /// Map normalised range `start..end` to decoded coordinates, expanding `end` past any remaining bytes of the
+    /// same source character expansion (so `1` of `⑩` -> `10` covers the whole `⑩`).
+    fn to_decoded(&self, start: usize, end: usize) -> (usize, usize) {
+        let dec_start = self.back_at(start);
+        if end <= start {
+            return (dec_start, dec_start);
+        }
+        let last = (end - 1) as u32;
+        let idx = self
+            .runs
+            .partition_point(|r| r.norm_start + r.norm_len <= last);
+        let r = self.runs[idx];
+        let dec_end = if r.identity && (end as u32) < r.norm_start + r.norm_len {
+            (r.src_start + (end as u32 - r.norm_start)) as usize
+        } else {
+            self.runs
+                .get(idx + 1)
+                .map_or(self.src_len as usize, |next| next.src_start as usize)
+        };
+        (dec_start, dec_end)
+    }
 }
 
 impl Stream {
@@ -112,6 +176,7 @@ impl Stream {
             open: false,
             closed_at: None,
             msg: None,
+            from_structured_tool: false,
             text: Vec::new(),
             segs: SmallVec::new(),
             norm: None,
@@ -173,17 +238,7 @@ impl Stream {
     pub fn to_decoded(&self, start: usize, end: usize) -> (usize, usize) {
         match &self.norm {
             None => (start, end),
-            Some(n) => {
-                // An end inside one source character's expansion (the `1` of `⑩` → `10`) covers the whole
-                // character, so the character is not left half outside the range.
-                let mut e = end;
-                if end > start {
-                    while e < n.text.len() && n.back[e] == n.back[end - 1] {
-                        e += 1;
-                    }
-                }
-                (n.back[start] as usize, n.back[e] as usize)
-            }
+            Some(n) => n.to_decoded(start, end),
         }
     }
 
@@ -251,42 +306,89 @@ fn fold_digit(c: char) -> char {
     }
 }
 
+fn push_identity(runs: &mut Vec<NormRun>, norm_start: u32, src_start: u32, len: u32) {
+    if len == 0 {
+        return;
+    }
+    if let Some(last) = runs.last_mut() {
+        if last.identity
+            && last.norm_start + last.norm_len == norm_start
+            && last.src_start + last.src_len == src_start
+        {
+            last.norm_len += len;
+            last.src_len += len;
+            return;
+        }
+    }
+    runs.push(NormRun {
+        norm_start,
+        src_start,
+        norm_len: len,
+        src_len: len,
+        identity: true,
+    });
+}
+
 fn build_norm(text: &[u8]) -> Norm {
     use unicode_normalization::UnicodeNormalization;
     let mut out = Vec::with_capacity(text.len());
-    let mut back = Vec::with_capacity(text.len() + 1);
+    let mut runs: Vec<NormRun> = Vec::with_capacity(16);
     let mut src = 0usize;
     let mut buf = [0u8; 4];
     for chunk in text.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            if c.is_ascii() {
-                // NFKC-stable, not ignorable, not a folded digit: copied as is.
-                out.push(c as u8);
-                back.push(src as u32);
-                src += 1;
+        let valid = chunk.valid();
+        let vb = valid.as_bytes();
+        let mut i = 0usize;
+        while i < vb.len() {
+            if vb[i].is_ascii() {
+                // Fast-path maximal ASCII run: NFKC-stable, not ignorable, not a folded digit.
+                let run_start = i;
+                while i < vb.len() && vb[i].is_ascii() {
+                    i += 1;
+                }
+                let len = i - run_start;
+                let norm_start = out.len() as u32;
+                out.extend_from_slice(&vb[run_start..i]);
+                push_identity(&mut runs, norm_start, src as u32, len as u32);
+                src += len;
                 continue;
             }
+            let c = valid[i..].chars().next().expect("non-empty UTF-8 slice");
             let clen = c.len_utf8();
             if !is_default_ignorable(c) {
+                let norm_start = out.len() as u32;
                 for n in std::iter::once(c).nfkc() {
                     let n = fold_digit(n);
-                    for &b in n.encode_utf8(&mut buf).as_bytes() {
-                        out.push(b);
-                        back.push(src as u32);
-                    }
+                    out.extend_from_slice(n.encode_utf8(&mut buf).as_bytes());
+                }
+                let norm_len = out.len() as u32 - norm_start;
+                if norm_len > 0 {
+                    runs.push(NormRun {
+                        norm_start,
+                        src_start: src as u32,
+                        norm_len,
+                        src_len: clen as u32,
+                        identity: false,
+                    });
                 }
             }
+            i += clen;
             src += clen;
         }
         // Invalid bytes (a base64 text part that isn't UTF-8, a cut-off character) pass through unchanged.
-        for &b in chunk.invalid() {
-            out.push(b);
-            back.push(src as u32);
-            src += 1;
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            let norm_start = out.len() as u32;
+            out.extend_from_slice(invalid);
+            push_identity(&mut runs, norm_start, src as u32, invalid.len() as u32);
+            src += invalid.len();
         }
     }
-    back.push(src as u32);
-    Norm { text: out, back }
+    Norm {
+        text: out,
+        runs,
+        src_len: src as u32,
+    }
 }
 
 #[cfg(test)]
@@ -362,5 +464,25 @@ mod tests {
         st.push(10, 3, Enc::Raw, b"ghi", None);
         let p = st.raw_pieces(4, 7);
         assert_eq!(p.as_slice(), &[(1, 6, 8, 1, 3), (2, 10, 11, 0, 1)]);
+    }
+
+    #[test]
+    fn sparse_norm_uses_o1_runs_for_large_ascii_with_single_unicode_char() {
+        let mut s = "a".repeat(16 * 1024);
+        s.push('\u{2014}');
+        s.push_str(&"b".repeat(16 * 1024));
+        let st = stream(&s);
+        let norm = st.norm.as_ref().expect("normalised");
+        assert_eq!(norm.runs.len(), 3);
+        assert_eq!(st.to_decoded(0, 5), (0, 5));
+        assert_eq!(
+            st.to_decoded(16 * 1024 + 3, 16 * 1024 + 8),
+            (16 * 1024 + 3, 16 * 1024 + 8)
+        );
+        // Ignorable between ASCII characters maps through identically to a dense table.
+        let st2 = stream("a\u{200B}b");
+        assert_eq!(st2.to_decoded(0, 1), (0, 4));
+        assert_eq!(st2.to_decoded(1, 2), (4, 5));
+        assert_eq!(st2.to_decoded(0, 2), (0, 5));
     }
 }

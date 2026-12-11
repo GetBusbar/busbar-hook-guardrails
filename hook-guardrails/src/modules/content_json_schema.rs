@@ -6,10 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use jsonschema::Validator;
 use serde_json::Value;
 
 use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use crate::schema::Schema;
 use crate::types::SpanKind;
 
 /// The module name used by `module:` in the definition.
@@ -18,8 +18,8 @@ pub const NAME: &str = "content_json_schema";
 const VARIANT: &str = "schema-mismatch";
 
 struct Instance {
-    schemas: BTreeMap<String, Validator>,
-    default: Option<Validator>,
+    schemas: BTreeMap<String, Schema>,
+    default: Option<Schema>,
 }
 
 /// Open the module: compile every operator schema, refusing remote references.
@@ -59,7 +59,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     Ok(Box::new(inst))
 }
 
-fn compile(guardrail: &str, name: &str, schema: &Value) -> Result<Validator, String> {
+fn compile(guardrail: &str, name: &str, schema: &Value) -> Result<Schema, String> {
     if !schema.is_object() && !schema.is_boolean() {
         return Err(format!(
             "{guardrail}: schema `{name}` must be an object or boolean"
@@ -67,21 +67,20 @@ fn compile(guardrail: &str, name: &str, schema: &Value) -> Result<Validator, Str
     }
     if has_remote_ref(schema) {
         return Err(format!(
-            "{guardrail}: schema `{name}` has a $ref to http(s); remote references are not allowed"
+            "{guardrail}: schema `{name}` has a non-local $ref; remote references are not allowed"
         ));
     }
-    jsonschema::validator_for(schema)
+    Schema::compile(schema)
         .map_err(|e| format!("{guardrail}: schema `{name}` does not compile: {e}"))
 }
 
-/// True when any `$ref` string in the schema points at an http(s) URL.
+/// True when any `$ref` string in the schema is not a local `#` fragment.
 fn has_remote_ref(v: &Value) -> bool {
     match v {
         Value::Object(m) => m.iter().any(|(k, x)| {
             if k == "$ref" || k == "$dynamicRef" || k == "$recursiveRef" {
                 if let Value::String(s) = x {
-                    let t = s.trim_start().to_ascii_lowercase();
-                    if t.starts_with("http://") || t.starts_with("https://") {
+                    if !s.trim_start().starts_with('#') {
                         return true;
                     }
                 }
@@ -133,7 +132,7 @@ impl ModuleInstance for Instance {
     }
 }
 
-fn check(validator: &Validator, text: &[u8], out: &mut Vec<ModFinding>) {
+fn check(validator: &Schema, text: &[u8], out: &mut Vec<ModFinding>) {
     let ok = match std::str::from_utf8(text) {
         Ok(s) => match serde_json::from_str::<Value>(strip_fence(s)) {
             Ok(v) => validator.is_valid(&v),

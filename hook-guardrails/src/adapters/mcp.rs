@@ -559,7 +559,8 @@ mod tests {
     fn deep_sampling_content_scans_a_bounded_prefix() {
         // R90: every string under a sampling answer's `content` scanned its whole path for `input`, so a value
         // nested D deep with a string at every level cost D x D. Now each string scans at most SAMPLING_SCAN.
-        const D: usize = 300;
+        // Stay within `json::MAX_JSON_DEPTH` (128) while still >> `SAMPLING_SCAN` (4).
+        const D: usize = 100;
         let mut body = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":");
         for _ in 0..D {
             body.push_str("{\"s\":\"x\",\"n\":");

@@ -12,7 +12,7 @@ use regex_automata::{Input, PatternSet};
 
 use crate::compile::{CAllow, CVariant, Compiled};
 use crate::def::{Condition, RegexTarget};
-use crate::modules::{ModFinding, ScanCx};
+use crate::modules::{ModFinding, ScanCx, Sha256Fn};
 use crate::types::Direction;
 use crate::view::Stream;
 
@@ -50,8 +50,8 @@ pub struct ModuleError {
 }
 
 /// Scan one stream. Module panics are reported, not propagated. Returns `false` when `deadline` passed before
-/// the scan finished (it is checked before each variant's regex and each module). `continued`: the stream may
-/// start mid-response (see `ScanCx::continued`).
+/// the scan finished (it is checked before each variant's regex, periodically inside match loops, and before
+/// each module). `continued`: the stream may start mid-response (see `ScanCx::continued`).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_stream(
     c: &Compiled,
@@ -61,6 +61,7 @@ pub fn scan_stream(
     path: &str,
     deadline: Option<Instant>,
     continued: bool,
+    sha256: Option<Sha256Fn<'_>>,
     scratch: &mut Scratch,
     out: &mut Vec<Finding>,
     errors: &mut Vec<ModuleError>,
@@ -113,7 +114,12 @@ pub fn scan_stream(
             // one character after its start instead of at its end.
             let mut caps = (v.secret_group != 0).then(|| re.create_captures());
             let mut at = 0usize;
+            let mut steps = 0u32;
             while at <= text.len() {
+                steps = steps.wrapping_add(1);
+                if steps & 0xFF == 0 && expired() {
+                    return false;
+                }
                 let input = Input::new(text).range(at..);
                 let (m, sec) = match caps.as_mut() {
                     None => match re.find(input) {
@@ -177,7 +183,10 @@ pub fn scan_stream(
         }
         scratch.mod_out.clear();
         let mod_out = &mut scratch.mod_out;
-        let r = catch_unwind(AssertUnwindSafe(|| cm.instance.scan(text, &cx, mod_out)));
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            cm.instance
+                .scan_with_host(text, &cx, sha256, st.from_structured_tool, mod_out)
+        }));
         if r.is_err() {
             errors.push(ModuleError {
                 gid: cm.gid.clone(),
@@ -324,7 +333,7 @@ fn accept(
     let secret = &text[ss..se];
     if v.stopwords.is_some() || v.allow.iter().any(|a| a.stopwords.is_some()) {
         lower_into(lower, secret);
-        if contains_any(lower, v.stopwords.as_ref()) {
+        if contains_any(lower, v.stopwords.as_deref()) {
             return Check::Rejected;
         }
     } else {
@@ -411,6 +420,7 @@ mod tests {
             "/",
             past,
             false,
+            None,
             &mut s,
             &mut out,
             &mut errs
@@ -423,6 +433,7 @@ mod tests {
             "/",
             None,
             false,
+            None,
             &mut s,
             &mut out,
             &mut errs

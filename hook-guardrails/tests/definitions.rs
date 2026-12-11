@@ -6,6 +6,12 @@
 use std::path::PathBuf;
 
 use busbar_hook_guardrails::{registry, testkit, Guardrails};
+use sha2::{Digest, Sha256};
+
+fn test_sha256(data: &[u8]) -> Option<[u8; 32]> {
+    let bytes: [u8; 32] = Sha256::digest(data).into();
+    Some(bytes)
+}
 
 fn defs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("definitions")
@@ -62,7 +68,8 @@ fn every_definition_has_fixtures_and_they_pass() {
                 continue;
             }
         };
-        match testkit::run_fixtures(&d.id, &yaml) {
+        let sha = test_sha256;
+        match testkit::run_fixtures(&d.id, &yaml, Some(&sha)) {
             Ok(f) => failures.extend(f),
             Err(e) => failures.push(e),
         }

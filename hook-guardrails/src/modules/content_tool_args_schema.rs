@@ -15,13 +15,14 @@
 //! Content that is not one JSON document is read line by line as SSE `data:` / NDJSON events; AWS event-stream
 //! content (Bedrock ConverseStream) is read frame by frame.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use jsonschema::Validator;
+use base64::Engine;
 use serde_json::Value;
 
 use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx};
 use crate::framing::{first_frame, Framing};
+use crate::schema::Schema;
 use crate::types::Direction;
 
 /// The module name used by `module:` in the definition.
@@ -32,7 +33,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_CALLS: usize = 1024;
 
 struct Instance {
-    tools: HashMap<String, Validator>,
+    tools: HashMap<String, Schema>,
     block_unknown: bool,
 }
 
@@ -108,7 +109,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
             return Err(format!("{g}: params.tools has an empty tool name"));
         }
         check_refs(schema, 0).map_err(|e| format!("{g}: schema for tool {name:?}: {e}"))?;
-        let v = jsonschema::validator_for(schema)
+        let v = Schema::compile(schema)
             .map_err(|e| format!("{g}: schema for tool {name:?} is invalid: {e}"))?;
         map.insert(name.clone(), v);
     }
@@ -136,6 +137,327 @@ fn is_start_event(v: &Value) -> bool {
         v.get("type").and_then(|x| x.as_str()),
         Some("content_block_start") | Some("response.output_item.added")
     )
+}
+
+/// Reassembles streamed tool-call names and argument fragments across SSE / AWS event-stream events so
+/// streamed LLM tool calls cannot bypass `content.tool-args-schema`.
+#[derive(Default)]
+struct StreamAssembler {
+    calls: BTreeMap<(u8, u32, u32), AssembledCall>,
+}
+
+#[derive(Default)]
+struct AssembledCall {
+    name: String,
+    args: String,
+    has_args: bool,
+    complete: bool,
+    already_judged: bool,
+}
+
+impl StreamAssembler {
+    /// Observe one streamed output event. Returns `true` when this event is a streamed tool-call delta/control
+    /// event fully handled by the assembler (so `walk` should not double-judge it).
+    fn observe(&mut self, v: &Value) -> bool {
+        let Some(m) = v.as_object() else {
+            return false;
+        };
+        // Family 0: OpenAI Chat `choices[].delta.{tool_calls, function_call}`.
+        if let Some(Value::Array(choices)) = m.get("choices") {
+            let mut handled = false;
+            for (pos, choice) in choices.iter().enumerate() {
+                let Some(co) = choice.as_object() else {
+                    continue;
+                };
+                let ci = co
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(pos as u32);
+                if let Some(delta) = co.get("delta").and_then(Value::as_object) {
+                    if let Some(Value::Array(calls)) = delta.get("tool_calls") {
+                        handled = true;
+                        for (tpos, call) in calls.iter().enumerate() {
+                            let Some(call_obj) = call.as_object() else {
+                                continue;
+                            };
+                            let ti = call_obj
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .unwrap_or(tpos as u32);
+                            let entry = self.calls.entry((0, ci, ti)).or_default();
+                            if let Some(f) = call_obj.get("function").and_then(Value::as_object) {
+                                if let Some(n) = f.get("name").and_then(Value::as_str) {
+                                    entry.name.push_str(n);
+                                }
+                                if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                                    if !a.is_empty() {
+                                        entry.has_args = true;
+                                        entry.args.push_str(a);
+                                    }
+                                }
+                            }
+                            if let Some(c) = call_obj.get("custom").and_then(Value::as_object) {
+                                if let Some(n) = c.get("name").and_then(Value::as_str) {
+                                    entry.name.push_str(n);
+                                }
+                                if let Some(a) = c.get("input").and_then(Value::as_str) {
+                                    if !a.is_empty() {
+                                        entry.has_args = true;
+                                        entry.args.push_str(a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(f) = delta.get("function_call").and_then(Value::as_object) {
+                        handled = true;
+                        let entry = self.calls.entry((0, ci, u32::MAX)).or_default();
+                        if let Some(n) = f.get("name").and_then(Value::as_str) {
+                            entry.name.push_str(n);
+                        }
+                        if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                            if !a.is_empty() {
+                                entry.has_args = true;
+                                entry.args.push_str(a);
+                            }
+                        }
+                    }
+                }
+                if matches!(
+                    co.get("finish_reason").and_then(Value::as_str),
+                    Some("tool_calls" | "function_call" | "stop")
+                ) {
+                    for (&(fam, c_idx, _), entry) in &mut self.calls {
+                        if fam == 0 && c_idx == ci {
+                            entry.complete = true;
+                        }
+                    }
+                }
+            }
+            if handled {
+                return true;
+            }
+        }
+        // Family 1: Anthropic Messages SSE (`content_block_start` / `content_block_delta` / `content_block_stop`).
+        if let Some(ty) = m.get("type").and_then(Value::as_str) {
+            match ty {
+                "content_block_start" => {
+                    if let Some(cb) = m.get("content_block").and_then(Value::as_object) {
+                        if matches!(
+                            cb.get("type").and_then(Value::as_str),
+                            Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                        ) {
+                            let idx = m
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .unwrap_or(0);
+                            let entry = self.calls.entry((1, idx, 0)).or_default();
+                            if let Some(n) = cb.get("name").and_then(Value::as_str) {
+                                n.clone_into(&mut entry.name);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                "content_block_delta" => {
+                    if let Some(d) = m.get("delta").and_then(Value::as_object) {
+                        if d.get("type").and_then(Value::as_str) == Some("input_json_delta") {
+                            let idx = m
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .unwrap_or(0);
+                            if let Some(p) = d.get("partial_json").and_then(Value::as_str) {
+                                let entry = self.calls.entry((1, idx, 0)).or_default();
+                                if !p.is_empty() {
+                                    entry.has_args = true;
+                                    entry.args.push_str(p);
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+                "content_block_stop" => {
+                    let idx = m
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                    if let Some(entry) = self.calls.get_mut(&(1, idx, 0)) {
+                        entry.complete = true;
+                    }
+                    return true;
+                }
+                // Family 2: OpenAI Responses SSE.
+                "response.output_item.added" => {
+                    if let Some(item) = m.get("item").and_then(Value::as_object) {
+                        if matches!(
+                            item.get("type").and_then(Value::as_str),
+                            Some("function_call" | "mcp_call" | "custom_tool_call")
+                        ) {
+                            let idx = m
+                                .get("output_index")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u32::try_from(n).ok())
+                                .unwrap_or(0);
+                            let entry = self.calls.entry((2, idx, 0)).or_default();
+                            if let Some(n) = item.get("name").and_then(Value::as_str) {
+                                n.clone_into(&mut entry.name);
+                            }
+                            if let Some(a) = item
+                                .get("arguments")
+                                .or_else(|| item.get("input"))
+                                .and_then(Value::as_str)
+                            {
+                                if !a.is_empty() {
+                                    entry.has_args = true;
+                                    entry.args.push_str(a);
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+                "response.function_call_arguments.delta" | "response.mcp_call_arguments.delta" => {
+                    let idx = m
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                    if let Some(d) = m.get("delta").and_then(Value::as_str) {
+                        let entry = self.calls.entry((2, idx, 0)).or_default();
+                        if !d.is_empty() {
+                            entry.has_args = true;
+                            entry.args.push_str(d);
+                        }
+                    }
+                    return true;
+                }
+                "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
+                    let idx = m
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                    let entry = self.calls.entry((2, idx, 0)).or_default();
+                    if let Some(a) = m.get("arguments").and_then(Value::as_str) {
+                        a.clone_into(&mut entry.args);
+                        entry.has_args = !a.is_empty();
+                    }
+                    entry.complete = true;
+                    return true;
+                }
+                "response.output_item.done" => {
+                    let idx = m
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                    if let Some(entry) = self.calls.get_mut(&(2, idx, 0)) {
+                        entry.already_judged = true;
+                    }
+                    // Let `walk` judge the complete `output_item.done` item once.
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        // Family 3: Bedrock ConverseStream (`contentBlockStart` / `contentBlockDelta` / `contentBlockStop`,
+        // either wrapped under its event key or unwrapped as the frame payload).
+        let start_obj = m
+            .get("contentBlockStart")
+            .and_then(Value::as_object)
+            .unwrap_or(m);
+        if let Some(tu) = start_obj
+            .get("start")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("toolUse"))
+            .and_then(Value::as_object)
+        {
+            let idx = start_obj
+                .get("contentBlockIndex")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let entry = self.calls.entry((3, idx, 0)).or_default();
+            if let Some(n) = tu.get("name").and_then(Value::as_str) {
+                n.clone_into(&mut entry.name);
+            }
+            return true;
+        }
+        let delta_obj = m
+            .get("contentBlockDelta")
+            .and_then(Value::as_object)
+            .unwrap_or(m);
+        if let Some(tu) = delta_obj
+            .get("delta")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("toolUse"))
+            .and_then(Value::as_object)
+        {
+            let idx = delta_obj
+                .get("contentBlockIndex")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            if let Some(inp) = tu.get("input").and_then(Value::as_str) {
+                let entry = self.calls.entry((3, idx, 0)).or_default();
+                if !inp.is_empty() {
+                    entry.has_args = true;
+                    entry.args.push_str(inp);
+                }
+            }
+            return true;
+        }
+        let stop_obj = m
+            .get("contentBlockStop")
+            .and_then(Value::as_object)
+            .or_else(|| {
+                (m.contains_key("contentBlockIndex")
+                    && !m.contains_key("start")
+                    && !m.contains_key("delta"))
+                .then_some(m)
+            });
+        if let Some(so) = stop_obj {
+            if let Some(idx) = so
+                .get("contentBlockIndex")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+            {
+                if let Some(entry) = self.calls.get_mut(&(3, idx, 0)) {
+                    entry.complete = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish(self, inst: &Instance, out: &mut Vec<ModFinding>) {
+        for call in self.calls.into_values() {
+            if out.len() >= MAX_CALLS {
+                return;
+            }
+            if call.already_judged || call.name.is_empty() {
+                continue;
+            }
+            if call.complete {
+                let arg_val = Value::String(call.args);
+                inst.judge(&call.name, Some(&arg_val), false, out);
+            } else {
+                let arg_val = if call.has_args {
+                    Some(Value::String(call.args))
+                } else {
+                    None
+                };
+                inst.judge(&call.name, arg_val.as_ref(), true, out);
+            }
+        }
+    }
 }
 
 impl Instance {
@@ -191,7 +513,11 @@ impl Instance {
         partial: bool,
         out: &mut Vec<ModFinding>,
     ) {
-        if depth > MAX_DEPTH || out.len() >= MAX_CALLS {
+        if out.len() >= MAX_CALLS {
+            return;
+        }
+        if depth > MAX_DEPTH {
+            out.push(finding("args-invalid"));
             return;
         }
         match v {
@@ -211,7 +537,7 @@ impl Instance {
                         }
                     }
                 } else {
-                    // OpenAI chat tool_calls[].function, Responses/Anthropic/Gemini shapes.
+                    // OpenAI chat tool_calls[].function / custom, Responses/Anthropic/Gemini/Bedrock shapes.
                     if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
                         if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
                             if f.contains_key("arguments") {
@@ -220,15 +546,24 @@ impl Instance {
                             }
                         }
                     }
+                    if let Some(c) = m.get("custom").and_then(|x| x.as_object()) {
+                        if let Some(name) = c.get("name").and_then(|x| x.as_str()) {
+                            self.judge(name, c.get("input"), partial, out);
+                            return;
+                        }
+                    }
                     let ty = m.get("type").and_then(|x| x.as_str());
                     if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
                         // A typed call block is a call even when its arguments key is missing (judged as `{}`).
                         match ty {
-                            Some("tool_use") | Some("server_tool_use") => {
+                            Some("tool_use")
+                            | Some("server_tool_use")
+                            | Some("mcp_tool_use")
+                            | Some("custom_tool_call") => {
                                 self.judge(name, m.get("input"), partial, out);
                                 return;
                             }
-                            Some("function_call") => {
+                            Some("function_call") | Some("mcp_call") => {
                                 self.judge(name, m.get("arguments"), partial, out);
                                 return;
                             }
@@ -266,6 +601,20 @@ impl Instance {
             }
             _ => {}
         }
+    }
+
+    /// Walk one parsed document or streamed event, routing streamed output deltas through `asm`.
+    fn event_streamed(
+        &self,
+        v: &Value,
+        dir: Direction,
+        asm: &mut StreamAssembler,
+        out: &mut Vec<ModFinding>,
+    ) {
+        if dir == Direction::Output && asm.observe(v) {
+            return;
+        }
+        self.event(v, dir, out);
     }
 
     /// Walk one parsed document or streamed event.
@@ -312,10 +661,29 @@ impl ModuleInstance for Instance {
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
         let ct = cx.content_type.trim().to_ascii_lowercase();
         if cx.framing == Framing::EventStream {
-            // Binary frames: each payload is one JSON event (`contentBlockStart` names the call).
+            // Binary frames: each payload is one JSON event (ConverseStream, or InvokeModel base64 `bytes`).
+            let mut asm = StreamAssembler::default();
             for payload in event_stream_payloads(cx.bytes, cx.prefix_len) {
                 match serde_json::from_slice::<Value>(payload) {
-                    Ok(v) => self.event(&v, cx.direction, out),
+                    Ok(v) => {
+                        self.event_streamed(&v, cx.direction, &mut asm, out);
+                        if let Some(d) = v
+                            .get("bytes")
+                            .and_then(Value::as_str)
+                            .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok())
+                        {
+                            match serde_json::from_slice::<Value>(&d) {
+                                Ok(inner) => {
+                                    self.event_streamed(&inner, cx.direction, &mut asm, out)
+                                }
+                                Err(e) if json_fail(&e, &d, true, true) == JsonFail::Unread => {
+                                    out.push(finding("args-invalid"));
+                                    return;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
                     // JSON too deep to read, or JSON a lenient receiver reads but serde_json refuses: a call
                     // inside cannot be checked, so the gate does not pass it.
                     Err(e) if json_fail(&e, payload, true, true) == JsonFail::Unread => {
@@ -328,7 +696,44 @@ impl ModuleInstance for Instance {
                     return;
                 }
             }
+            asm.finish(self, out);
             return;
+        }
+        if cx.framing == Framing::JsonArray {
+            let mut i = cx
+                .bytes
+                .iter()
+                .position(|c| !c.is_ascii_whitespace())
+                .unwrap_or(cx.bytes.len());
+            if cx.bytes.get(i) == Some(&b'[') {
+                i += 1;
+            }
+            loop {
+                while i < cx.bytes.len() && (cx.bytes[i].is_ascii_whitespace() || cx.bytes[i] == b',')
+                {
+                    i += 1;
+                }
+                if i >= cx.bytes.len() || cx.bytes[i] == b']' || out.len() >= MAX_CALLS {
+                    return;
+                }
+                let rest = &cx.bytes[i..];
+                let mut it = serde_json::Deserializer::from_slice(rest).into_iter::<Value>();
+                match it.next() {
+                    Some(Ok(v)) => {
+                        i += it.byte_offset();
+                        if i > cx.prefix_len {
+                            self.event(&v, cx.direction, out);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        if json_fail(&e, rest, false, true) == JsonFail::Unread {
+                            out.push(finding("args-invalid"));
+                        }
+                        return;
+                    }
+                    None => return,
+                }
+            }
         }
         // A `text/*` body that fails to parse is text, whatever it starts with; SSE `data:` lines are JSON events.
         let strict = !ct.starts_with("text/") || ct.starts_with("text/event-stream");
@@ -360,6 +765,7 @@ impl ModuleInstance for Instance {
             self.check_sse(cx, body, base, strict, out);
             return;
         }
+        let mut asm = StreamAssembler::default();
         let mut at = base;
         for line in body.split(|&b| b == b'\n') {
             let end = at + line.len();
@@ -373,7 +779,7 @@ impl ModuleInstance for Instance {
                 continue;
             }
             match serde_json::from_slice::<Value>(line) {
-                Ok(v) => self.event(&v, cx.direction, out),
+                Ok(v) => self.event_streamed(&v, cx.direction, &mut asm, out),
                 Err(e) if json_fail(&e, line, true, strict) == JsonFail::Unread => {
                     out.push(finding("args-invalid"));
                     break;
@@ -384,6 +790,7 @@ impl ModuleInstance for Instance {
                 break;
             }
         }
+        asm.finish(self, out);
     }
 }
 
@@ -400,6 +807,7 @@ impl Instance {
         strict: bool,
         out: &mut Vec<ModFinding>,
     ) {
+        let mut asm = StreamAssembler::default();
         let mut data: Vec<u8> = Vec::new();
         let mut has_data = false;
         // End (in `cx.bytes`) of the current event's last data line.
@@ -424,7 +832,7 @@ impl Instance {
             if at_end || line.is_empty() {
                 if has_data && ev_end > cx.prefix_len && data.trim_ascii() != b"[DONE]" {
                     match serde_json::from_slice::<Value>(&data) {
-                        Ok(v) => self.event(&v, cx.direction, out),
+                        Ok(v) => self.event_streamed(&v, cx.direction, &mut asm, out),
                         Err(e) if json_fail(&e, &data, true, strict) == JsonFail::Unread => {
                             out.push(finding("args-invalid"));
                             return;
@@ -438,6 +846,7 @@ impl Instance {
                 data.clear();
                 has_data = false;
                 if at_end {
+                    asm.finish(self, out);
                     return;
                 }
             } else if let Some(v) = line
@@ -914,5 +1323,53 @@ mod tests {
             run_typed(&*m, Direction::Output, "", body),
             ["args-invalid"]
         );
+    }
+
+    #[test]
+    fn streamed_delta_arguments_are_assembled_and_validated() {
+        let m = inst(params("allow")).unwrap();
+        // OpenAI Chat: split invalid arguments across 2 SSE deltas.
+        let chat_bad = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"ci\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ty\\\":5}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert_eq!(
+            run_typed(
+                &*m,
+                Direction::Output,
+                "text/event-stream",
+                chat_bad.as_bytes()
+            ),
+            ["args-invalid"]
+        );
+        // Anthropic: content_block_start + input_json_delta + content_block_stop.
+        let anth_bad = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"get_weather\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"5}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+        );
+        assert_eq!(
+            run_typed(
+                &*m,
+                Direction::Output,
+                "text/event-stream",
+                anth_bad.as_bytes()
+            ),
+            ["args-invalid"]
+        );
+        let anth_ok = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"get_weather\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Rome\\\"}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+        );
+        assert!(run_typed(
+            &*m,
+            Direction::Output,
+            "text/event-stream",
+            anth_ok.as_bytes()
+        )
+        .is_empty());
     }
 }

@@ -365,7 +365,7 @@ pub fn validate(d: &Definition) -> Result<(), String> {
 }
 
 /// The largest context window a definition may set, in bytes.
-pub const MAX_CONTEXT_WINDOW: usize = 4096;
+const MAX_CONTEXT_WINDOW: usize = 4096;
 
 /// Whether `x` is a number in `0..=1` (NaN is not).
 fn unit(x: f32) -> bool {

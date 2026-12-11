@@ -8,6 +8,7 @@
 //! every keyword-less variant shares one multi-pattern regex used as a set test (`which_overlapping_matches`),
 //! and only the patterns that hit run `find`. Validators, context words and allowlists run only on candidates.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind as AcKind};
@@ -20,12 +21,19 @@ use crate::settings::{self, Resolved, Scope, Settings};
 use crate::types::{Direction, Role, SpanKind};
 use crate::validators::{self, ValidatorFn};
 
+/// NFA size limit per compiled pattern / allowlist regex (16 MiB).
+const PATTERN_NFA_LIMIT: usize = 16 * 1024 * 1024;
+/// NFA size limit for the combined unkeyed prefilter pattern set (32 MiB).
+const UNKEYED_NFA_LIMIT: usize = 32 * 1024 * 1024;
+/// Hybrid DFA cache capacity per compiled regex (4 MiB).
+const HYBRID_CACHE_CAPACITY: usize = 4 * 1024 * 1024;
+
 /// A compiled allowlist.
 pub struct CAllow {
     /// Any-of regexes.
     pub regex: Option<Regex>,
-    /// Stopwords (lowercased) as one automaton, when there are any.
-    pub stopwords: Option<AhoCorasick>,
+    /// Stopwords (lowercased) as one shared automaton, when there are any.
+    pub stopwords: Option<Arc<AhoCorasick>>,
     /// What the regexes match.
     pub target: RegexTarget,
     /// How the checks combine.
@@ -46,8 +54,8 @@ pub struct CVariant {
     pub validators: Vec<ValidatorFn>,
     /// Context words and window.
     pub context: Option<(AhoCorasick, usize)>,
-    /// Stopwords (lowercased) as one automaton, when there are any.
-    pub stopwords: Option<AhoCorasick>,
+    /// Stopwords (lowercased) as one shared automaton, when there are any.
+    pub stopwords: Option<Arc<AhoCorasick>>,
     /// Allowlists.
     pub allow: Vec<CAllow>,
     /// Minimum entropy.
@@ -118,9 +126,19 @@ fn kind_mask(def: &Definition, v: &VariantDef) -> u16 {
         .fold(0u16, |m, k| m | k.bit())
 }
 
-/// Stopwords as one automaton over their lowercased forms (matched against a lowercased secret), or `None`
-/// when there are none.
-fn stopwords(v: &[String]) -> Result<Option<AhoCorasick>, String> {
+/// Stopwords as one shared automaton over their lowercased forms (matched against a lowercased secret), or
+/// `None` when there are none. Cached per identical stopword slice so shared global stopwords (220 Gitleaks
+/// rules) are compiled once instead of hundreds of times.
+fn stopwords_cached<'a>(
+    v: &'a [String],
+    cache: &mut HashMap<&'a [String], Arc<AhoCorasick>>,
+) -> Result<Option<Arc<AhoCorasick>>, String> {
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ac) = cache.get(v) {
+        return Ok(Some(Arc::clone(ac)));
+    }
     let words: Vec<Vec<u8>> = v
         .iter()
         .filter(|s| !s.is_empty())
@@ -129,9 +147,34 @@ fn stopwords(v: &[String]) -> Result<Option<AhoCorasick>, String> {
     if words.is_empty() {
         return Ok(None);
     }
-    AhoCorasick::new(&words)
-        .map(Some)
-        .map_err(|e| format!("stopwords: {e}"))
+    let ac = Arc::new(AhoCorasick::new(&words).map_err(|e| format!("stopwords: {e}"))?);
+    cache.insert(v, Arc::clone(&ac));
+    Ok(Some(ac))
+}
+
+fn build_regex(pattern: &str) -> Result<Regex, regex_automata::meta::BuildError> {
+    Regex::builder()
+        .configure(
+            Regex::config()
+                .nfa_size_limit(Some(PATTERN_NFA_LIMIT))
+                .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
+        )
+        .build(pattern)
+}
+
+fn build_regex_many(
+    patterns: &[String],
+    match_kind: MatchKind,
+    nfa_limit: usize,
+) -> Result<Regex, regex_automata::meta::BuildError> {
+    Regex::builder()
+        .configure(
+            Regex::config()
+                .match_kind(match_kind)
+                .nfa_size_limit(Some(nfa_limit))
+                .hybrid_cache_capacity(HYBRID_CACHE_CAPACITY),
+        )
+        .build_many(patterns)
 }
 
 /// Compile one (role, direction).
@@ -149,8 +192,9 @@ pub fn compile(
     let mut kw_owner: Vec<Vec<u32>> = Vec::new();
     let mut unkeyed_pats: Vec<String> = Vec::new();
     let mut unkeyed_ids: Vec<u32> = Vec::new();
-    // Allowlist regexes compiled so far, by their pattern list.
+    // Allowlist regexes and stopword automatons compiled so far, shared by their exact slice.
     let mut allow_cache: Vec<(&Vec<String>, Regex)> = Vec::new();
+    let mut stopword_cache: HashMap<&[String], Arc<AhoCorasick>> = HashMap::new();
 
     for def in defs {
         let gid: Arc<str> = Arc::from(def.id.as_str());
@@ -185,7 +229,7 @@ pub fn compile(
             let idx = variants.len() as u32;
             let regex = match &v.pattern {
                 Some(p) => {
-                    Some(Regex::new(p).map_err(|e| format!("{}/{}: pattern: {e}", def.id, v.id))?)
+                    Some(build_regex(p).map_err(|e| format!("{}/{}: pattern: {e}", def.id, v.id))?)
                 }
                 None => None,
             };
@@ -224,22 +268,23 @@ pub fn compile(
                     // The same list (the Gitleaks global allowlist on every rule) is compiled once.
                     Some(re.clone())
                 } else {
-                    let re = Regex::new_many(&a.regexes)
-                        .map_err(|e| format!("{}/{}: allowlist: {e}", def.id, v.id))?;
+                    let re =
+                        build_regex_many(&a.regexes, MatchKind::LeftmostFirst, PATTERN_NFA_LIMIT)
+                            .map_err(|e| format!("{}/{}: allowlist: {e}", def.id, v.id))?;
                     allow_cache.push((&a.regexes, re.clone()));
                     Some(re)
                 };
                 allow.push(CAllow {
                     regex,
-                    stopwords: stopwords(&a.stopwords)
+                    stopwords: stopwords_cached(&a.stopwords, &mut stopword_cache)
                         .map_err(|e| format!("{}/{}: allowlist {e}", def.id, v.id))?,
                     target: a.regex_target,
                     condition: a.condition,
                 });
             }
             let threshold = settings::threshold(&settings.rules, pack, def, v);
-            let var_stopwords =
-                stopwords(&v.stopwords).map_err(|e| format!("{}/{}: {e}", def.id, v.id))?;
+            let var_stopwords = stopwords_cached(&v.stopwords, &mut stopword_cache)
+                .map_err(|e| format!("{}/{}: {e}", def.id, v.id))?;
 
             if let Some(p) = &v.pattern {
                 if v.keywords.is_empty() {
@@ -317,9 +362,7 @@ pub fn compile(
         None
     } else {
         Some(
-            Regex::builder()
-                .configure(Regex::config().match_kind(MatchKind::All))
-                .build_many(&unkeyed_pats)
+            build_regex_many(&unkeyed_pats, MatchKind::All, UNKEYED_NFA_LIMIT)
                 .map_err(|e| format!("pattern set: {e}"))?,
         )
     };

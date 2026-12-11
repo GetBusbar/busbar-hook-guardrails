@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Contract tests for `settings.schema.json`: validates all 7 packs and 1.6.0 block / shadow-audit actions.
+
+use busbar_hook_guardrails::{registry, Guardrails, SCHEMA};
+use serde_json::Value;
+
+#[test]
+fn settings_schema_is_valid_json_and_lists_every_pack() {
+    let schema: Value = serde_json::from_str(SCHEMA).expect("settings.schema.json is valid JSON");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    let schema_packs: Vec<&str> = schema["properties"]["pack"]["enum"]
+        .as_array()
+        .expect("pack enum")
+        .iter()
+        .map(|v| v.as_str().expect("pack string"))
+        .collect();
+    let cat = registry::catalogue().expect("catalogue");
+    let mut cat_packs: Vec<&str> = cat.packs.iter().map(|p| p.id.as_str()).collect();
+    cat_packs.sort();
+    assert_eq!(schema_packs, cat_packs);
+}
+
+#[test]
+fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
+    let schema: Value = serde_json::from_str(SCHEMA).expect("settings.schema.json is valid JSON");
+    let actions: Vec<&str> = schema["$defs"]["action"]["enum"]
+        .as_array()
+        .expect("action enum")
+        .iter()
+        .map(|v| v.as_str().expect("action string"))
+        .collect();
+    assert_eq!(actions, vec!["off", "log", "alert", "block"]);
+    assert!(Guardrails::open_block_only(
+        br#"{"rules":{"pii.payment-card":{"mode":"enforce","action":"block"}}}"#
+    )
+    .is_ok());
+    assert!(Guardrails::open_block_only(
+        br#"{"rules":{"pii.payment-card":{"mode":"enforce","action":"mask"}}}"#
+    )
+    .is_err());
+    assert!(Guardrails::open_block_only(
+        br#"{"rules":{"injection.hidden-text":{"mode":"enforce","action":"strip"}}}"#
+    )
+    .is_err());
+}

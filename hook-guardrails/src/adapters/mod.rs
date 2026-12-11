@@ -88,17 +88,34 @@ pub trait Adapter: Sync {
 /// The adapter for a wire format (`S_WIRE_FORMAT`).
 pub fn for_format(wire_format: &str) -> Option<&'static dyn Adapter> {
     Some(match wire_format {
-        "openai_chat" | "openai.chat" | "openai_compatible" => &openai_chat::ADAPTER,
-        "anthropic_messages" | "anthropic" | "anthropic.messages" => &anthropic::ADAPTER,
-        "openai_responses" | "openai.responses" => &openai_responses::ADAPTER,
-        "gemini" | "google_gemini" | "vertex_gemini" => &gemini::ADAPTER,
-        "bedrock_converse" | "bedrock" | "bedrock_invoke" => &bedrock::ADAPTER,
-        "cohere" | "cohere_chat" => &cohere::ADAPTER,
+        "openai" | "openai-chat" | "openai_chat" | "openai.chat" | "openai_compatible"
+        | "openai-compatible" => &openai_chat::ADAPTER,
+        "anthropic_messages" | "anthropic-messages" | "anthropic" | "anthropic.messages" => {
+            &anthropic::ADAPTER
+        }
+        "responses" | "openai-responses" | "openai_responses" | "openai.responses" => {
+            &openai_responses::ADAPTER
+        }
+        "gemini" | "google_gemini" | "google-gemini" | "vertex_gemini" | "vertex-gemini" => {
+            &gemini::ADAPTER
+        }
+        "bedrock_converse" | "bedrock-converse" | "bedrock" | "bedrock_invoke"
+        | "bedrock-invoke" => &bedrock::ADAPTER,
+        "cohere" | "cohere_chat" | "cohere-chat" => &cohere::ADAPTER,
         "mcp" => &mcp::ADAPTER,
         "a2a" => &a2a::ADAPTER,
         "text" | "text/plain" => &text::ADAPTER,
         _ => return None,
     })
+}
+
+/// The adapter for a wire format (`S_WIRE_FORMAT`) with request path disambiguation (e.g. `"openai"` on
+/// `/v1/responses` routes to the Responses adapter).
+pub(crate) fn for_format_with_path(wire_format: &str, path: &str) -> Option<&'static dyn Adapter> {
+    if wire_format == "openai" && (path.ends_with("/responses") || path.contains("/responses/")) {
+        return Some(&openai_responses::ADAPTER);
+    }
+    for_format(wire_format)
 }
 
 /// Joins pieces that belong to one logical stream (deltas of one choice, one block) across events.
@@ -169,6 +186,7 @@ pub fn push_base64(stream: &mut Stream, buf: &[u8], s: JStr) -> bool {
 /// Push a single JSON string as its own stream.
 pub fn push_single(out: &mut Parsed, buf: &[u8], s: JStr, kind: SpanKind, new: bool, signed: bool) {
     let mut st = Stream::new(kind, new, signed);
+    st.from_structured_tool = kind == SpanKind::ToolDescription;
     push_json(&mut st, buf, s);
     if st.text.is_empty() {
         return;

@@ -1,0 +1,64 @@
+format = "busbar.conformance.cases/1"
+kind = "hook"
+
+# The engine R131 scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
+[image]
+former_names = ["guardrails"]
+
+[describe]
+name = "busbar-hook-guardrails"
+schema = true
+
+# The hook suite over every point the plugin serves (ROUTE and NOTIFY), with an enforcing payment-card pack.
+[[hook]]
+name = "the hook suite holds"
+settings = '{"pack":"payment-cards","default_mode":"enforce"}'
+
+[[open]]
+name = "an enforcing payment-card pack opens"
+settings = { pack = "payment-cards", default_mode = "enforce" }
+expect = "ok"
+
+[[open]]
+name = "empty settings open (nothing named, nothing runs)"
+settings = {}
+expect = "ok"
+
+[[open]]
+name = "a setting it does not know is refused"
+settings = { pack = "payment-cards", a_newer_setting = true }
+expect = "config"
+code = "R_CONFIG"
+text = "unknown key"
+
+[[open]]
+name = "a pack it does not know is refused"
+settings = { pack = "no-such-pack" }
+expect = "config"
+code = "R_CONFIG"
+
+[[open]]
+name = "live redaction action mask is refused in 1.6.0"
+settings = { rules = { "pii.payment-card" = { mode = "enforce", action = "mask" } } }
+expect = "config"
+code = "R_CONFIG"
+
+[[open]]
+name = "a malformed bag is refused"
+settings = "{ not json"
+expect = "config"
+code = "R_CONFIG"
+
+# The settings shape is new in 1.6.0, so `open` is its own migration: no CONFIG and no core fragment.
+[[migrate]]
+name = "open is its own migration"
+bag = '{"pack":"payment-cards","default_mode":"enforce"}'
+expect = { settled = {} }
+
+[[migrate]]
+name = "a settings shape it does not know is refused"
+bag = '{"pack":"payment-cards","a_newer_setting":true}'
+expect = { refused = "R_CONFIG" }

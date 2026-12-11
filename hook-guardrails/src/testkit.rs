@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::compile::{compile, Compiled};
+use crate::modules::Sha256Fn;
 use crate::registry;
 use crate::scan::{scan_stream, Scratch};
 use crate::settings::{RuleSettings, Scope, Settings};
@@ -69,18 +70,6 @@ pub struct Expect {
     pub matched: String,
 }
 
-/// Every finding one guardrail makes on `text`, as (variant, matched text), with every variant enabled.
-pub fn scan_definition(
-    id: &str,
-    text: &str,
-    kind: SpanKind,
-    dir: Direction,
-    params: Option<serde_json::Value>,
-) -> Result<Vec<Expect>, String> {
-    let c = compile_definition(id, dir, params)?;
-    scan_compiled(&c, text, kind, dir)
-}
-
 /// One guardrail compiled for a tap in `dir`, every variant enabled at `log`.
 fn compile_definition(
     id: &str,
@@ -114,6 +103,7 @@ fn scan_compiled(
     text: &str,
     kind: SpanKind,
     dir: Direction,
+    sha256: Option<Sha256Fn<'_>>,
 ) -> Result<Vec<Expect>, String> {
     let mut st = Stream::new(kind, true, false);
     st.push(0, text.len(), Enc::Raw, text.as_bytes(), None);
@@ -129,6 +119,7 @@ fn scan_compiled(
         "/",
         None,
         false,
+        sha256,
         &mut scratch,
         &mut found,
         &mut errors,
@@ -155,8 +146,12 @@ fn scan_compiled(
     Ok(out)
 }
 
-/// Run one guardrail's fixtures. Returns one message per failing case.
-pub fn run_fixtures(id: &str, yaml: &str) -> Result<Vec<String>, String> {
+/// Run one guardrail's fixtures with an optional SHA-256 test double. Returns one message per failing case.
+pub fn run_fixtures(
+    id: &str,
+    yaml: &str,
+    sha256: Option<Sha256Fn<'_>>,
+) -> Result<Vec<String>, String> {
     let fx: Fixtures = serde_saphyr::from_str(yaml).map_err(|e| format!("{id} fixtures: {e}"))?;
     let cat = registry::catalogue()?;
     let def = cat
@@ -185,7 +180,7 @@ pub fn run_fixtures(id: &str, yaml: &str) -> Result<Vec<String>, String> {
                 compiled.len() - 1
             }
         };
-        let got = scan_compiled(&compiled[at].2, &text, kind, dir)?;
+        let got = scan_compiled(&compiled[at].2, &text, kind, dir, sha256)?;
         let mut want: Vec<Expect> = case
             .expect
             .iter()
@@ -249,6 +244,7 @@ impl CorpusScanner {
             "/",
             None,
             false,
+            None,
             &mut scratch,
             &mut found,
             &mut errors,
@@ -283,7 +279,7 @@ impl CorpusScanner {
 
 /// The marker fixtures put inside fake secrets (`AKIA{-}…`) so no repository secret scanner sees a whole
 /// token in the source. It is removed before a case is scanned and before matches are compared.
-pub const SPLIT: &str = "{-}";
+const SPLIT: &str = "{-}";
 
 /// A fixture string with the split marker removed.
 pub fn unsplit(s: &str) -> String {

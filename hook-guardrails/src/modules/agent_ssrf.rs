@@ -83,7 +83,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
                         .trim();
                     let bad = || {
                         format!(
-                            "{}: allow_hosts entry {s:?} is not a host name or IP address",
+                            "{}: allow_hosts entry is not a valid host name or IP address",
                             cx.guardrail
                         )
                     };
@@ -138,20 +138,28 @@ fn v4_from(hi: u16, lo: u16) -> Ipv4Addr {
 
 fn v4_blocked(a: Ipv4Addr) -> bool {
     let o = a.octets();
-    a.is_loopback()
+    // 0.0.0.0/8 ("this network", routes to localhost on Linux/macOS), loopback, RFC 1918, link-local,
+    // multicast (224/4), reserved & broadcast (240/4), and RFC 6598 CGNAT (100.64/10).
+    o[0] == 0
+        || a.is_loopback()
         || a.is_private()
         || a.is_link_local()
-        || a.is_unspecified()
+        || a.is_multicast()
+        || o[0] >= 240
         || (o[0] == 100 && (o[1] & 0xC0) == 64)
 }
 
 fn v6_blocked(a: &Ipv6Addr) -> bool {
     let s = a.segments();
-    if a.is_loopback() || a.is_unspecified() {
+    if a.is_loopback() || a.is_unspecified() || a.is_multicast() {
         return true;
     }
-    // fc00::/7 unique local (includes fd00:ec2::/32), fe80::/10 link-local.
-    if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+    // fc00::/7 unique local (includes fd00:ec2::/32), fe80::/10 link-local, fec0::/10 deprecated site-local.
+    if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // Teredo 2001::/32 (can tunnel arbitrary IPv4 targets).
+    if s[0] == 0x2001 && s[1] == 0x0000 {
         return true;
     }
     if let Some(v4) = a.to_ipv4_mapped() {
@@ -941,5 +949,24 @@ mod tests {
         // Under the cap, each target is its own finding.
         let t = "http://localhost/x ".repeat(3);
         assert_eq!(scan(t.as_bytes()).len(), 3);
+    }
+
+    #[test]
+    fn this_network_multicast_reserved_and_special_v6_are_blocked() {
+        for url in [
+            "http://0.0.0.1/",
+            "http://0.1.2.3:8080/",
+            "http://224.0.0.1/",
+            "http://240.0.0.1/",
+            "http://255.255.255.255/",
+            "http://[ff02::1]/",
+            "http://[fec0::1]/",
+            "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/",
+        ] {
+            let got = scan(url.as_bytes());
+            assert!(has(&got, "url", url), "{url}: {got:?}");
+        }
+        // Public IPv6 outside 2001::/32 stays clean.
+        assert!(scan(b"http://[2001:4860:4860::8888]/").is_empty());
     }
 }

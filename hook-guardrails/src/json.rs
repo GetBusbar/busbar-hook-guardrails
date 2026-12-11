@@ -59,9 +59,13 @@ pub enum End {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Malformed(pub usize);
 
+/// Maximum JSON container nesting depth accepted by [`walk`]. Bounds `path`/`frames` memory on hostile input.
+const MAX_JSON_DEPTH: usize = 128;
+
 struct Frame {
     is_obj: bool,
     has_key: bool,
+    expect_next: bool,
 }
 
 #[inline]
@@ -128,16 +132,15 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
             if f.is_obj && !f.has_key {
                 match b[i] {
                     b'}' => {
+                        if f.expect_next {
+                            return Err(Malformed(i));
+                        }
                         frames.pop();
                         v.leave(&path, true);
                         i += 1;
                         if let Some(e) = after_value(b, &mut i, &mut path, &mut frames) {
                             return e;
                         }
-                        continue;
-                    }
-                    b',' => {
-                        i += 1;
                         continue;
                     }
                     b'"' => {
@@ -151,6 +154,7 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
                         }
                         path.push(PathSeg::Key(key));
                         f.has_key = true;
+                        f.expect_next = false;
                         i = skip_ws(b, k.raw_end + 1);
                         if i >= b.len() {
                             return Ok(End::Truncated);
@@ -167,30 +171,37 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
         }
         match b[i] {
             b'{' => {
+                if frames.len() >= MAX_JSON_DEPTH {
+                    return Err(Malformed(i));
+                }
                 v.enter(&path, true);
                 frames.push(Frame {
                     is_obj: true,
                     has_key: false,
+                    expect_next: false,
                 });
                 i += 1;
             }
             b'[' => {
+                if frames.len() >= MAX_JSON_DEPTH {
+                    return Err(Malformed(i));
+                }
                 v.enter(&path, false);
-                frames.push(Frame {
-                    is_obj: false,
-                    has_key: false,
-                });
-                path.push(PathSeg::Index(0));
-                i += 1;
-                i = skip_ws(b, i);
-                if i < b.len() && b[i] == b']' {
-                    path.pop();
-                    frames.pop();
+                let next = skip_ws(b, i + 1);
+                if next < b.len() && b[next] == b']' {
                     v.leave(&path, false);
-                    i += 1;
+                    i = next + 1;
                     if let Some(e) = after_value(b, &mut i, &mut path, &mut frames) {
                         return e;
                     }
+                } else {
+                    frames.push(Frame {
+                        is_obj: false,
+                        has_key: false,
+                        expect_next: false,
+                    });
+                    path.push(PathSeg::Index(0));
+                    i = next;
                 }
             }
             b'"' => {
@@ -204,21 +215,18 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
                     return e;
                 }
             }
-            b']' => {
-                // A trailing comma or an empty array already handled; treat as close.
-                match frames.last() {
-                    Some(f) if !f.is_obj => {
-                        path.pop();
-                        frames.pop();
-                        v.leave(&path, false);
-                        i += 1;
-                        if let Some(e) = after_value(b, &mut i, &mut path, &mut frames) {
-                            return e;
-                        }
+            b']' => match frames.last() {
+                Some(f) if !f.is_obj && !f.expect_next => {
+                    path.pop();
+                    frames.pop();
+                    v.leave(&path, false);
+                    i += 1;
+                    if let Some(e) = after_value(b, &mut i, &mut path, &mut frames) {
+                        return e;
                     }
-                    _ => return Err(Malformed(i)),
                 }
-            }
+                _ => return Err(Malformed(i)),
+            },
             c if c == b'-' || c.is_ascii_digit() || c == b't' || c == b'f' || c == b'n' => {
                 let s = i;
                 while i < b.len()
@@ -226,10 +234,17 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
                 {
                     i += 1;
                 }
+                let raw = &b[s..i];
                 if i >= b.len() && !frames.is_empty() {
-                    return Ok(End::Truncated);
+                    if valid_scalar_prefix(raw) {
+                        return Ok(End::Truncated);
+                    }
+                    return Err(Malformed(s));
                 }
-                v.scalar(&path, &b[s..i]);
+                if !valid_scalar(raw) {
+                    return Err(Malformed(s));
+                }
+                v.scalar(&path, raw);
                 if let Some(e) = after_value(b, &mut i, &mut path, &mut frames) {
                     return e;
                 }
@@ -260,11 +275,15 @@ fn after_value<'a>(
         }
         match b[*i] {
             b',' => {
+                f.expect_next = true;
                 *i += 1;
                 None
             }
             // Let the main loop close it (it reports `leave`).
-            b'}' => None,
+            b'}' => {
+                f.expect_next = false;
+                None
+            }
             _ => Some(Err(Malformed(*i))),
         }
     } else {
@@ -273,13 +292,122 @@ fn after_value<'a>(
                 if let Some(PathSeg::Index(n)) = path.last_mut() {
                     *n += 1;
                 }
+                f.expect_next = true;
                 *i += 1;
                 None
             }
-            b']' => None,
+            b']' => {
+                f.expect_next = false;
+                None
+            }
             _ => Some(Err(Malformed(*i))),
         }
     }
+}
+
+/// Whether `raw` is a valid RFC 8259 scalar (`true`, `false`, `null`, or a JSON number).
+fn valid_scalar(raw: &[u8]) -> bool {
+    if matches!(raw, b"true" | b"false" | b"null") {
+        return true;
+    }
+    let mut i = 0usize;
+    if raw.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match raw.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while raw.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if raw.get(i) == Some(&b'.') {
+        i += 1;
+        if !raw.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while raw.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(raw.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(raw.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !raw.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while raw.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    i == raw.len()
+}
+
+/// Whether `raw` is a valid prefix of a JSON scalar (for a value cut off at the end of a window).
+fn valid_scalar_prefix(raw: &[u8]) -> bool {
+    if b"true".starts_with(raw) || b"false".starts_with(raw) || b"null".starts_with(raw) {
+        return true;
+    }
+    if valid_scalar(raw) {
+        return true;
+    }
+    // Partial number: `-`, `1.`, `1e`, `1e+`, `1e-`.
+    let mut i = 0usize;
+    if raw.get(i) == Some(&b'-') {
+        i += 1;
+        if i == raw.len() {
+            return true;
+        }
+    }
+    match raw.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while raw.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if i == raw.len() {
+        return true;
+    }
+    if raw.get(i) == Some(&b'.') {
+        i += 1;
+        if i == raw.len() {
+            return true;
+        }
+        if !raw.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while raw.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if i == raw.len() {
+        return true;
+    }
+    if matches!(raw.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if i == raw.len() {
+            return true;
+        }
+        if matches!(raw.get(i), Some(b'+' | b'-')) {
+            i += 1;
+            if i == raw.len() {
+                return true;
+            }
+        }
+        while raw.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    i == raw.len()
 }
 
 /// Whether an escaped key decodes to a plain name (ASCII letters, digits, `_`). No serializer escapes those
@@ -482,6 +610,52 @@ mod tests {
             br#"{"a\u003cb":1}"#.as_slice(),
         ] {
             assert_eq!(walk(b, 0, &mut Nop), Ok(End::Complete(b.len())));
+        }
+    }
+
+    #[test]
+    fn nesting_depth_above_cap_is_malformed() {
+        let ok = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert_eq!(
+            walk(ok.as_bytes(), 0, &mut Nop),
+            Ok(End::Complete(ok.len()))
+        );
+        let deep = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(walk(deep.as_bytes(), 0, &mut Nop).is_err());
+        let deep_obj = format!(
+            "{}{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(walk(deep_obj.as_bytes(), 0, &mut Nop).is_err());
+    }
+
+    #[test]
+    fn leading_duplicate_trailing_commas_and_bad_scalars_are_malformed() {
+        for bad in [
+            br#"{,"a":1}"#.as_slice(),
+            br#"{"a":1,,"b":2}"#.as_slice(),
+            br#"{"a":1,}"#.as_slice(),
+            br#"[,1]"#.as_slice(),
+            br#"[1,,2]"#.as_slice(),
+            br#"[1,]"#.as_slice(),
+            br#"{"a":tfoo}"#.as_slice(),
+            br#"{"a":123xyz}"#.as_slice(),
+            br#"{"a":01}"#.as_slice(),
+        ] {
+            assert!(
+                walk(bad, 0, &mut Nop).is_err(),
+                "expected malformed for {:?}",
+                std::str::from_utf8(bad)
+            );
         }
     }
 }

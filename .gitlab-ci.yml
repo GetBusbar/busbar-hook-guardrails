@@ -1,0 +1,4 @@
+include:
+  - project: example-private/busbar-release
+    ref: live
+    file: /pipeline/plugin.yml
