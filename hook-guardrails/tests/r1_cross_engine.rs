@@ -88,9 +88,10 @@ fn sse_window_without_a_resync_point_fails_closed() {
         "{:?}",
         v.counts
     );
-    // A tap counts it and never changes traffic.
+    // A tap counts it and never changes traffic (taps carry monitor-mode variants only, R7).
+    let g_tap = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     i.role = Role::Tap;
-    let v = g.screen(&i, &mut Scratch::default());
+    let v = g_tap.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Abstain);
     assert!(
         has(&v, Metric::Unscreened(Unscreened::ShortTail)),

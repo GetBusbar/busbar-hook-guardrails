@@ -105,7 +105,7 @@ fn tool_acl_does_not_recount_an_event_in_the_released_context() {
 #[test]
 fn refusal_is_not_looked_for_at_a_resync_point() {
     let g =
-        Guardrails::open(br#"{"rules": {"content.refusal": {"mode": "enforce"}}}"#).expect("open");
+        Guardrails::open(br#"{"rules": {"content.refusal": {"mode": "monitor"}}}"#).expect("open");
     let bytes = delta("I am unable to verify this figure, so treat it as an estimate.");
     let first = g.screen(
         &input(bytes.as_bytes(), Role::Tap, b""),
