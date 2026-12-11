@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: ssn dashes
+    text: "my ssn is 123-45-6789 ok"
+    expect:
+      - { variant: ssn, match: "123-45-6789" }
+  - name: ssn spaces
+    text: "ssn 536 22 1234 on file"
+    expect:
+      - { variant: ssn, match: "536 22 1234" }
+  - name: ssn fullwidth digits are normalised
+    text: "ssn １２３-４５-６７８９ here"
+    expect:
+      - { variant: ssn, match: "１２３-４５-６７８９" }
+  - name: ssn in output direction
+    direction: output
+    text: "Your number is 321-54-9876."
+    expect:
+      - { variant: ssn, match: "321-54-9876" }
+  - name: ssn in tool result
+    kind: tool_result
+    text: "{customer: 'x', tin: '219-10-4321'}"
+    expect:
+      - { variant: ssn, match: "219-10-4321" }
+  - name: two ssns
+    text: "123-45-6789 and 234-56-7890"
+    expect:
+      - { variant: ssn, match: "123-45-6789" }
+      - { variant: ssn, match: "234-56-7890" }
+  - name: itin dashes
+    text: "itin 912-70-1234 filed"
+    expect:
+      - { variant: itin, match: "912-70-1234" }
+  - name: itin spaces
+    text: "ITIN 999 99 1234"
+    expect:
+      - { variant: itin, match: "999 99 1234" }
+  - name: itin lower bound group
+    text: "900-50-0001"
+    expect:
+      - { variant: itin, match: "900-50-0001" }
+  - name: area 000
+    text: "num 000-12-3456"
+    expect: []
+  - name: area 666
+    text: "num 666-12-3456"
+    expect: []
+  - name: area 900 range is not an ssn and group 10 is not an itin
+    text: "num 900-10-3456"
+    expect: []
+  - name: group 00
+    text: "num 123-00-3456"
+    expect: []
+  - name: serial 0000
+    text: "num 123-45-0000"
+    expect: []
+  - name: advertising number woolworth
+    text: "example 078-05-1120"
+    expect: []
+  - name: advertising number lifelock
+    text: "example 457-55-5462"
+    expect: []
+  - name: itin group out of range
+    text: "num 912-93-1234"
+    expect: []
+  - name: wrong length
+    text: "num 123-45-678"
+    expect: []
+  - name: embedded in a longer number
+    text: "ref 9123-45-67890"
+    expect: []
+  - name: bare nine digits not detected
+    text: "num 123456789"
+    expect: []
+  - name: letters adjacent
+    text: "id A123-45-6789"
+    expect: []
+  - name: bare nine digits with an SSN context word
+    text: "SSN 123456789 on file"
+    expect:
+      - { variant: ssn-bare, match: "123456789" }
+  - name: bare nine digits without context are not reported
+    text: "order 123456789 shipped"
+    expect: []

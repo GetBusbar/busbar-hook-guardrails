@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  # CVV
+  - name: cvv with label
+    text: "card 4111 cvv 123 thanks"
+    expect:
+      - { variant: cvv, match: "123" }
+  - name: cvv2 colon, four digits
+    text: "CVV2: 4567"
+    expect:
+      - { variant: cvv, match: "4567" }
+  - name: cvc equals sign
+    text: "cvc=321"
+    expect:
+      - { variant: cvv, match: "321" }
+  - name: security code with filler words
+    text: "The security code is 7890."
+    expect:
+      - { variant: cvv, match: "7890" }
+  - name: card verification code
+    text: "Card Verification Code: 987"
+    expect:
+      - { variant: cvv, match: "987" }
+  - name: fullwidth digits are normalised
+    text: "cvv １２３"
+    expect:
+      - { variant: cvv, match: "１２３" }
+  - name: cvv in model output
+    text: "Your CVV (123) was accepted."
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: cvv, match: "123" }
+  - name: cvv in a tool result
+    text: '{"cvv": "456"}'
+    kind: tool_result
+    expect:
+      - { variant: cvv, match: "456" }
+  - name: three digits with no label
+    text: "the code is 123 and the total is 4567"
+    expect: []
+  - name: cvv label but too short
+    text: "cvv 12"
+    expect: []
+  - name: cvv label but too long
+    text: "cvv 12345"
+    expect: []
+  - name: cvv word without a number
+    text: "the cvv is required for checkout"
+    expect: []
+  - name: label embedded in a longer word
+    text: "cvvx 123 and acvv 456"
+    expect: []
+  - name: digits glued to a longer number
+    text: "cvv 123456789"
+    expect: []
+  # Expiry
+  - name: expiry with exp label
+    text: "card 4111 exp 12/29"
+    expect:
+      - { variant: expiry, match: "12/29" }
+  - name: expiry four digit year
+    text: "Expiry: 03/2027"
+    expect:
+      - { variant: expiry, match: "03/2027" }
+  - name: valid thru with dash
+    text: "valid thru 11-28"
+    expect:
+      - { variant: expiry, match: "11-28" }
+  - name: expires with spaced slash
+    text: "expires 01 / 30"
+    expect:
+      - { variant: expiry, match: "01 / 30" }
+  - name: exp date label
+    text: "exp date: 09/26"
+    expect:
+      - { variant: expiry, match: "09/26" }
+  - name: fullwidth digits and slash are normalised
+    text: "exp １２／２９"
+    expect:
+      - { variant: expiry, match: "１２／２９" }
+  - name: cvv and expiry together
+    text: "cvv 123 exp 12/29"
+    expect:
+      - { variant: cvv, match: "123" }
+      - { variant: expiry, match: "12/29" }
+  - name: date without a label
+    text: "meeting on 12/29"
+    expect: []
+  - name: month thirteen
+    text: "exp 13/29"
+    expect: []
+  - name: month zero
+    text: "exp 00/29"
+    expect: []
+  - name: label embedded in a longer word
+    text: "expense 12/29"
+    expect: []
+  - name: digit glued after the year
+    text: "exp 12/291"
+    expect: []
+  # Track data
+  - name: track 2 with sentinels
+    text: "swipe ;4111111111111111=25121011234567890? done"
+    expect:
+      - { variant: track, match: ";4111111111111111=25121011234567890?" }
+  - name: track 2 without sentinels
+    text: "dump 4111111111111111=25121011234567890"
+    expect:
+      - { variant: track, match: "4111111111111111=25121011234567890" }
+  - name: track 2 mastercard
+    text: "t2=;5555555555554444=3009201123456?"
+    expect:
+      - { variant: track, match: ";5555555555554444=3009201123456?" }
+  - name: track 1 visa
+    text: "%B4111111111111111^DOE/JOHN^2512101123456789?"
+    expect:
+      - { variant: track, match: "%B4111111111111111^DOE/JOHN^2512101123456789?" }
+  - name: track 1 amex with spaces and a long discretionary field
+    text: "t1 %B378282246310005^SMITH/ANN MRS^2701201000000000000? end"
+    expect:
+      - { variant: track, match: "%B378282246310005^SMITH/ANN MRS^2701201000000000000?" }
+  - name: track 1 without sentinels
+    text: "B4222222222222^O'BRIEN/PAT^2406101ABC"
+    expect:
+      - { variant: track, match: "B4222222222222^O'BRIEN/PAT^2406101ABC" }
+  - name: track in model output
+    text: "Parsed track: ;4111111111111111=25121011234567890?"
+    kind: assistant
+    direction: output
+    expect:
+      - { variant: track, match: ";4111111111111111=25121011234567890?" }
+  - name: track 2 luhn failure
+    text: ";4111111111111112=25121011234567890?"
+    expect: []
+  - name: track 1 luhn failure
+    text: "%B4111111111111112^DOE/JOHN^2512101123456789?"
+    expect: []
+  - name: track 2 month thirteen
+    text: ";4111111111111111=25131011234567890?"
+    expect: []
+  - name: track 2 too short after the separator
+    text: ";4111111111111111=251210?"
+    expect: []
+  - name: track 1 name too short
+    text: "%B4111111111111111^D^2512101123456789?"
+    expect: []
+  - name: track 1 missing second separator
+    text: "%B4111111111111111^DOE/JOHN 2512101123456789?"
+    expect: []
+  - name: pan with spaces around the equals sign
+    text: "4111111111111111 = 25121011234567890"
+    expect: []
+  - name: track 2 inside a longer number
+    text: "id 941111111111111111111=25121011234567890"
+    expect: []

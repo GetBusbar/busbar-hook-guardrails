@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: plain address
+    text: "mail alice@example.com now"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+  - name: plus addressing and trailing full stop
+    text: "write to bob+news@mail.example.co.uk."
+    expect:
+      - { variant: email, match: "bob+news@mail.example.co.uk" }
+  - name: dots underscores and hyphens
+    text: "from first.last_name-x@sub-domain.example.org, thanks"
+    expect:
+      - { variant: email, match: "first.last_name-x@sub-domain.example.org" }
+  - name: unicode domain
+    text: "contact jose@bücher.de today"
+    expect:
+      - { variant: email, match: "jose@bücher.de" }
+  - name: unicode TLD
+    text: "me@例え.日本 ok"
+    expect:
+      - { variant: email, match: "me@例え.日本" }
+  - name: punycode TLD
+    text: "user@example.xn--p1ai"
+    expect:
+      - { variant: email, match: "user@example.xn--p1ai" }
+  - name: punycode TLD with a hyphen
+    text: "mail anna@bank.xn--vermgensberatung-pwb now"
+    expect:
+      - { variant: email, match: "anna@bank.xn--vermgensberatung-pwb" }
+  - name: unicode TLD with a virama
+    text: "write to user@example.இந்தியா today"
+    expect:
+      - { variant: email, match: "user@example.இந்தியா" }
+  - name: unicode label with a virama
+    text: "write to user@हिन्दी.भारत today"
+    expect:
+      - { variant: email, match: "user@हिन्दी.भारत" }
+  - name: rfc 2606 example TLD
+    text: "write to user@mail.example today"
+    expect: []
+  - name: numeric first domain label
+    text: "x1@163.com"
+    expect:
+      - { variant: email, match: "x1@163.com" }
+  - name: upper case
+    text: "ALICE@EXAMPLE.COM"
+    expect:
+      - { variant: email, match: "ALICE@EXAMPLE.COM" }
+  - name: fullwidth characters are normalised
+    text: "ａｌｉｃｅ＠ｅｘａｍｐｌｅ．ｃｏｍ"
+    expect:
+      - { variant: email, match: "ａｌｉｃｅ＠ｅｘａｍｐｌｅ．ｃｏｍ" }
+  - name: angle brackets
+    text: "Jane <jane.doe@example.org>"
+    expect:
+      - { variant: email, match: "jane.doe@example.org" }
+  - name: mailto prefix and parentheses
+    text: "(mailto:ann@example.com) or (me@x.io)"
+    expect:
+      - { variant: email, match: "ann@example.com" }
+      - { variant: email, match: "me@x.io" }
+  - name: output direction assistant text
+    direction: output
+    kind: assistant
+    text: "Email support@busbar.dev for help."
+    expect:
+      - { variant: email, match: "support@busbar.dev" }
+  - name: tool result
+    kind: tool_result
+    text: '{"owner": "ops@example.net"}'
+    expect:
+      - { variant: email, match: "ops@example.net" }
+  - name: typographic quotes around the address
+    text: "Contact “bob@example.com” for help"
+    expect:
+      - { variant: email, match: "bob@example.com" }
+  - name: em dash after the address
+    text: "write bob@example.com—see below"
+    expect:
+      - { variant: email, match: "bob@example.com" }
+  - name: ideographic full stop after the address
+    text: "请联系 bob@example.com。"
+    expect:
+      - { variant: email, match: "bob@example.com" }
+  - name: chinese text glued to the address is not part of the TLD
+    text: "请联系alice@example.com获取报价"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+  - name: thai text glued to the address is not part of the TLD
+    text: "ติดต่อ alice@example.comครับ"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+  - name: ideographic comma then a dotted word does not swallow the address
+    text: "alice@example.com、a.bc"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+  - name: ideographic full stop then a dotted word does not swallow the address
+    text: "请联系bob@example.com。www.example.org"
+    expect:
+      - { variant: email, match: "bob@example.com" }
+  - name: local-only TLD glued to chinese text
+    text: "bob@corp.local你好"
+    expect: []
+  - name: unicode label longer than 63 bytes but not 63 characters
+    text: "mail user@дддддддддддддддддддддддддддддддддд.com now"
+    expect:
+      - { variant: email, match: "user@дддддддддддддддддддддддддддддддддд.com" }
+  - name: tool arguments are not scanned by default
+    kind: tool_args
+    text: "to alice@example.com"
+    expect: []
+  - name: tool call is not scanned by default
+    kind: tool_call
+    text: "to alice@example.com"
+    expect: []
+  - name: no dot in host
+    text: "ssh user@localhost"
+    expect: []
+  - name: local-only TLD
+    text: "user@host.localdomain and a@b.internal"
+    expect: []
+  - name: retina asset name
+    text: "use image@2x.png and hero@3x.jpg"
+    expect: []
+  - name: other file name
+    text: "bundle@app.js"
+    expect: []
+  - name: package version
+    text: "react@18.2.0 lodash@4.17.21 pkg@1.2.3-beta.1"
+    expect: []
+  - name: dotted version with a word
+    text: "pkg@1.2.final"
+    expect: []
+  - name: scoped npm package
+    text: "@types/node@20.1.0"
+    expect: []
+  - name: one-letter TLD
+    text: "user@example.c"
+    expect: []
+  - name: numeric TLD
+    text: "user@example.123 or user@10.0.0.1"
+    expect: []
+  - name: no local part
+    text: "ping @alice and @example.com"
+    expect: []
+  - name: double at sign
+    text: "user@@example.com"
+    expect: []
+  - name: empty label
+    text: "a@b..com"
+    expect: []
+  - name: leading hyphen in label
+    text: "user@-example.com"
+    expect: []
+  - name: trailing dot in local part
+    text: "user.@example.com"
+    expect: []
+  - name: local part too long
+    text: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com"
+    expect: []
+  - name: domain glued to following digit
+    text: "x@y.com2"
+    expect: []
+  - name: apostrophe in the local part
+    text: "mail pat.o'connor@example.com now"
+    expect:
+      - { variant: email, match: "pat.o'connor@example.com" }
+  - name: quoted address
+    text: "to='alice@example.com', cc 'bob@example.com'"
+    expect:
+      - { variant: email, match: "alice@example.com" }
+      - { variant: email, match: "bob@example.com" }
+  - name: string literal prefix is not part of the address
+    text: "send(u'alice@example.com')"
+    expect:
+      - { variant: email, match: "alice@example.com" }
