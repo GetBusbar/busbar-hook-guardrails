@@ -88,7 +88,12 @@ fn event_stream_content_type_is_case_insensitive() {
         "Application/Vnd.Amazon.EventStream",
         " APPLICATION/VND.AMAZON.EVENTSTREAM; charset=binary",
     ] {
-        let out = parse(&buf, &cx(Direction::Output, "/model/m/converse-stream", ct));
+        let c = Cx {
+            prefix_len: 4,
+            continued: true,
+            ..cx(Direction::Output, "/model/m/converse-stream", ct)
+        };
+        let out = parse(&buf, &c);
         let s = find(&out, "hello there");
         assert_eq!(s.kind, SpanKind::Assistant, "{ct}");
         assert!(!s.open, "{ct}");
