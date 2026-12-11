@@ -36,12 +36,8 @@ fn output_input<'a>(
 fn a2a_tap_counts_deferred_finding_once_when_next_window_closes_without_text() {
     let g =
         Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#).expect("open");
-    let win1 = concat!(
-        "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"card 4111 1111 1111 1111\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
-    );
-    let win3 = concat!(
-        "data: {\"result\":{\"kind\":\"status-update\",\"taskId\":\"t1\",\"status\":{\"state\":\"completed\"},\"final\":true}}\n\n",
-    );
+    let win1 = "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"card 4111 1111 1111 1111\"}]},\"append\":false,\"lastChunk\":false}}\n\n";
+    let win3 = "data: {\"result\":{\"kind\":\"status-update\",\"taskId\":\"t1\",\"status\":{\"state\":\"completed\"},\"final\":true}}\n\n";
 
     for (label, win2) in [
         (
