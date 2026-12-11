@@ -411,7 +411,7 @@ variants:
         );
         let scope = Scope::resolve(&settings.scope, None);
         let r = compile(
-            &[def.clone()],
+            std::slice::from_ref(&def),
             &settings,
             None,
             &scope,
