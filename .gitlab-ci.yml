@@ -1,4 +1,23 @@
-include:
-  - project: example-private/busbar-release
-    ref: live
-    file: /pipeline/plugin.yml
+# Standalone MR verification pipeline while GetBusbar/busbar-hook-guardrails (project 164)
+# awaits enrollment in project 3's signed engine-green package train / project-level
+# `pipeline/plugin.yml@example-private/busbar-release:live` ci_config_path.
+ci-verify:
+  tags: [native]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS == null'
+  script:
+    - git config --global url."https://gitlab-ci-token:${CI_JOB_TOKEN}@github.com/".insteadOf "https://github.com/"
+    - export CARGO_NET_GIT_FETCH_WITH_CLI=true
+    - cargo fmt --all -- --check
+    - cargo clippy --workspace --all-targets --all-features -- -D warnings
+    - CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
+    - cargo test --workspace --all-features
+    - cargo build --release -p busbar-hook-guardrails-plugin --features dropped-in
+    - |
+      tree="$(cargo tree --workspace --features busbar-hook-guardrails-plugin/dropped-in -e normal,build --prefix none -f '{p}')"
+      if printf '%s\n' "$tree" | grep -E '^(jsonschema|fancy-regex|sha2|sha1|md-5|ring|openssl|rustls|aws-lc) '; then
+        echo "FAIL: forbidden crate in shipped dependency graph"
+        exit 1
+      fi
+      echo "OK: shipped dependency graph has zero jsonschema, fancy-regex, or crypto crates"
