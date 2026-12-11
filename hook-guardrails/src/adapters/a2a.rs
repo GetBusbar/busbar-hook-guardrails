@@ -128,6 +128,8 @@ impl Part<'_> {
 struct ArtifactMeta<'b> {
     append: bool,
     last_chunk: bool,
+    /// Wire end offset of the `lastChunk: true` token in the parse buffer.
+    last_chunk_at: Option<usize>,
     /// The `artifactId`, escapes decoded: a receiver joins `ab` and `a\u0062` as one artifact.
     id: Option<Cow<'b, [u8]>>,
     index: Option<u32>,
@@ -155,7 +157,8 @@ struct EventMeta<'b> {
     root_id: Option<Cow<'b, [u8]>>,
     /// The batch item carries a JSON-RPC envelope (`jsonrpc` or `result`), so top-level `id` is the RPC id.
     has_envelope: bool,
-    final_: bool,
+    /// Wire end offset of `final: true` in the parse buffer, when present.
+    final_at: Option<usize>,
 }
 
 impl EventMeta<'_> {
@@ -210,8 +213,8 @@ impl<'b> Doc<'b> {
         self.events.get(&ev).map_or(&[], EventMeta::task_ident)
     }
 
-    fn is_final(&self, ev: EvKey) -> bool {
-        self.events.get(&ev).is_some_and(|e| e.final_)
+    fn final_at(&self, ev: EvKey) -> Option<usize> {
+        self.events.get(&ev).and_then(|e| e.final_at)
     }
 
     /// The part being read (a part's strings are contiguous in the document).
@@ -442,12 +445,14 @@ impl<'b> Visitor<'b> for Doc<'b> {
                 let meta = self.artifacts.entry(holder).or_default();
                 if on {
                     meta.last_chunk = true;
+                    meta.last_chunk_at = Some(buf_end_offset(self.buf, raw));
                 }
             }
             [PathSeg::Key(b"final")] => {
                 if on {
                     self.note_event((batch, task));
-                    self.events.entry((batch, task)).or_default().final_ = true;
+                    self.events.entry((batch, task)).or_default().final_at =
+                        Some(buf_end_offset(self.buf, raw));
                 }
             }
             [PathSeg::Key(b"artifact"), PathSeg::Key(b"index")] => {
@@ -457,6 +462,15 @@ impl<'b> Visitor<'b> for Doc<'b> {
             _ => {}
         }
     }
+}
+
+/// Exclusive end offset of subslice `slice` inside `buf`.
+#[inline]
+fn buf_end_offset(buf: &[u8], slice: &[u8]) -> usize {
+    let base = buf.as_ptr() as usize;
+    let ptr = slice.as_ptr() as usize;
+    debug_assert!(ptr >= base && ptr + slice.len() <= base + buf.len());
+    ptr.saturating_sub(base) + slice.len()
 }
 
 /// Per-task artifact stream state within one SSE body.
@@ -485,7 +499,14 @@ impl ArtJoin {
     }
 
     /// The stream for `(task_id, id)`: the existing one when `append`, otherwise a fresh one (the old one closes).
-    fn stream(&mut self, out: &mut Parsed, task_id: &[u8], id: &[u8], append: bool) -> usize {
+    fn stream(
+        &mut self,
+        out: &mut Parsed,
+        task_id: &[u8],
+        id: &[u8],
+        append: bool,
+        close_at: usize,
+    ) -> usize {
         let fresh = |out: &mut Parsed| {
             out.streams
                 .push(Stream::new(SpanKind::AgentMessage, true, false));
@@ -496,7 +517,7 @@ impl ArtJoin {
         match ts.by_id.get_mut(id) {
             Some(i) if append => *i,
             Some(i) => {
-                out.streams[*i].open = false;
+                out.streams[*i].close_at(close_at);
                 let n = fresh(out);
                 *i = n;
                 n
@@ -510,12 +531,19 @@ impl ArtJoin {
     }
 
     /// Set stream `i` open or closed for `task_id`, remembering it when it opens.
-    fn set_open(&mut self, out: &mut Parsed, task_id: &[u8], i: usize, open: bool) {
+    fn set_open(
+        &mut self,
+        out: &mut Parsed,
+        task_id: &[u8],
+        i: usize,
+        open: bool,
+        close_at: usize,
+    ) {
         let st = &mut out.streams[i];
         if open && !st.open {
             self.task_mut(task_id).opened.push(i);
         }
-        st.open = open;
+        st.set_open(open, close_at);
     }
 
     /// Apply artifact lifecycle flags when an artifact update carries no text parts.
@@ -523,29 +551,29 @@ impl ArtJoin {
         &mut self,
         out: &mut Parsed,
         task_id: &[u8],
-        id: &[u8],
-        append: bool,
-        last_chunk: bool,
+        meta: &ArtifactMeta<'_>,
+        close_at: usize,
     ) {
         let Some(ts) = self.by_task.get_mut(task_id) else {
             return;
         };
-        if !append {
-            if let Some(i) = ts.by_id.remove(id) {
-                out.streams[i].open = false;
+        let id = meta.ident();
+        if !meta.append {
+            if let Some(i) = ts.by_id.remove(id.as_ref()) {
+                out.streams[i].close_at(close_at);
             }
-        } else if let Some(&i) = last_chunk.then(|| ts.by_id.get(id)).flatten() {
-            out.streams[i].open = false;
+        } else if let Some(&i) = meta.last_chunk.then(|| ts.by_id.get(id.as_ref())).flatten() {
+            out.streams[i].close_at(close_at);
         }
     }
 
     /// Close every open artifact stream belonging to `task_id` (a `final: true` status update). Only streams
     /// opened since that task's last `final` can be open, so the work is one step per opening.
-    fn close_task(&mut self, out: &mut Parsed, task_id: &[u8]) {
+    fn close_task(&mut self, out: &mut Parsed, task_id: &[u8], close_at: usize) {
         if let Some(ts) = self.by_task.get_mut(task_id) {
             for i in ts.opened.drain(..) {
                 work(1);
-                out.streams[i].open = false;
+                out.streams[i].close_at(close_at);
             }
         }
     }
@@ -556,6 +584,8 @@ thread_local! {
     /// Lookups and stream closes done so far on this thread (tests only), so a test can bound the work without a
     /// clock.
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Parts visited during multi-event batch emission (tests only), to verify linear O(N) grouping.
+    static BATCH_PART_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Count `n` units of work (tests only).
@@ -569,14 +599,24 @@ fn work(n: u64) {
 #[inline(always)]
 fn work(_: u64) {}
 
+#[cfg(test)]
+fn note_batch_part_visit() {
+    BATCH_PART_VISITS.with(|v| v.set(v.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_batch_part_visit() {}
+
 fn emit_part(
     d: &Doc<'_>,
     part: &Part<'_>,
-    buf: &[u8],
     out: &mut Parsed,
     arts: &mut Option<&mut ArtJoin>,
     art_stream: &mut Option<(usize, bool, bool)>,
+    ev_close_at: usize,
 ) {
+    let buf = d.buf;
     let kind = d.kind_of(part.holder);
     let new = d.is_new(part.holder);
     let from = out.streams.len();
@@ -589,7 +629,7 @@ fn emit_part(
                         let meta = d.artifacts.get(&part.holder);
                         let ident = meta.map_or(Cow::Borrowed(&[][..]), ArtifactMeta::ident);
                         let append = meta.is_some_and(|m| m.append);
-                        let i = j.stream(out, task_id, &ident, append);
+                        let i = j.stream(out, task_id, &ident, append, ev_close_at);
                         let was_open = out.streams[i].open;
                         (i, was_open, false)
                     });
@@ -631,6 +671,7 @@ fn finish_event(
     out: &mut Parsed,
     arts: &mut Option<&mut ArtJoin>,
     art_stream: Option<(usize, bool, bool)>,
+    ev_close_at: usize,
 ) {
     let Some(j) = arts.as_deref_mut() else {
         return;
@@ -638,47 +679,65 @@ fn finish_event(
     let task_id = d.task_ident(ev);
     let art_holder = (ev.0, ev.1, Slot::ArtifactUpdate, 0);
     if let Some((i, was_open, truncated)) = art_stream {
-        let last_chunk = d.artifacts.get(&art_holder).is_some_and(|m| m.last_chunk);
+        let meta = d.artifacts.get(&art_holder);
+        let last_chunk = meta.is_some_and(|m| m.last_chunk);
+        let close_at = meta.and_then(|m| m.last_chunk_at).unwrap_or(ev_close_at);
         out.streams[i].open = was_open;
-        j.set_open(out, task_id, i, !last_chunk || truncated);
+        j.set_open(out, task_id, i, !last_chunk || truncated, close_at);
     } else if let Some(meta) = d.artifacts.get(&art_holder) {
-        j.apply_no_text(out, task_id, &meta.ident(), meta.append, meta.last_chunk);
+        let close_at = meta.last_chunk_at.unwrap_or(ev_close_at);
+        j.apply_no_text(out, task_id, meta, close_at);
     }
-    if d.is_final(ev) {
-        j.close_task(out, task_id);
+    if let Some(final_at) = d.final_at(ev) {
+        j.close_task(out, task_id, final_at);
     }
 }
 
 /// Turn a read document into streams. `arts` joins artifact-update text and applies task/artifact lifecycle (streams only).
-fn emit(d: &Doc<'_>, buf: &[u8], out: &mut Parsed, mut arts: Option<&mut ArtJoin>) {
+fn emit(d: &Doc<'_>, out: &mut Parsed, mut arts: Option<&mut ArtJoin>, ev_close_at: usize) {
     if d.event_order.len() <= 1 {
         let ev = d.event_order.first().copied().unwrap_or((0, 0));
         let mut art_stream = None;
         for part in &d.parts {
-            emit_part(d, part, buf, out, &mut arts, &mut art_stream);
+            emit_part(d, part, out, &mut arts, &mut art_stream, ev_close_at);
         }
-        finish_event(d, ev, out, &mut arts, art_stream);
+        finish_event(d, ev, out, &mut arts, art_stream, ev_close_at);
         return;
     }
 
     let mut ev_keys = d.event_order.clone();
-    ev_keys.sort_unstable();
+    ev_keys.sort();
     ev_keys.dedup();
+    let mut by_event: HashMap<EvKey, Vec<usize>> = HashMap::with_capacity(ev_keys.len());
+    for (idx, part) in d.parts.iter().enumerate() {
+        by_event
+            .entry((part.holder.0, part.holder.1))
+            .or_default()
+            .push(idx);
+    }
     for ev in ev_keys {
         let mut art_stream = None;
-        for part in &d.parts {
-            if (part.holder.0, part.holder.1) == ev {
-                emit_part(d, part, buf, out, &mut arts, &mut art_stream);
+        if let Some(part_indices) = by_event.get(&ev) {
+            for &idx in part_indices {
+                note_batch_part_visit();
+                emit_part(
+                    d,
+                    &d.parts[idx],
+                    out,
+                    &mut arts,
+                    &mut art_stream,
+                    ev_close_at,
+                );
             }
         }
-        finish_event(d, ev, out, &mut arts, art_stream);
+        finish_event(d, ev, out, &mut arts, art_stream, ev_close_at);
     }
 }
 
 fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
     let mut d = Doc::new(buf, request);
     super::walk_one(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))?;
-    emit(&d, buf, out, None);
+    emit(&d, out, None, 0);
     Ok(())
 }
 
@@ -690,7 +749,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         // read as far as it goes; a malformed one can't be screened, so the body fails.
         super::walk_one(&buf[..ev.data_end], ev.data_start, &mut d)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
-        emit(&d, buf, out, Some(&mut arts));
+        emit(&d, out, Some(&mut arts), ev.data_end.saturating_sub(1));
     }
     Ok(())
 }
@@ -972,5 +1031,32 @@ mod tests {
         let out = parse(replaced.as_bytes(), Direction::Output, "text/event-stream");
         assert_eq!(out.streams.len(), 1);
         assert!(!out.streams[0].open);
+        assert!(out.streams[0].closed_at.is_some());
+    }
+
+    #[test]
+    fn batched_events_group_parts_linearly() {
+        const N: usize = 2000;
+        let mut body = String::from("data: [");
+        for i in 0..N {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"result\":{{\"kind\":\"artifact-update\",\"taskId\":\"t{i}\",\"artifact\":{{\"artifactId\":\"a{i}\",\"parts\":[{{\"kind\":\"text\",\"text\":\"p{i}\"}}]}},\"append\":false,\"lastChunk\":true}}}}"
+            ));
+        }
+        body.push_str("]\n\n");
+
+        BATCH_PART_VISITS.with(|v| v.set(0));
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let visits = BATCH_PART_VISITS.with(|v| v.get());
+        assert_eq!(out.streams.len(), N);
+        assert_eq!(out.streams[0].text, b"p0");
+        assert_eq!(out.streams[N - 1].text, format!("p{}", N - 1).as_bytes());
+        assert_eq!(
+            visits, N as u64,
+            "batch emission must visit each part once, got {visits}"
+        );
     }
 }

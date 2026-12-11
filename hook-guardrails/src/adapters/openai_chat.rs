@@ -219,8 +219,30 @@ struct Resp {
     found: Vec<RespItem>,
     /// Tracks an open `choices[c].message.content` array until any element is seen inside it.
     empty_content_arr: Option<u32>,
+    /// Choices that have already seen a `message.content` member (any JSON value type).
+    seen_content: HashSet<u32>,
+    /// Choice whose single `message.content` array is currently open.
+    in_content_arr: Option<u32>,
+    /// `(choice, part)` indices that have already seen a `text` member inside `message.content[*]`.
+    seen_part_text: HashSet<(u32, u32)>,
+    /// A choice carried repeated `message.content` (or part `text`) members.
+    duplicate_content: bool,
     /// Audio output (`message.audio.data`): base64 audio that can't be screened.
     opaque: u32,
+}
+
+impl Resp {
+    fn note_content(&mut self, p: &[PathSeg<'_>]) -> Option<u32> {
+        if !path_is(p, &["choices", "*", "message", "content"]) {
+            return None;
+        }
+        let c = index_at(p, 1)?;
+        if !self.seen_content.insert(c) {
+            self.duplicate_content = true;
+            return None;
+        }
+        Some(c)
+    }
 }
 
 impl<'a> Visitor<'a> for Resp {
@@ -231,8 +253,11 @@ impl<'a> Visitor<'a> for Resp {
         {
             self.empty_content_arr = None;
         }
-        if !is_obj && path_is(p, &["choices", "*", "message", "content"]) {
-            self.empty_content_arr = index_at(p, 1);
+        if let Some(c) = self.note_content(p) {
+            if !is_obj {
+                self.in_content_arr = Some(c);
+                self.empty_content_arr = Some(c);
+            }
         }
     }
 
@@ -240,6 +265,7 @@ impl<'a> Visitor<'a> for Resp {
         if is_obj || !path_is(p, &["choices", "*", "message", "content"]) {
             return;
         }
+        self.in_content_arr = None;
         if let Some(c) = self.empty_content_arr.take() {
             self.found.push(RespItem::EmptyChoiceContent(c));
         }
@@ -252,6 +278,7 @@ impl<'a> Visitor<'a> for Resp {
         {
             self.empty_content_arr = None;
         }
+        self.note_content(p);
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
@@ -269,12 +296,24 @@ impl<'a> Visitor<'a> for Resp {
             self.found.push(RespItem::LogprobToken(s));
             return;
         }
+        if path_is(p, &["choices", "*", "message", "content"]) {
+            if let Some(c) = self.note_content(p) {
+                self.found.push(RespItem::ChoiceContent(c, s));
+            }
+            return;
+        }
         // OpenAI-compatible servers (Mistral) may send `content` as a list of parts, as requests do.
-        if path_is(p, &["choices", "*", "message", "content"])
-            || path_is(p, &["choices", "*", "message", "content", "*", "text"])
-        {
-            self.found
-                .push(RespItem::ChoiceContent(index_at(p, 1).unwrap_or(0), s));
+        // Assemble parts only within a single `content` array and reject duplicate `text` keys.
+        if path_is(p, &["choices", "*", "message", "content", "*", "text"]) {
+            if let (Some(c), Some(part)) = (index_at(p, 1), index_at(p, 4)) {
+                if self.in_content_arr == Some(c) {
+                    if !self.seen_part_text.insert((c, part)) {
+                        self.duplicate_content = true;
+                    } else {
+                        self.found.push(RespItem::ChoiceContent(c, s));
+                    }
+                }
+            }
             return;
         }
         let kind = if path_is(p, &["choices", "*", "message", "refusal"]) {
@@ -329,9 +368,16 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp {
         found: Vec::new(),
         empty_content_arr: None,
+        seen_content: HashSet::new(),
+        in_content_arr: None,
+        seen_part_text: HashSet::new(),
+        duplicate_content: false,
         opaque: 0,
     };
     walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))?;
+    if v.duplicate_content {
+        return Err(ParseError::Malformed("openai_chat duplicate content"));
+    }
     let mut content_streams: HashMap<u32, usize> = HashMap::new();
     for item in &v.found {
         match *item {
@@ -381,6 +427,14 @@ struct Ev<'j> {
     /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real choice or
     /// tool call 0, so the event fails instead.
     bad_index: bool,
+    /// Whether the current choice in this SSE event already carried a `delta.content` member.
+    seen_delta_content: bool,
+    /// Whether we are currently inside the current choice's single `delta.content` array.
+    in_delta_content_arr: bool,
+    /// Part indices that already carried a `text` member inside `delta.content[*]`.
+    seen_delta_part_text: HashSet<u32>,
+    /// A choice carried repeated `delta.content` (or part `text`) members within one SSE event.
+    duplicate_content: bool,
     /// The current choice's strings: `(family, tool, string)`.
     pending: Vec<(u32, u32, JStr)>,
     /// The current tool call's argument strings.
@@ -438,14 +492,29 @@ impl<'a> Visitor<'a> for Ev<'_> {
             self.choice = index_at(p, 1).unwrap_or(0);
             self.tool = 0;
             self.finish = false;
+            self.seen_delta_content = false;
+            self.in_delta_content_arr = false;
+            self.seen_delta_part_text.clear();
         }
         if is_obj && path_is(p, &["choices", "*", "delta", "tool_calls", "*"]) {
             self.tool = index_at(p, 4).unwrap_or(0);
         }
+        if path_is(p, &["choices", "*", "delta", "content"]) {
+            if self.seen_delta_content {
+                self.duplicate_content = true;
+            } else {
+                self.seen_delta_content = true;
+                if !is_obj {
+                    self.in_delta_content_arr = true;
+                }
+            }
+        }
     }
 
     fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
-        if is_obj && path_is(p, &["choices", "*", "delta", "tool_calls", "*"]) {
+        if !is_obj && path_is(p, &["choices", "*", "delta", "content"]) {
+            self.in_delta_content_arr = false;
+        } else if is_obj && path_is(p, &["choices", "*", "delta", "tool_calls", "*"]) {
             self.flush_tool();
         } else if is_obj && path_is(p, &["choices", "*"]) {
             self.flush_choice();
@@ -453,6 +522,14 @@ impl<'a> Visitor<'a> for Ev<'_> {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        if path_is(p, &["choices", "*", "delta", "content"]) {
+            if self.seen_delta_content {
+                self.duplicate_content = true;
+            } else {
+                self.seen_delta_content = true;
+            }
+            return;
+        }
         if path_is(p, &["choices", "*", "index"]) {
             match index_num(raw) {
                 Some(n) => self.choice = n,
@@ -467,11 +544,24 @@ impl<'a> Visitor<'a> for Ev<'_> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
-        // `delta.content` may be a list of parts on OpenAI-compatible servers (Mistral), as in a whole response.
-        if path_is(p, &["choices", "*", "delta", "content"])
-            || path_is(p, &["choices", "*", "delta", "content", "*", "text"])
-        {
-            self.pending.push((K_CONTENT, 0, s));
+        if path_is(p, &["choices", "*", "delta", "content"]) {
+            if self.seen_delta_content {
+                self.duplicate_content = true;
+            } else {
+                self.seen_delta_content = true;
+                self.pending.push((K_CONTENT, 0, s));
+            }
+        } else if path_is(p, &["choices", "*", "delta", "content", "*", "text"]) {
+            // `delta.content` may be a list of parts on OpenAI-compatible servers (Mistral), as in a whole response.
+            if self.in_delta_content_arr {
+                if let Some(part) = index_at(p, 4) {
+                    if !self.seen_delta_part_text.insert(part) {
+                        self.duplicate_content = true;
+                    } else {
+                        self.pending.push((K_CONTENT, 0, s));
+                    }
+                }
+            }
         } else if path_is(p, &["choices", "*", "delta", "refusal"]) {
             self.pending.push((K_REFUSAL, 0, s));
         } else if path_is(p, &["choices", "*", "delta", "reasoning_content"])
@@ -545,13 +635,20 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             tool: 0,
             finish: false,
             bad_index: false,
+            seen_delta_content: false,
+            in_delta_content_arr: false,
+            seen_delta_part_text: HashSet::new(),
+            duplicate_content: false,
             pending: Vec::new(),
             tool_pending: Vec::new(),
             logprob_tokens: Vec::new(),
         };
         // Walk within the full buffer so offsets are absolute. An event that is not JSON (or carries several
         // `data:` lines, or a second document after the first) can't be screened: fail rather than pass it.
-        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() || v.bad_index {
+        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err()
+            || v.bad_index
+            || v.duplicate_content
+        {
             return Err(ParseError::Malformed("openai_chat stream event"));
         }
         // A truncated event never closed its choice.
