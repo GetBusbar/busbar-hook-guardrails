@@ -630,7 +630,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => None,
         })
         .collect();
-    signed_msgs.sort_unstable();
+    signed_msgs.sort();
     signed_msgs.dedup();
     for &s in &w.system_plain {
         push_single(out, buf, s, SpanKind::System, false, false);
@@ -674,7 +674,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => None,
         })
         .collect();
-    signed_cands.sort_unstable();
+    signed_cands.sort();
     signed_cands.dedup();
     for part in &w.parts {
         if let Owner::Cand(c) = part.owner {

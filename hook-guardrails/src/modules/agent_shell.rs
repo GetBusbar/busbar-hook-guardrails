@@ -618,7 +618,7 @@ fn match_parens(src: &[u8]) -> Vec<(usize, usize)> {
             .filter(|e| e.0 == b'(')
             .map(|e| (e.1, usize::MAX)),
     );
-    pairs.sort_unstable();
+    pairs.sort();
     pairs
 }
 

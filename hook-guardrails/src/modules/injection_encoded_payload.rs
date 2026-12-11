@@ -144,7 +144,7 @@ fn phrase_ranges(ac: &AhoCorasick, hay: &[u8]) -> Vec<(usize, usize)> {
         .map(|m| (m.start(), m.end()))
         .filter(|&(s, e)| (s == 0 || hay[s - 1] == b' ') && (e == hay.len() || hay[e] == b' '))
         .collect();
-    v.sort_unstable();
+    v.sort();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(v.len());
     for (s, e) in v {
         match merged.last_mut() {
