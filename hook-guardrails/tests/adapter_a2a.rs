@@ -5,7 +5,7 @@
 
 use busbar_hook_guardrails::adapters::{for_format, Adapter, Cx, Parsed};
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Role, Scratch, SpanKind,
+    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
 };
 
 fn parse(bytes: &[u8], direction: Direction, content_type: &str) -> Parsed {
@@ -208,10 +208,8 @@ fn request_card_is_masked_end_to_end() {
     };
     let v = g.screen(&input, &mut Scratch::default());
     match v.decision {
-        Decision::Rewrite(b) => assert_eq!(
-            String::from_utf8(b).expect("utf8"),
-            r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"card **** **** **** 1111"}]}}}"#
-        ),
-        other => panic!("expected rewrite, got {other:?}"),
+        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.payment-card"),
+        other => panic!("expected block, got {other:?}"),
     }
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
 }

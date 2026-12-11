@@ -11,7 +11,8 @@ use busbar_hook_guardrails::adapters::{
     bedrock, cohere, gemini, openai_responses, Adapter, Cx, ParseError, Parsed,
 };
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Metric, Role, Scratch, SpanKind, Unscreened,
+    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
+    Unscreened,
 };
 
 const SSE: &str = "text/event-stream";
@@ -92,11 +93,13 @@ fn gemini_prefix_without_continuation_is_not_signed() {
     assert!(out.streams.iter().any(|s| s.signed), "{:?}", spans(&out));
 }
 
-/// R34, end to end: with `tail_at_start` the card in a later window is masked, not left as a signed finding.
+/// R34, end to end: with `tail_at_start` the card in a later window is not treated as a signed finding.
 #[test]
-fn gemini_tail_at_start_window_masks_instead_of_signed() {
-    let g =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+fn gemini_tail_at_start_window_blocks_without_signed_flag() {
+    let g = Guardrails::open(
+        br#"{"signed_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    )
+    .expect("open");
     let tail = gemini_event("hello ");
     let bytes = gemini_event("card 4111 1111 1111 1111 thanks");
     let mut i = Input {
@@ -119,11 +122,18 @@ fn gemini_tail_at_start_window_masks_instead_of_signed() {
             .any(|c| c.metric == Metric::Unscreened(Unscreened::Signed))
     };
     let v = g.screen(&i, &mut Scratch::default());
-    assert!(matches!(v.decision, Decision::Rewrite(_)), "{v:?}");
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{v:?}"
+    );
     assert!(!signed(&v), "{:?}", v.counts);
     // Without that statement the thought part may be before the tail: the text stays signed.
     i.tail_at_start = false;
     let v = g.screen(&i, &mut Scratch::default());
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Signed(_))),
+        "{v:?}"
+    );
     assert!(signed(&v), "{:?}", v.counts);
 }
 

@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use busbar_hook_guardrails::framing::crc32;
 use busbar_hook_guardrails::{
-    Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, Role, Scratch, Unscreened,
-    Verdict,
+    Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
+    Unscreened, Verdict,
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
@@ -42,10 +42,6 @@ fn n_for(v: &Verdict, m: Metric, g: &str) -> usize {
         .iter()
         .filter(|c| c.metric == m && c.guardrail.as_deref() == Some(g))
         .count()
-}
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// R33: a tap defers a card that ends an open SSE delta stream; the next window counts it once, even though its
@@ -112,12 +108,12 @@ fn monitor_member_that_is_not_the_label_counts_would() {
     );
 }
 
-/// R104: a mask applies to the enforcing finding's span, not to a whole code block a logging member overlaps.
+/// R104: enforcing member blocks with its own guardrail id even when a logging member overlaps it.
 #[test]
-fn mask_covers_only_enforcing_members() {
+fn block_uses_enforcing_member() {
     let g = Guardrails::open(
         br#"{"rules": {"pii.payment-card": {"mode": "enforce"},
-            "content.code": {"mode": "enforce", "action": "log", "action_by_kind": {"tool_result": "mask"}}}}"#,
+            "content.code": {"mode": "enforce", "action": "log", "action_by_kind": {"tool_result": "block"}}}}"#,
     )
     .expect("open");
     let body = b"here:\n```rust\nlet card = \"4111 1111 1111 1111\";\n```\nbye";
@@ -125,8 +121,12 @@ fn mask_covers_only_enforcing_members() {
         &input(body, Role::Gate, "text", "text/plain"),
         &mut Scratch::default(),
     );
-    let want = b"here:\n```rust\nlet card = \"**** **** **** 1111\";\n```\nbye".to_vec();
-    assert_eq!(v.decision, Decision::Rewrite(want), "{:?}", v.counts);
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"),
+        "{:?} {:?}",
+        v.decision,
+        v.counts
+    );
 }
 
 /// R92: the deadline is checked before whole-call modules, even when there is no stream to scan.
@@ -146,6 +146,7 @@ fn whole_call_modules_honour_the_deadline() {
     i.deadline = Some(Instant::now());
     let v = g.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Fail(FailReason::Deadline));
+    assert_eq!(n(&v, Metric::Unscreened(Unscreened::Deadline)), 1);
 
     // A tap carries content.size only in monitor mode (R7).
     let g = Guardrails::open(
@@ -219,15 +220,12 @@ fn event_stream_value_in_a_released_frame_is_split_not_malformed() {
     i.prior_tail = &tail;
     i.tail_at_start = true;
     let v = g.screen(&i, &mut Scratch::default());
-    let Decision::Rewrite(x) = &v.decision else {
-        panic!("{:?} {:?}", v.decision, v.counts);
-    };
     assert!(
-        x.starts_with(&b[cut..]),
-        "the released frame's rest is unchanged"
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{:?} {:?}",
+        v.decision,
+        v.counts
     );
-    assert!(!contains(x, b"5555 5555 5555 4444"));
-    assert!(contains(x, b"**** **** **** 4444"));
     assert_eq!(n(&v, Metric::Unscreened(Unscreened::SplitUnmasked)), 1);
-    assert_eq!(n(&v, Metric::Masked), 1);
+    assert_eq!(n(&v, Metric::Blocked), 1);
 }

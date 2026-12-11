@@ -136,7 +136,11 @@ fn masked_is_not_counted_when_nothing_was_edited() {
         v.counts
     );
     assert!(!has(&v, Metric::Masked), "{:?}", v.counts);
-    assert_eq!(v.decision, Decision::Abstain);
+    assert!(has(&v, Metric::Blocked), "{:?}", v.counts);
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(_))
+    ));
 }
 
 /// Unreported g1 item: under `signed_finding: block`, a finding in a signed span of request history is only
@@ -180,6 +184,7 @@ fn signed_history_is_not_blocked_under_signed_finding_block() {
         "{:?}",
         v.decision
     );
+    assert!(has(&v, Metric::Blocked), "{:?}", v.counts);
 }
 
 /// F109: `content.size` counts a request message once, however many parts it has.

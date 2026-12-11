@@ -5,7 +5,7 @@
 //! plain text not degraded, edits outside JSON strings), and a tap's empty final window.
 
 use busbar_hook_guardrails::{
-    Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, Role, Scratch, Unscreened,
+    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, Unscreened,
     Verdict,
 };
 
@@ -64,23 +64,26 @@ fn tap_sees_a_plain_text_value_split_across_windows() {
     );
 }
 
-/// R12: a gate masks the content part of a value straddling the window boundary and counts it split.
+/// R12: a gate blocks a value straddling the window boundary and counts it split.
 #[test]
-fn gate_masks_the_new_part_of_a_split_plain_text_value() {
+fn gate_blocks_a_split_plain_text_value() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let mut i = input(b" 1111 1111 thanks", Role::Gate, "text", "text/plain");
     i.prior_tail = b"hello card 4111 1111";
     let v = g.screen(&i, &mut Scratch::default());
-    assert_eq!(v.decision, Decision::Rewrite(b" **** 1111 thanks".to_vec()));
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"
+    ));
     assert!(
         has(&v, Metric::Unscreened(Unscreened::SplitUnmasked)),
         "{:?}",
         v.counts
     );
+    assert!(has(&v, Metric::Blocked), "{:?}", v.counts);
 }
 
-/// R13 / R44: a continued plain-text window is not held to JSON escape rules: a value right after a literal
-/// backslash is masked, not refused.
+/// R13 / R44: a continued plain-text window blocks a card after a literal backslash.
 #[test]
 fn continued_plain_text_is_not_checked_as_json() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
@@ -92,19 +95,18 @@ fn continued_plain_text_is_not_checked_as_json() {
     );
     i.prior_tail = b"earlier text ";
     let v = g.screen(&i, &mut Scratch::default());
-    assert_eq!(
+    assert!(matches!(
         v.decision,
-        Decision::Rewrite(br"path C:\**** **** **** 1111 end".to_vec())
-    );
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"
+    ));
 }
 
 const GEMINI_TAIL: &str =
     r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"pay","args":{"note":"x","#;
 
-/// R43 / R183: in a degraded JSON window, a value held as a bare JSON number is structure: the gate fails
-/// closed instead of splicing a mask into it.
+/// R43 / R183: in a degraded JSON window, block-only mode refuses both bare numbers and strings cleanly.
 #[test]
-fn degraded_window_never_masks_a_bare_json_number() {
+fn degraded_window_blocks_card_without_splicing_json() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let mut i = input(
         br#""card": 4111111111111111}}}]}}]}"#,
@@ -114,8 +116,10 @@ fn degraded_window_never_masks_a_bare_json_number() {
     );
     i.prior_tail = GEMINI_TAIL.as_bytes();
     let v = g.screen(&i, &mut Scratch::default());
-    assert_eq!(v.decision, Decision::Fail(FailReason::Malformed));
-    // The same value inside a string is masked.
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"
+    ));
     let mut i = input(
         br#""card": "4111111111111111"}}}]}}]}"#,
         Role::Gate,
@@ -124,10 +128,10 @@ fn degraded_window_never_masks_a_bare_json_number() {
     );
     i.prior_tail = GEMINI_TAIL.as_bytes();
     let v = g.screen(&i, &mut Scratch::default());
-    assert_eq!(
+    assert!(matches!(
         v.decision,
-        Decision::Rewrite(br#""card": "************1111"}}}]}}]}"#.to_vec())
-    );
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"
+    ));
 }
 
 /// R45: a tap defers a match running into the end of an open window; an empty final window counts it from

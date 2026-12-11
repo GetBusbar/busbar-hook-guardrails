@@ -25,7 +25,7 @@ use serde::Deserialize;
 use crate::compile::{compile, Compiled};
 use crate::modules::Sha256Fn;
 use crate::registry;
-use crate::scan::{scan_stream, Scratch};
+use crate::scan::{scan_stream, ModuleErrorKind, Scratch};
 use crate::settings::{RuleSettings, Scope, Settings};
 use crate::types::{Action, Direction, Mode, Role, SpanKind};
 use crate::view::{Enc, Stream};
@@ -124,7 +124,7 @@ fn scan_compiled(
         &mut found,
         &mut errors,
     );
-    if let Some(e) = errors.first() {
+    if let Some(e) = errors.iter().find(|e| e.kind == ModuleErrorKind::Panic) {
         return Err(format!("module panicked in {}", e.gid));
     }
     let mut out: Vec<Expect> = found
@@ -250,7 +250,7 @@ impl CorpusScanner {
             &mut errors,
         );
         // A module that panicked found nothing on this text: that must fail the corpus run, not pass it.
-        if let Some(e) = errors.first() {
+        if let Some(e) = errors.iter().find(|e| e.kind == ModuleErrorKind::Panic) {
             panic!("module panicked in {}", e.gid);
         }
         found

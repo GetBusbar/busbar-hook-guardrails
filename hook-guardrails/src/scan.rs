@@ -12,7 +12,7 @@ use regex_automata::{Input, PatternSet};
 
 use crate::compile::{CAllow, CVariant, Compiled};
 use crate::def::{Condition, RegexTarget};
-use crate::modules::{ModFinding, ScanCx, Sha256Fn};
+use crate::modules::{ModFinding, ModuleOutcome, ScanCx, Sha256Fn};
 use crate::types::Direction;
 use crate::view::Stream;
 
@@ -42,11 +42,22 @@ pub struct Scratch {
     lower: Vec<u8>,
 }
 
-/// A module panicked.
+/// Why a module failed to complete screening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleErrorKind {
+    /// The module panicked.
+    Panic,
+    /// The module exhausted its decode, assembly, or validation work budget before screening the full input.
+    BudgetExhausted,
+}
+
+/// A module failure or budget exhaustion.
 #[derive(Clone, Debug)]
 pub struct ModuleError {
     /// The guardrail whose module failed.
     pub gid: Arc<str>,
+    /// Why the module could not finish screening.
+    pub kind: ModuleErrorKind,
 }
 
 /// Scan one stream. Module panics are reported, not propagated. Returns `false` when `deadline` passed before
@@ -185,13 +196,23 @@ pub fn scan_stream(
         let mod_out = &mut scratch.mod_out;
         let r = catch_unwind(AssertUnwindSafe(|| {
             cm.instance
-                .scan_with_host(text, &cx, sha256, st.from_structured_tool, mod_out)
+                .scan_with_host_checked(text, &cx, sha256, st.from_structured_tool, mod_out)
         }));
-        if r.is_err() {
-            errors.push(ModuleError {
-                gid: cm.gid.clone(),
-            });
-            continue;
+        match r {
+            Err(_) => {
+                errors.push(ModuleError {
+                    gid: cm.gid.clone(),
+                    kind: ModuleErrorKind::Panic,
+                });
+                continue;
+            }
+            Ok(ModuleOutcome::BudgetExhausted) => {
+                errors.push(ModuleError {
+                    gid: cm.gid.clone(),
+                    kind: ModuleErrorKind::BudgetExhausted,
+                });
+            }
+            Ok(ModuleOutcome::Complete) => {}
         }
         for f in scratch.mod_out.drain(..) {
             let Some(&(_, vi)) = cm.variants.iter().find(|(id, _)| **id == *f.variant) else {

@@ -44,6 +44,11 @@
       "enum": ["new", "all"],
       "description": "`new` (default): a block applies to new spans only and history findings are shadow-audited. `all`: any span blocks."
     },
+    "count": {
+      "type": "string",
+      "enum": ["new"],
+      "description": "Which spans increment counters: `new` (the only implemented value)."
+    },
     "default_region": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
@@ -96,7 +101,9 @@
         },
         "threshold": {
           "type": "number",
-          "description": "Overrides the definition's threshold."
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Overrides the definition's threshold (0..=1)."
         }
       }
     }

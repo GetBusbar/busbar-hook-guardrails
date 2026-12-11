@@ -17,6 +17,173 @@ use serde_json::Value;
 const MAX_DEPTH: usize = 64;
 /// Maximum compiled NFA bytes per schema regex (`pattern` / `patternProperties`).
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
+/// Maximum recursive validation / equality steps per `Schema::validate` call.
+const MAX_WORK: usize = 10_000;
+/// Maximum pairwise comparisons for `uniqueItems` per `Schema::validate` call.
+const MAX_UNIQUE_PAIRS: usize = 10_000;
+
+/// Returned when validation hits the depth, step, or `uniqueItems` comparison budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BudgetExhausted;
+
+struct WorkBudget {
+    steps: usize,
+    unique_pairs: usize,
+}
+
+impl WorkBudget {
+    fn new() -> Self {
+        Self {
+            steps: MAX_WORK,
+            unique_pairs: MAX_UNIQUE_PAIRS,
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), BudgetExhausted> {
+        if self.steps == 0 {
+            return Err(BudgetExhausted);
+        }
+        self.steps -= 1;
+        Ok(())
+    }
+
+    fn tick_unique_pair(&mut self) -> Result<(), BudgetExhausted> {
+        if self.unique_pairs == 0 {
+            return Err(BudgetExhausted);
+        }
+        self.unique_pairs -= 1;
+        self.tick()
+    }
+}
+
+/// Exact integer or finite floating-point JSON number so 64-bit integers never lose precision via `f64`.
+#[derive(Clone, Copy, Debug)]
+enum SchemaNum {
+    Int(i128),
+    Float(f64),
+}
+
+impl SchemaNum {
+    fn to_f64(self) -> f64 {
+        match self {
+            SchemaNum::Int(i) => i as f64,
+            SchemaNum::Float(f) => f,
+        }
+    }
+}
+
+fn parse_num(n: &serde_json::Number) -> Option<SchemaNum> {
+    if let Some(i) = n.as_i64() {
+        Some(SchemaNum::Int(i128::from(i)))
+    } else if let Some(u) = n.as_u64() {
+        Some(SchemaNum::Int(i128::from(u)))
+    } else {
+        n.as_f64().filter(|f| f.is_finite()).map(SchemaNum::Float)
+    }
+}
+
+fn as_schema_num(v: &Value, kw: &str) -> Result<SchemaNum, String> {
+    v.as_number()
+        .and_then(parse_num)
+        .ok_or_else(|| format!("{kw} must be a finite number"))
+}
+
+/// Exact comparison between two `SchemaNum` values (`i128` vs `i128`, `f64` vs `f64`, or `i128` vs `f64`).
+fn cmp_num(a: SchemaNum, b: SchemaNum) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    // Exact IEEE-754 f64 representations of -2^127 and +2^127.
+    const MIN_I128_F64: f64 = -170141183460469231731687303715884105728.0;
+    const MAX_I128_PLUS1_F64: f64 = 170141183460469231731687303715884105728.0;
+
+    match (a, b) {
+        (SchemaNum::Int(x), SchemaNum::Int(y)) => Some(x.cmp(&y)),
+        (SchemaNum::Float(x), SchemaNum::Float(y)) => x.partial_cmp(&y),
+        (SchemaNum::Int(x), SchemaNum::Float(y)) => {
+            if y.is_nan() {
+                return None;
+            }
+            if y < MIN_I128_F64 {
+                return Some(Ordering::Greater);
+            }
+            if y >= MAX_I128_PLUS1_F64 {
+                return Some(Ordering::Less);
+            }
+            let t = y.trunc();
+            let yi = t as i128;
+            match x.cmp(&yi) {
+                Ordering::Equal => {
+                    if y > t {
+                        Some(Ordering::Less)
+                    } else if y < t {
+                        Some(Ordering::Greater)
+                    } else {
+                        Some(Ordering::Equal)
+                    }
+                }
+                ord => Some(ord),
+            }
+        }
+        (SchemaNum::Float(x), SchemaNum::Int(y)) => {
+            cmp_num(SchemaNum::Int(y), SchemaNum::Float(x)).map(Ordering::reverse)
+        }
+    }
+}
+
+fn is_supported_keyword(k: &str) -> bool {
+    matches!(
+        k,
+        // Implemented assertion & applicator keywords:
+        "$ref"
+            | "type"
+            | "enum"
+            | "const"
+            | "required"
+            | "properties"
+            | "patternProperties"
+            | "additionalProperties"
+            | "minProperties"
+            | "maxProperties"
+            | "propertyNames"
+            | "dependentRequired"
+            | "prefixItems"
+            | "items"
+            | "additionalItems"
+            | "minItems"
+            | "maxItems"
+            | "uniqueItems"
+            | "contains"
+            | "minContains"
+            | "maxContains"
+            | "minLength"
+            | "maxLength"
+            | "pattern"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "multipleOf"
+            | "allOf"
+            | "anyOf"
+            | "oneOf"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            // Non-asserting metadata / annotation / definitions keywords:
+            | "$schema"
+            | "$id"
+            | "$defs"
+            | "definitions"
+            | "title"
+            | "description"
+            | "default"
+            | "examples"
+            | "$comment"
+            | "readOnly"
+            | "writeOnly"
+            | "deprecated"
+    ) || k.starts_with("x-")
+}
 
 /// A compiled JSON Schema.
 pub(crate) struct Schema {
@@ -56,11 +223,11 @@ struct ObjSchema {
     min_length: Option<usize>,
     max_length: Option<usize>,
     pattern: Option<Regex>,
-    minimum: Option<f64>,
-    maximum: Option<f64>,
-    exclusive_minimum: Option<f64>,
-    exclusive_maximum: Option<f64>,
-    multiple_of: Option<f64>,
+    minimum: Option<SchemaNum>,
+    maximum: Option<SchemaNum>,
+    exclusive_minimum: Option<SchemaNum>,
+    exclusive_maximum: Option<SchemaNum>,
+    multiple_of: Option<SchemaNum>,
     all_of: Vec<usize>,
     any_of: Option<Vec<usize>>,
     one_of: Option<Vec<usize>>,
@@ -112,12 +279,6 @@ fn as_usize(v: &Value, kw: &str) -> Result<usize, String> {
         }
     }
     Err(format!("{kw} must be a non-negative integer"))
-}
-
-fn as_finite_f64(v: &Value, kw: &str) -> Result<f64, String> {
-    v.as_f64()
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| format!("{kw} must be a finite number"))
 }
 
 /// Percent-decode a URI fragment segment, then unescape JSON Pointer tokens (`~1` -> `/`, `~0` -> `~`).
@@ -239,6 +400,24 @@ impl<'a> Compiler<'a> {
         match v {
             Value::Bool(b) => Ok(Node::Bool(*b)),
             Value::Object(m) => {
+                for k in m.keys() {
+                    if !is_supported_keyword(k) {
+                        return Err(format!("unsupported JSON Schema keyword {k:?}"));
+                    }
+                }
+                if (m.contains_key("then") || m.contains_key("else")) && !m.contains_key("if") {
+                    return Err("then/else requires if".to_owned());
+                }
+                if (m.contains_key("minContains") || m.contains_key("maxContains"))
+                    && !m.contains_key("contains")
+                {
+                    return Err("minContains/maxContains requires contains".to_owned());
+                }
+                if m.contains_key("additionalItems")
+                    && !matches!(m.get("items"), Some(Value::Array(_)))
+                {
+                    return Err("additionalItems requires array-form items".to_owned());
+                }
                 let mut o = ObjSchema::default();
                 if let Some(r) = m.get("$ref") {
                     let ptr = r
@@ -393,20 +572,24 @@ impl<'a> Compiler<'a> {
                     o.pattern = Some(compile_regex(s)?);
                 }
                 if let Some(n) = m.get("minimum") {
-                    o.minimum = Some(as_finite_f64(n, "minimum")?);
+                    o.minimum = Some(as_schema_num(n, "minimum")?);
                 }
                 if let Some(n) = m.get("maximum") {
-                    o.maximum = Some(as_finite_f64(n, "maximum")?);
+                    o.maximum = Some(as_schema_num(n, "maximum")?);
                 }
                 if let Some(n) = m.get("exclusiveMinimum") {
-                    o.exclusive_minimum = Some(as_finite_f64(n, "exclusiveMinimum")?);
+                    o.exclusive_minimum = Some(as_schema_num(n, "exclusiveMinimum")?);
                 }
                 if let Some(n) = m.get("exclusiveMaximum") {
-                    o.exclusive_maximum = Some(as_finite_f64(n, "exclusiveMaximum")?);
+                    o.exclusive_maximum = Some(as_schema_num(n, "exclusiveMaximum")?);
                 }
                 if let Some(n) = m.get("multipleOf") {
-                    let d = as_finite_f64(n, "multipleOf")?;
-                    if d <= 0.0 {
+                    let d = as_schema_num(n, "multipleOf")?;
+                    let positive = match d {
+                        SchemaNum::Int(i) => i > 0,
+                        SchemaNum::Float(f) => f > 0.0,
+                    };
+                    if !positive {
                         return Err("multipleOf must be strictly positive".to_owned());
                     }
                     o.multiple_of = Some(d);
@@ -477,89 +660,117 @@ impl Schema {
         })
     }
 
-    /// Return true when `instance` satisfies this schema.
-    pub(crate) fn is_valid(&self, instance: &Value) -> bool {
-        self.valid_node(self.root, instance, 0)
+    /// Validate `instance` against this schema within strict depth and work budgets.
+    pub(crate) fn validate(&self, instance: &Value) -> Result<bool, BudgetExhausted> {
+        let mut budget = WorkBudget::new();
+        self.valid_node(self.root, instance, 0, &mut budget)
     }
 
-    fn valid_node(&self, idx: usize, v: &Value, depth: usize) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_valid(&self, instance: &Value) -> bool {
+        self.validate(instance).unwrap_or(false)
+    }
+
+    fn valid_node(
+        &self,
+        idx: usize,
+        v: &Value,
+        depth: usize,
+        budget: &mut WorkBudget,
+    ) -> Result<bool, BudgetExhausted> {
+        budget.tick()?;
         if depth > MAX_DEPTH {
-            return false;
+            return Err(BudgetExhausted);
         }
         match &self.nodes[idx] {
-            Node::Bool(b) => *b,
-            Node::Obj(o) => self.valid_obj(o, v, depth),
+            Node::Bool(b) => Ok(*b),
+            Node::Obj(o) => self.valid_obj(o, v, depth, budget),
         }
     }
 
-    fn valid_obj(&self, o: &ObjSchema, v: &Value, depth: usize) -> bool {
+    fn valid_obj(
+        &self,
+        o: &ObjSchema,
+        v: &Value,
+        depth: usize,
+        budget: &mut WorkBudget,
+    ) -> Result<bool, BudgetExhausted> {
+        use std::cmp::Ordering;
         if let Some(target) = o.ref_target {
-            if !self.valid_node(target, v, depth + 1) {
-                return false;
+            if !self.valid_node(target, v, depth + 1, budget)? {
+                return Ok(false);
             }
         }
         if let Some(mask) = o.types {
             if !matches_type(v, mask) {
-                return false;
+                return Ok(false);
             }
         }
         if let Some(c) = &o.const_val {
-            if !json_eq(v, c) {
-                return false;
+            if !json_eq(v, c, budget)? {
+                return Ok(false);
             }
         }
         if let Some(list) = &o.enum_vals {
-            if !list.iter().any(|e| json_eq(v, e)) {
-                return false;
+            let mut matched = false;
+            for e in list {
+                if json_eq(v, e, budget)? {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Ok(false);
             }
         }
         match v {
             Value::Object(map) => {
                 if let Some(min) = o.min_properties {
                     if map.len() < min {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 if let Some(max) = o.max_properties {
                     if map.len() > max {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 for req in &o.required {
                     if !map.contains_key(req) {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 for (key, reqs) in &o.dependent_required {
                     if map.contains_key(key) && !reqs.iter().all(|r| map.contains_key(r)) {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 for (k, val) in map {
+                    budget.tick()?;
                     if let Some(pn) = o.property_names {
-                        if !self.valid_node(pn, &Value::String(k.clone()), depth + 1) {
-                            return false;
+                        if !self.valid_node(pn, &Value::String(k.clone()), depth + 1, budget)? {
+                            return Ok(false);
                         }
                     }
                     let mut matched = false;
                     if let Some(&sub) = o.properties.get(k) {
                         matched = true;
-                        if !self.valid_node(sub, val, depth + 1) {
-                            return false;
+                        if !self.valid_node(sub, val, depth + 1, budget)? {
+                            return Ok(false);
                         }
                     }
                     for (re, sub) in &o.pattern_properties {
                         if re.is_match(k.as_bytes()) {
                             matched = true;
-                            if !self.valid_node(*sub, val, depth + 1) {
-                                return false;
+                            if !self.valid_node(*sub, val, depth + 1, budget)? {
+                                return Ok(false);
                             }
                         }
                     }
                     if !matched {
                         if let Some(ap) = o.additional_properties {
-                            if !self.valid_node(ap, val, depth + 1) {
-                                return false;
+                            if !self.valid_node(ap, val, depth + 1, budget)? {
+                                return Ok(false);
                             }
                         }
                     }
@@ -568,68 +779,71 @@ impl Schema {
             Value::Array(arr) => {
                 if let Some(min) = o.min_items {
                     if arr.len() < min {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 if let Some(max) = o.max_items {
                     if arr.len() > max {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 if o.unique_items {
                     for i in 0..arr.len() {
                         for j in (i + 1)..arr.len() {
-                            if json_eq(&arr[i], &arr[j]) {
-                                return false;
+                            budget.tick_unique_pair()?;
+                            if json_eq(&arr[i], &arr[j], budget)? {
+                                return Ok(false);
                             }
                         }
                     }
                 }
                 if !o.prefix_items.is_empty() {
                     for (item, &sub) in arr.iter().zip(&o.prefix_items) {
-                        if !self.valid_node(sub, item, depth + 1) {
-                            return false;
+                        if !self.valid_node(sub, item, depth + 1, budget)? {
+                            return Ok(false);
                         }
                     }
                     if let Some(sub) = o.items {
                         for item in arr.iter().skip(o.prefix_items.len()) {
-                            if !self.valid_node(sub, item, depth + 1) {
-                                return false;
+                            if !self.valid_node(sub, item, depth + 1, budget)? {
+                                return Ok(false);
                             }
                         }
                     }
                 } else if let Some(tuple) = &o.tuple_items {
                     for (item, &sub) in arr.iter().zip(tuple) {
-                        if !self.valid_node(sub, item, depth + 1) {
-                            return false;
+                        if !self.valid_node(sub, item, depth + 1, budget)? {
+                            return Ok(false);
                         }
                     }
                     if let Some(ai) = o.additional_items {
                         for item in arr.iter().skip(tuple.len()) {
-                            if !self.valid_node(ai, item, depth + 1) {
-                                return false;
+                            if !self.valid_node(ai, item, depth + 1, budget)? {
+                                return Ok(false);
                             }
                         }
                     }
                 } else if let Some(sub) = o.items {
                     for item in arr {
-                        if !self.valid_node(sub, item, depth + 1) {
-                            return false;
+                        if !self.valid_node(sub, item, depth + 1, budget)? {
+                            return Ok(false);
                         }
                     }
                 }
                 if let Some(c) = o.contains {
-                    let count = arr
-                        .iter()
-                        .filter(|item| self.valid_node(c, item, depth + 1))
-                        .count();
+                    let mut count = 0usize;
+                    for item in arr {
+                        if self.valid_node(c, item, depth + 1, budget)? {
+                            count += 1;
+                        }
+                    }
                     let min_c = o.min_contains.unwrap_or(1);
                     if count < min_c {
-                        return false;
+                        return Ok(false);
                     }
                     if let Some(max_c) = o.max_contains {
                         if count > max_c {
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
@@ -639,97 +853,113 @@ impl Schema {
                     let len = s.chars().count();
                     if let Some(min) = o.min_length {
                         if len < min {
-                            return false;
+                            return Ok(false);
                         }
                     }
                     if let Some(max) = o.max_length {
                         if len > max {
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
                 if let Some(re) = &o.pattern {
                     if !re.is_match(s.as_bytes()) {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
             Value::Number(num) => {
-                let Some(n) = num.as_f64() else {
-                    return false;
+                let Some(n) = parse_num(num) else {
+                    return Ok(false);
                 };
                 if let Some(min) = o.minimum {
-                    if n < min {
-                        return false;
+                    if cmp_num(n, min).is_none_or(|ord| ord == Ordering::Less) {
+                        return Ok(false);
                     }
                 }
                 if let Some(max) = o.maximum {
-                    if n > max {
-                        return false;
+                    if cmp_num(n, max).is_none_or(|ord| ord == Ordering::Greater) {
+                        return Ok(false);
                     }
                 }
                 if let Some(emin) = o.exclusive_minimum {
-                    if n <= emin {
-                        return false;
+                    if cmp_num(n, emin).is_none_or(|ord| ord != Ordering::Greater) {
+                        return Ok(false);
                     }
                 }
                 if let Some(emax) = o.exclusive_maximum {
-                    if n >= emax {
-                        return false;
+                    if cmp_num(n, emax).is_none_or(|ord| ord != Ordering::Less) {
+                        return Ok(false);
                     }
                 }
                 if let Some(d) = o.multiple_of {
-                    let q = n / d;
-                    if !q.is_finite() || (q - q.round()).abs() > 1e-9 * q.abs().max(1.0) {
-                        return false;
+                    match (n, d) {
+                        (SchemaNum::Int(ni), SchemaNum::Int(di)) => {
+                            if ni % di != 0 {
+                                return Ok(false);
+                            }
+                        }
+                        _ => {
+                            let q = n.to_f64() / d.to_f64();
+                            if !q.is_finite() || (q - q.round()).abs() > 1e-9 * q.abs().max(1.0) {
+                                return Ok(false);
+                            }
+                        }
                     }
                 }
             }
             _ => {}
         }
         for &sub in &o.all_of {
-            if !self.valid_node(sub, v, depth + 1) {
-                return false;
+            if !self.valid_node(sub, v, depth + 1, budget)? {
+                return Ok(false);
             }
         }
         if let Some(any) = &o.any_of {
-            if !any.iter().any(|&sub| self.valid_node(sub, v, depth + 1)) {
-                return false;
+            let mut matched = false;
+            for &sub in any {
+                if self.valid_node(sub, v, depth + 1, budget)? {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Ok(false);
             }
         }
         if let Some(one) = &o.one_of {
             let mut hits = 0usize;
             for &sub in one {
-                if self.valid_node(sub, v, depth + 1) {
+                if self.valid_node(sub, v, depth + 1, budget)? {
                     hits += 1;
                     if hits > 1 {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
             if hits != 1 {
-                return false;
+                return Ok(false);
             }
         }
         if let Some(not) = o.not {
-            if self.valid_node(not, v, depth + 1) {
-                return false;
+            if self.valid_node(not, v, depth + 1, budget)? {
+                return Ok(false);
             }
         }
         if let Some(if_s) = o.if_schema {
-            if self.valid_node(if_s, v, depth + 1) {
+            if self.valid_node(if_s, v, depth + 1, budget)? {
                 if let Some(then_s) = o.then_schema {
-                    if !self.valid_node(then_s, v, depth + 1) {
-                        return false;
+                    if !self.valid_node(then_s, v, depth + 1, budget)? {
+                        return Ok(false);
                     }
                 }
             } else if let Some(else_s) = o.else_schema {
-                if !self.valid_node(else_s, v, depth + 1) {
-                    return false;
+                if !self.valid_node(else_s, v, depth + 1, budget)? {
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -755,32 +985,43 @@ fn matches_type(v: &Value, mask: u8) -> bool {
     }
 }
 
-/// JSON Schema equality (RFC 8259 values, treating numerically equal integer and float literals as equal).
-fn json_eq(a: &Value, b: &Value) -> bool {
+/// JSON Schema equality (RFC 8259 values, exact numeric comparison, bounded by `WorkBudget`).
+fn json_eq(a: &Value, b: &Value, budget: &mut WorkBudget) -> Result<bool, BudgetExhausted> {
+    budget.tick()?;
     match (a, b) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::Number(x), Value::Number(y)) => {
-            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
-                xi == yi
-            } else if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
-                xu == yu
-            } else if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
-                xf == yf
-            } else {
-                false
-            }
-        }
+        (Value::Null, Value::Null) => Ok(true),
+        (Value::Bool(x), Value::Bool(y)) => Ok(x == y),
+        (Value::String(x), Value::String(y)) => Ok(x == y),
+        (Value::Number(x), Value::Number(y)) => match (parse_num(x), parse_num(y)) {
+            (Some(nx), Some(ny)) => Ok(cmp_num(nx, ny) == Some(std::cmp::Ordering::Equal)),
+            _ => Ok(false),
+        },
         (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(ai, bi)| json_eq(ai, bi))
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (ai, bi) in x.iter().zip(y) {
+                if !json_eq(ai, bi, budget)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .all(|(k, xv)| y.get(k).is_some_and(|yv| json_eq(xv, yv)))
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, xv) in x {
+                let Some(yv) = y.get(k) else {
+                    return Ok(false);
+                };
+                if !json_eq(xv, yv, budget)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -837,5 +1078,99 @@ mod tests {
         .expect("compile");
         assert!(s.is_valid(&json!({"next": {"next": {}}})));
         assert!(!s.is_valid(&json!({"next": 5})));
+    }
+
+    #[test]
+    fn rejects_unsupported_assertion_keywords_at_compile_time() {
+        for bad in [
+            json!({"type": "object", "dependentSchemas": {"a": {"required": ["b"]}}}),
+            json!({"type": "object", "dependencies": {"a": ["b"]}}),
+            json!({"type": "object", "unevaluatedProperties": false}),
+            json!({"type": "array", "unevaluatedItems": false}),
+            json!({"type": "string", "format": "email"}),
+            json!({"type": "string", "contentMediaType": "application/json"}),
+            json!({"type": "string", "contentEncoding": "base64"}),
+            json!({"$anchor": "x", "type": "string"}),
+            json!({"then": {"type": "string"}}),
+            json!({"minContains": 2}),
+            json!({"type": "array", "items": {"type": "string"}, "additionalItems": false}),
+            json!({"unknownKeyword": true}),
+        ] {
+            assert!(
+                Schema::compile(&bad).is_err(),
+                "expected compile error for {bad}"
+            );
+        }
+        // Known metadata / annotation / x-* keywords compile cleanly alongside implemented assertions.
+        let ok = Schema::compile(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/tool.json",
+            "title": "Tool",
+            "description": "Metadata allowed",
+            "default": {"a": 1, "b": 2},
+            "examples": [{"a": 1, "b": 2}],
+            "$comment": "ok",
+            "readOnly": true,
+            "writeOnly": false,
+            "deprecated": false,
+            "x-busbar-owner": "security",
+            "type": "object",
+            "dependentRequired": {"a": ["b"]}
+        }))
+        .expect("metadata keywords must compile");
+        assert!(ok.is_valid(&json!({"a": 1, "b": 2})));
+        assert!(!ok.is_valid(&json!({"a": 1})));
+    }
+
+    #[test]
+    fn preserves_exact_64bit_integer_comparisons() {
+        // 2^53 = 9007199254740992; 2^53 + 1 = 9007199254740993 collapses to 2^53 in f64!
+        let max =
+            Schema::compile(&json!({"type": "integer", "maximum": 9_007_199_254_740_992_i64}))
+                .expect("compile");
+        assert!(max.is_valid(&json!(9_007_199_254_740_992_i64)));
+        assert!(!max.is_valid(&json!(9_007_199_254_740_993_i64)));
+
+        let min =
+            Schema::compile(&json!({"type": "integer", "minimum": 9_007_199_254_740_993_i64}))
+                .expect("compile");
+        assert!(!min.is_valid(&json!(9_007_199_254_740_992_i64)));
+        assert!(min.is_valid(&json!(9_007_199_254_740_993_i64)));
+
+        let emax = Schema::compile(
+            &json!({"type": "integer", "exclusiveMaximum": 9_007_199_254_740_993_i64}),
+        )
+        .expect("compile");
+        assert!(emax.is_valid(&json!(9_007_199_254_740_992_i64)));
+        assert!(!emax.is_valid(&json!(9_007_199_254_740_993_i64)));
+
+        let mult = Schema::compile(&json!({"type": "integer", "multipleOf": 2})).expect("compile");
+        assert!(mult.is_valid(&json!(9_007_199_254_740_992_i64)));
+        assert!(!mult.is_valid(&json!(9_007_199_254_740_993_i64)));
+
+        let exact_const = Schema::compile(&json!({"const": u64::MAX})).expect("compile");
+        assert!(exact_const.is_valid(&json!(u64::MAX)));
+        assert!(!exact_const.is_valid(&json!(u64::MAX - 1)));
+    }
+
+    #[test]
+    fn enforces_validation_work_budget_and_unique_items_cap() {
+        // Exponentially branching recursive $ref wrapped in `not` must exhaust budget instead of passing.
+        let bomb = Schema::compile(&json!({
+            "not": {
+                "anyOf": [
+                    {"$ref": "#"},
+                    {"$ref": "#"}
+                ]
+            }
+        }))
+        .expect("compile");
+        assert_eq!(bomb.validate(&json!(1)), Err(BudgetExhausted));
+
+        // Large distinct array under uniqueItems hits MAX_UNIQUE_PAIRS (200 * 199 / 2 = 19900 > 10000).
+        let uniq =
+            Schema::compile(&json!({"type": "array", "uniqueItems": true})).expect("compile");
+        let big: Value = Value::Array((0..200).map(Value::from).collect());
+        assert_eq!(uniq.validate(&big), Err(BudgetExhausted));
     }
 }

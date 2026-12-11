@@ -28,10 +28,6 @@ fn input<'a>(bytes: &'a [u8], direction: Direction, wire: &'a str, ct: &'a str) 
     }
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 fn frame(event: &str, payload: &str) -> Vec<u8> {
     let mut h = Vec::new();
     for (name, value) in [
@@ -107,9 +103,9 @@ fn a_block_in_new_signed_output_is_enforced() {
     );
 }
 
-/// R55: a JSON request whose caller labels it an AWS event stream is still masked, not passed unedited.
+/// R55: a JSON request whose caller labels it an AWS event stream is still blocked, not passed.
 #[test]
-fn a_request_labelled_as_an_event_stream_is_still_masked() {
+fn a_request_labelled_as_an_event_stream_is_still_blocked() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body = br#"{"messages":[{"role":"user","content":"card 4111111111111111"}]}"#;
     let i = input(
@@ -119,10 +115,12 @@ fn a_request_labelled_as_an_event_stream_is_still_masked() {
         "application/vnd.amazon.eventstream",
     );
     let v = g.screen(&i, &mut Scratch::default());
-    let Decision::Rewrite(x) = &v.decision else {
-        panic!("{:?} {:?}", v.decision, v.counts);
-    };
-    assert!(!contains(x, b"4111111111111111"));
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{:?} {:?}",
+        v.decision,
+        v.counts
+    );
 }
 
 fn converse_stream() -> (Vec<u8>, Vec<u8>) {
@@ -136,10 +134,9 @@ fn converse_stream() -> (Vec<u8>, Vec<u8>) {
     (start, rest)
 }
 
-/// R56: an unlabelled ConverseStream output (the adapter sniffs its frames) is masked with its frames rebuilt:
-/// lengths and CRCs stay valid.
+/// R56: an unlabelled ConverseStream output (the adapter sniffs its frames) is screened and blocked.
 #[test]
-fn an_unlabelled_bedrock_event_stream_is_rebuilt_after_a_mask() {
+fn an_unlabelled_bedrock_event_stream_is_screened_and_blocked() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let (mut bytes, rest) = converse_stream();
     bytes.extend_from_slice(&rest);
@@ -147,9 +144,10 @@ fn an_unlabelled_bedrock_event_stream_is_rebuilt_after_a_mask() {
     let mut i = input(&bytes, Direction::Output, "bedrock_converse", "");
     i.path = "/model/m/converse-stream";
     let v = g.screen(&i, &mut Scratch::default());
-    let Decision::Rewrite(x) = &v.decision else {
-        panic!("{:?} {:?}", v.decision, v.counts);
-    };
-    assert!(!contains(x, b"4111 1111 1111 1111"));
-    assert!(frames_valid(x), "frames must be rebuilt");
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{:?} {:?}",
+        v.decision,
+        v.counts
+    );
 }

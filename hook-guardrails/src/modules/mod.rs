@@ -96,8 +96,22 @@ impl<'a> CallCx<'a> {
 /// Host-supplied FIPS SHA-256 digester (`busbar_plugin_sdk::host::HostExt::digest_into`).
 pub type Sha256Fn<'a> = &'a dyn Fn(&[u8]) -> Option<[u8; 32]>;
 
+/// Outcome of a module scan or whole-call check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModuleOutcome {
+    /// The module screened the full input within its configured budgets.
+    #[default]
+    Complete,
+    /// The module hit a decode, assembly, or validation budget before screening the entire input.
+    BudgetExhausted,
+}
+
 /// An opened module.
 pub trait ModuleInstance: Send + Sync {
+    /// Whether this module requires whole-unit delivery (`prior_tail.is_empty() && is_final`) in `dir`.
+    fn requires_whole(&self, _dir: Direction) -> bool {
+        false
+    }
     /// Scan one stream's text.
     fn scan(&self, _text: &[u8], _cx: &ScanCx<'_>, _out: &mut Vec<ModFinding>) {}
     /// Scan one stream's text with an optional host SHA-256 digester and whether the span came from a
@@ -112,6 +126,18 @@ pub trait ModuleInstance: Send + Sync {
     ) {
         self.scan(text, cx, out);
     }
+    /// Scan one stream's text, returning whether screening completed within budgets.
+    fn scan_with_host_checked(
+        &self,
+        text: &[u8],
+        cx: &ScanCx<'_>,
+        sha256: Option<Sha256Fn<'_>>,
+        from_structured_tool: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        self.scan_with_host(text, cx, sha256, from_structured_tool, out);
+        ModuleOutcome::Complete
+    }
     /// Whole-call checks (size, parameter limits). Findings use `0..0`.
     fn check_call(&self, _cx: &CallCx<'_>, _out: &mut Vec<ModFinding>) {}
     /// Whole-call checks with an optional host SHA-256 digester.
@@ -122,6 +148,17 @@ pub trait ModuleInstance: Send + Sync {
         out: &mut Vec<ModFinding>,
     ) {
         self.check_call(cx, out);
+    }
+    /// Whole-call checks with an optional host SHA-256 digester, returning whether screening completed
+    /// within budgets.
+    fn check_call_with_sha256_checked(
+        &self,
+        cx: &CallCx<'_>,
+        sha256: Option<Sha256Fn<'_>>,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        self.check_call_with_sha256(cx, sha256, out);
+        ModuleOutcome::Complete
     }
 }
 
@@ -243,7 +280,8 @@ mod generated {
     #[cfg(test)]
     use super::value_end;
     use super::{
-        json_fail, CallCx, Inert, JsonFail, ModFinding, ModuleInstance, OpenCx, ScanCx, Sha256Fn,
+        json_fail, CallCx, Inert, JsonFail, ModFinding, ModuleInstance, ModuleOutcome, OpenCx,
+        ScanCx, Sha256Fn,
     };
     include!(concat!(env!("OUT_DIR"), "/modules_gen.rs"));
 }

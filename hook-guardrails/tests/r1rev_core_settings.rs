@@ -60,18 +60,15 @@ fn action_by_kind_opts_in_a_kind_the_definition_does_not_list() {
     assert_eq!(v.decision, Decision::Abstain, "{:?}", v.counts);
 
     let on = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action_by_kind": {"tool_args": "mask"}}}}"#,
+        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action_by_kind": {"tool_args": "block"}}}}"#,
     )
     .expect("open");
     let v = on.screen(&i, &mut Scratch::default());
     match &v.decision {
-        Decision::Rewrite(out) => {
-            let out = String::from_utf8_lossy(out);
-            assert!(!out.contains("4111 1111 1111 1111"), "{out}");
-        }
-        d => panic!("expected a rewrite, got {d:?}"),
+        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.payment-card"),
+        d => panic!("expected a block, got {d:?}"),
     }
-    assert!(has(&v, Metric::Masked), "{:?}", v.counts);
+    assert!(has(&v, Metric::Blocked), "{:?}", v.counts);
 }
 
 /// g1 review: GUARDRAILS §6 documents `count: new`, which is what the engine does; it is accepted. Values and

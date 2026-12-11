@@ -96,8 +96,8 @@ pub(crate) enum Answer {
     Abstain(Vec<Count>),
     /// Refuse the call with operator text (audited; exposed only under `expose_message`).
     Reject(String, Vec<Count>),
-    /// Fail closed: core applies the binding's `on_error`.
-    Fail(&'static str),
+    /// Fail closed: core applies the binding's `on_error` (propagating failure telemetry counts).
+    Fail(&'static str, Vec<Count>),
 }
 
 /// Pure decision function: screens `call` at `point` in detect + block / shadow-audit mode.
@@ -118,7 +118,18 @@ pub(crate) fn decide(
     };
     let Some(content) = call.content else {
         return match role {
-            Role::Gate => Answer::Fail(NO_CONTENT),
+            Role::Gate => {
+                let counts = if call.resend {
+                    Vec::new()
+                } else {
+                    vec![Count {
+                        metric: Metric::Unscreened(Unscreened::ModuleError),
+                        guardrail: None,
+                        direction,
+                    }]
+                };
+                Answer::Fail(NO_CONTENT, counts)
+            }
             Role::Tap => Answer::Abstain(Vec::new()),
         };
     };
@@ -159,10 +170,20 @@ pub(crate) fn decide(
         Decision::Fail(FailReason::Grant) | Decision::Rewrite(_) => {
             Answer::Reject(REDACT_DISABLED.to_owned(), counts)
         }
-        Decision::Fail(FailReason::Module(_)) => Answer::Fail("guardrails: a module failed"),
-        Decision::Fail(FailReason::Deadline) => Answer::Fail("guardrails: the deadline passed"),
+        Decision::Fail(FailReason::Module(_)) => {
+            Answer::Fail("guardrails: a module failed", counts)
+        }
+        Decision::Fail(FailReason::BudgetExhausted(_)) => {
+            Answer::Fail("guardrails: a module budget was exhausted", counts)
+        }
+        Decision::Fail(FailReason::NeedsWhole(_)) => {
+            Answer::Fail("guardrails: rule requires whole delivery", counts)
+        }
+        Decision::Fail(FailReason::Deadline) => {
+            Answer::Fail("guardrails: the deadline passed", counts)
+        }
         Decision::Fail(FailReason::Malformed) => {
-            Answer::Fail("guardrails: the content is not the format stated")
+            Answer::Fail("guardrails: the content is not the format stated", counts)
         }
     }
 }
@@ -194,6 +215,7 @@ fn unscreened_label(u: Unscreened) -> &'static str {
         Unscreened::UnknownFormat => "unknown_format",
         Unscreened::Deadline => "deadline",
         Unscreened::ModuleError => "module_error",
+        Unscreened::BudgetExhausted => "budget_exhausted",
         Unscreened::NeedsWhole => "needs_whole",
         Unscreened::ShortTail => "short_tail",
         Unscreened::SplitUnmasked => "split_unmasked",
@@ -247,7 +269,7 @@ impl Plugin for GuardrailsHook {
         } else {
             settings
         };
-        match Guardrails::open_block_only(settings) {
+        match Guardrails::open(settings) {
             Ok(g) => Ok(GuardrailsHook { g }),
             Err(e) => Err(Fail::refused_because(refused::R_CONFIG, e)),
         }
@@ -335,7 +357,10 @@ impl Hook for GuardrailsHook {
                 out.reject(None, &message)?;
                 emit_counts(out, &counts);
             }
-            Answer::Fail(why) => return Err(Fail::failed_because(failed::F_INTERNAL, why)),
+            Answer::Fail(why, counts) => {
+                emit_counts(out, &counts);
+                return Err(Fail::failed_because(failed::F_INTERNAL, why));
+            }
         }
         Ok(())
     }

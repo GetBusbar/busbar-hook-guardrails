@@ -27,15 +27,8 @@ fn input<'a>(bytes: &'a [u8], dir: Direction, role: Role, fmt: &'a str, ct: &'a 
     }
 }
 
-fn rewrite(d: Decision) -> String {
-    match d {
-        Decision::Rewrite(b) => String::from_utf8(b).expect("utf8"),
-        other => panic!("expected rewrite, got {other:?}"),
-    }
-}
-
 #[test]
-fn openai_request_card_is_partially_masked() {
+fn openai_request_card_is_blocked_in_160() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body =
         br#"{"model":"m","messages":[{"role":"user","content":"card 4111 1111 1111 1111"}]}"#;
@@ -49,11 +42,11 @@ fn openai_request_card_is_partially_masked() {
         ),
         &mut Scratch::default(),
     );
-    assert_eq!(
-        rewrite(v.decision),
-        r#"{"model":"m","messages":[{"role":"user","content":"card **** **** **** 1111"}]}"#
-    );
-    assert!(v.counts.iter().any(|c| c.metric == Metric::Masked));
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"
+    ));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
 }
 
 #[test]
@@ -74,7 +67,7 @@ fn clean_request_abstains() {
 }
 
 #[test]
-fn sse_value_split_across_events_is_masked_in_each_event() {
+fn sse_value_split_across_events_is_blocked_in_160() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"card 4111 1111\"}}]}\n\n",
@@ -91,14 +84,10 @@ fn sse_value_split_across_events_is_masked_in_each_event() {
         ),
         &mut Scratch::default(),
     );
-    assert_eq!(
-        rewrite(v.decision),
-        concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"card **** ****\"}}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" **** 1111 ok\"}}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-        )
-    );
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"
+    ));
 }
 
 #[test]
@@ -178,7 +167,7 @@ fn tap_does_not_count_an_enforce_mode_finding() {
 }
 
 #[test]
-fn block_in_history_masks_block_in_new_turn_refuses() {
+fn block_in_history_shadow_audits_block_in_new_turn_refuses() {
     let g = Guardrails::open(
         br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
     )
@@ -194,10 +183,9 @@ fn block_in_history_masks_block_in_new_turn_refuses() {
         ),
         &mut Scratch::default(),
     );
-    assert_eq!(
-        rewrite(v.decision),
-        r#"{"messages":[{"role":"user","content":"************1111"},{"role":"assistant","content":"ok"},{"role":"user","content":"thanks"}]}"#
-    );
+    assert_eq!(v.decision, Decision::Abstain);
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Detected));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Logged));
     let new = br#"{"messages":[{"role":"assistant","content":"ok"},{"role":"user","content":"4111111111111111"}]}"#;
     let v = g.screen(
         &input(
@@ -236,7 +224,7 @@ fn logprobs_request_is_refused_when_configured() {
 }
 
 #[test]
-fn ro_grant_fails_closed_when_a_mask_is_needed() {
+fn ro_grant_blocks_cleanly_without_needing_rw() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body = br#"{"messages":[{"role":"user","content":"4111111111111111"}]}"#;
     let mut i = input(
@@ -248,7 +236,10 @@ fn ro_grant_fails_closed_when_a_mask_is_needed() {
     );
     i.grant = Grant::Ro;
     let v = g.screen(&i, &mut Scratch::default());
-    assert!(matches!(v.decision, Decision::Fail(_)));
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(_))
+    ));
 }
 
 #[test]
@@ -274,7 +265,7 @@ fn unknown_text_format_fails_closed_for_gates_only() {
 }
 
 #[test]
-fn anthropic_thinking_is_signed_and_never_edited() {
+fn anthropic_thinking_is_signed_and_blocked_without_editing() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body = br#"{"content":[{"type":"thinking","thinking":"card 4111111111111111","signature":"abc"},{"type":"text","text":"done"}]}"#;
     let v = g.screen(
@@ -287,9 +278,9 @@ fn anthropic_thinking_is_signed_and_never_edited() {
         ),
         &mut Scratch::default(),
     );
-    assert_eq!(v.decision, Decision::Abstain);
-    assert!(v
-        .counts
-        .iter()
-        .any(|c| c.metric == Metric::Unscreened(busbar_hook_guardrails::Unscreened::Signed)));
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(_))
+    ));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
 }

@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use serde_json::Value;
 
-use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx};
+use super::{
+    json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, ModuleOutcome, OpenCx, Sha256Fn,
+};
 use crate::framing::{first_frame, Framing};
 use crate::schema::Schema;
 use crate::types::Direction;
@@ -31,6 +33,8 @@ pub const NAME: &str = "content_tool_args_schema";
 const MAX_TOOLS: usize = 256;
 const MAX_DEPTH: usize = 64;
 const MAX_CALLS: usize = 1024;
+const MAX_ASSEMBLED_CALLS: usize = 1024;
+const MAX_ASSEMBLED_BYTES: usize = 1024 * 1024;
 
 struct Instance {
     tools: HashMap<String, Schema>,
@@ -140,10 +144,13 @@ fn is_start_event(v: &Value) -> bool {
 }
 
 /// Reassembles streamed tool-call names and argument fragments across SSE / AWS event-stream events so
-/// streamed LLM tool calls cannot bypass `content.tool-args-schema`.
+/// streamed LLM tool calls cannot bypass `content.tool-args-schema`. Bounded in both accumulated call
+/// entries (`MAX_ASSEMBLED_CALLS`) and total accumulated bytes (`MAX_ASSEMBLED_BYTES`).
 #[derive(Default)]
 struct StreamAssembler {
     calls: BTreeMap<(u8, u32, u32), AssembledCall>,
+    total_bytes: usize,
+    exhausted: bool,
 }
 
 #[derive(Default)]
@@ -156,6 +163,74 @@ struct AssembledCall {
 }
 
 impl StreamAssembler {
+    fn entry_mut(&mut self, key: (u8, u32, u32)) -> Option<&mut AssembledCall> {
+        if !self.calls.contains_key(&key) && self.calls.len() >= MAX_ASSEMBLED_CALLS {
+            self.exhausted = true;
+            return None;
+        }
+        Some(self.calls.entry(key).or_default())
+    }
+
+    fn append_name(&mut self, key: (u8, u32, u32), s: &str) {
+        if self.total_bytes.saturating_add(s.len()) > MAX_ASSEMBLED_BYTES {
+            self.exhausted = true;
+            return;
+        }
+        if let Some(entry) = self.entry_mut(key) {
+            entry.name.push_str(s);
+            self.total_bytes += s.len();
+        }
+    }
+
+    fn set_name(&mut self, key: (u8, u32, u32), s: &str) {
+        let existing_len = self.calls.get(&key).map_or(0, |e| e.name.len());
+        let next_total = self
+            .total_bytes
+            .saturating_sub(existing_len)
+            .saturating_add(s.len());
+        if next_total > MAX_ASSEMBLED_BYTES {
+            self.exhausted = true;
+            return;
+        }
+        if let Some(entry) = self.entry_mut(key) {
+            s.clone_into(&mut entry.name);
+            self.total_bytes = next_total;
+        }
+    }
+
+    fn append_args(&mut self, key: (u8, u32, u32), s: &str) {
+        if s.is_empty() {
+            let _ = self.entry_mut(key);
+            return;
+        }
+        if self.total_bytes.saturating_add(s.len()) > MAX_ASSEMBLED_BYTES {
+            self.exhausted = true;
+            return;
+        }
+        if let Some(entry) = self.entry_mut(key) {
+            entry.has_args = true;
+            entry.args.push_str(s);
+            self.total_bytes += s.len();
+        }
+    }
+
+    fn set_args(&mut self, key: (u8, u32, u32), s: &str) {
+        let existing_len = self.calls.get(&key).map_or(0, |e| e.args.len());
+        let next_total = self
+            .total_bytes
+            .saturating_sub(existing_len)
+            .saturating_add(s.len());
+        if next_total > MAX_ASSEMBLED_BYTES {
+            self.exhausted = true;
+            return;
+        }
+        if let Some(entry) = self.entry_mut(key) {
+            s.clone_into(&mut entry.args);
+            entry.has_args = !s.is_empty();
+            self.total_bytes = next_total;
+        }
+    }
+
     /// Observe one streamed output event. Returns `true` when this event is a streamed tool-call delta/control
     /// event fully handled by the assembler (so `walk` should not double-judge it).
     fn observe(&mut self, v: &Value) -> bool {
@@ -186,42 +261,35 @@ impl StreamAssembler {
                                 .and_then(Value::as_u64)
                                 .and_then(|n| u32::try_from(n).ok())
                                 .unwrap_or(tpos as u32);
-                            let entry = self.calls.entry((0, ci, ti)).or_default();
+                            let key = (0, ci, ti);
+                            let _ = self.entry_mut(key);
                             if let Some(f) = call_obj.get("function").and_then(Value::as_object) {
                                 if let Some(n) = f.get("name").and_then(Value::as_str) {
-                                    entry.name.push_str(n);
+                                    self.append_name(key, n);
                                 }
                                 if let Some(a) = f.get("arguments").and_then(Value::as_str) {
-                                    if !a.is_empty() {
-                                        entry.has_args = true;
-                                        entry.args.push_str(a);
-                                    }
+                                    self.append_args(key, a);
                                 }
                             }
                             if let Some(c) = call_obj.get("custom").and_then(Value::as_object) {
                                 if let Some(n) = c.get("name").and_then(Value::as_str) {
-                                    entry.name.push_str(n);
+                                    self.append_name(key, n);
                                 }
                                 if let Some(a) = c.get("input").and_then(Value::as_str) {
-                                    if !a.is_empty() {
-                                        entry.has_args = true;
-                                        entry.args.push_str(a);
-                                    }
+                                    self.append_args(key, a);
                                 }
                             }
                         }
                     }
                     if let Some(f) = delta.get("function_call").and_then(Value::as_object) {
                         handled = true;
-                        let entry = self.calls.entry((0, ci, u32::MAX)).or_default();
+                        let key = (0, ci, u32::MAX);
+                        let _ = self.entry_mut(key);
                         if let Some(n) = f.get("name").and_then(Value::as_str) {
-                            entry.name.push_str(n);
+                            self.append_name(key, n);
                         }
                         if let Some(a) = f.get("arguments").and_then(Value::as_str) {
-                            if !a.is_empty() {
-                                entry.has_args = true;
-                                entry.args.push_str(a);
-                            }
+                            self.append_args(key, a);
                         }
                     }
                 }
@@ -254,9 +322,10 @@ impl StreamAssembler {
                                 .and_then(Value::as_u64)
                                 .and_then(|n| u32::try_from(n).ok())
                                 .unwrap_or(0);
-                            let entry = self.calls.entry((1, idx, 0)).or_default();
+                            let key = (1, idx, 0);
+                            let _ = self.entry_mut(key);
                             if let Some(n) = cb.get("name").and_then(Value::as_str) {
-                                n.clone_into(&mut entry.name);
+                                self.set_name(key, n);
                             }
                             return true;
                         }
@@ -271,11 +340,7 @@ impl StreamAssembler {
                                 .and_then(|n| u32::try_from(n).ok())
                                 .unwrap_or(0);
                             if let Some(p) = d.get("partial_json").and_then(Value::as_str) {
-                                let entry = self.calls.entry((1, idx, 0)).or_default();
-                                if !p.is_empty() {
-                                    entry.has_args = true;
-                                    entry.args.push_str(p);
-                                }
+                                self.append_args((1, idx, 0), p);
                             }
                             return true;
                         }
@@ -304,19 +369,17 @@ impl StreamAssembler {
                                 .and_then(Value::as_u64)
                                 .and_then(|n| u32::try_from(n).ok())
                                 .unwrap_or(0);
-                            let entry = self.calls.entry((2, idx, 0)).or_default();
+                            let key = (2, idx, 0);
+                            let _ = self.entry_mut(key);
                             if let Some(n) = item.get("name").and_then(Value::as_str) {
-                                n.clone_into(&mut entry.name);
+                                self.set_name(key, n);
                             }
                             if let Some(a) = item
                                 .get("arguments")
                                 .or_else(|| item.get("input"))
                                 .and_then(Value::as_str)
                             {
-                                if !a.is_empty() {
-                                    entry.has_args = true;
-                                    entry.args.push_str(a);
-                                }
+                                self.append_args(key, a);
                             }
                             return true;
                         }
@@ -329,11 +392,7 @@ impl StreamAssembler {
                         .and_then(|n| u32::try_from(n).ok())
                         .unwrap_or(0);
                     if let Some(d) = m.get("delta").and_then(Value::as_str) {
-                        let entry = self.calls.entry((2, idx, 0)).or_default();
-                        if !d.is_empty() {
-                            entry.has_args = true;
-                            entry.args.push_str(d);
-                        }
+                        self.append_args((2, idx, 0), d);
                     }
                     return true;
                 }
@@ -343,12 +402,13 @@ impl StreamAssembler {
                         .and_then(Value::as_u64)
                         .and_then(|n| u32::try_from(n).ok())
                         .unwrap_or(0);
-                    let entry = self.calls.entry((2, idx, 0)).or_default();
+                    let key = (2, idx, 0);
                     if let Some(a) = m.get("arguments").and_then(Value::as_str) {
-                        a.clone_into(&mut entry.args);
-                        entry.has_args = !a.is_empty();
+                        self.set_args(key, a);
                     }
-                    entry.complete = true;
+                    if let Some(entry) = self.entry_mut(key) {
+                        entry.complete = true;
+                    }
                     return true;
                 }
                 "response.output_item.done" => {
@@ -383,9 +443,10 @@ impl StreamAssembler {
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0);
-            let entry = self.calls.entry((3, idx, 0)).or_default();
+            let key = (3, idx, 0);
+            let _ = self.entry_mut(key);
             if let Some(n) = tu.get("name").and_then(Value::as_str) {
-                n.clone_into(&mut entry.name);
+                self.set_name(key, n);
             }
             return true;
         }
@@ -405,11 +466,7 @@ impl StreamAssembler {
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0);
             if let Some(inp) = tu.get("input").and_then(Value::as_str) {
-                let entry = self.calls.entry((3, idx, 0)).or_default();
-                if !inp.is_empty() {
-                    entry.has_args = true;
-                    entry.args.push_str(inp);
-                }
+                self.append_args((3, idx, 0), inp);
             }
             return true;
         }
@@ -437,24 +494,36 @@ impl StreamAssembler {
         false
     }
 
-    fn finish(self, inst: &Instance, out: &mut Vec<ModFinding>) {
+    fn finish(self, inst: &Instance, out: &mut Vec<ModFinding>, exhausted: &mut bool) {
+        if self.exhausted {
+            *exhausted = true;
+        }
         for call in self.calls.into_values() {
             if out.len() >= MAX_CALLS {
+                *exhausted = true;
                 return;
             }
-            if call.already_judged || call.name.is_empty() {
+            if call.already_judged {
+                continue;
+            }
+            if call.name.is_empty() {
+                // Argument deltas or completion arrived without a tool name (e.g. missing start event):
+                // never silently pass an unverified call.
+                if call.has_args || call.complete {
+                    out.push(finding("args-invalid"));
+                }
                 continue;
             }
             if call.complete {
                 let arg_val = Value::String(call.args);
-                inst.judge(&call.name, Some(&arg_val), false, out);
+                inst.judge(&call.name, Some(&arg_val), false, out, exhausted);
             } else {
                 let arg_val = if call.has_args {
                     Some(Value::String(call.args))
                 } else {
                     None
                 };
-                inst.judge(&call.name, arg_val.as_ref(), true, out);
+                inst.judge(&call.name, arg_val.as_ref(), true, out, exhausted);
             }
         }
     }
@@ -464,7 +533,14 @@ impl Instance {
     /// Check one call. `args` is the raw arguments value (a JSON string, a value, or absent). `partial`: the
     /// call is a streamed start event or delta, so arguments that are absent, empty or not yet complete JSON
     /// are a placeholder or a fragment, not the call's arguments, and are not judged (the name still is).
-    fn judge(&self, name: &str, args: Option<&Value>, partial: bool, out: &mut Vec<ModFinding>) {
+    fn judge(
+        &self,
+        name: &str,
+        args: Option<&Value>,
+        partial: bool,
+        out: &mut Vec<ModFinding>,
+        exhausted: &mut bool,
+    ) {
         let Some(validator) = self.tools.get(name) else {
             if self.block_unknown {
                 out.push(finding("unknown-tool"));
@@ -497,10 +573,14 @@ impl Instance {
             }
             Some(v) => Some(v),
         };
-        // Arguments that are not JSON are invalid.
-        let ok = value.is_some_and(|v| validator.is_valid(v));
-        if !ok {
-            out.push(finding("args-invalid"));
+        // Arguments that are not JSON are invalid; schema work-budget exhaustion is surfaced explicitly.
+        match value {
+            None => out.push(finding("args-invalid")),
+            Some(v) => match validator.validate(v) {
+                Ok(true) => {}
+                Ok(false) => out.push(finding("args-invalid")),
+                Err(_) => *exhausted = true,
+            },
         }
     }
 
@@ -512,8 +592,10 @@ impl Instance {
         depth: usize,
         partial: bool,
         out: &mut Vec<ModFinding>,
+        exhausted: &mut bool,
     ) {
         if out.len() >= MAX_CALLS {
+            *exhausted = true;
             return;
         }
         if depth > MAX_DEPTH {
@@ -523,7 +605,7 @@ impl Instance {
         match v {
             Value::Array(a) => {
                 for x in a {
-                    self.walk(x, dir, depth + 1, partial, out);
+                    self.walk(x, dir, depth + 1, partial, out, exhausted);
                 }
             }
             Value::Object(m) => {
@@ -531,7 +613,7 @@ impl Instance {
                     if m.get("method").and_then(|x| x.as_str()) == Some("tools/call") {
                         if let Some(p) = m.get("params").and_then(|x| x.as_object()) {
                             if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
-                                self.judge(name, p.get("arguments"), partial, out);
+                                self.judge(name, p.get("arguments"), partial, out, exhausted);
                                 return;
                             }
                         }
@@ -541,14 +623,14 @@ impl Instance {
                     if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
                         if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
                             if f.contains_key("arguments") {
-                                self.judge(name, f.get("arguments"), partial, out);
+                                self.judge(name, f.get("arguments"), partial, out, exhausted);
                                 return;
                             }
                         }
                     }
                     if let Some(c) = m.get("custom").and_then(|x| x.as_object()) {
                         if let Some(name) = c.get("name").and_then(|x| x.as_str()) {
-                            self.judge(name, c.get("input"), partial, out);
+                            self.judge(name, c.get("input"), partial, out, exhausted);
                             return;
                         }
                     }
@@ -560,11 +642,11 @@ impl Instance {
                             | Some("server_tool_use")
                             | Some("mcp_tool_use")
                             | Some("custom_tool_call") => {
-                                self.judge(name, m.get("input"), partial, out);
+                                self.judge(name, m.get("input"), partial, out, exhausted);
                                 return;
                             }
                             Some("function_call") | Some("mcp_call") => {
-                                self.judge(name, m.get("arguments"), partial, out);
+                                self.judge(name, m.get("arguments"), partial, out, exhausted);
                                 return;
                             }
                             _ => {}
@@ -578,6 +660,7 @@ impl Instance {
                                     f.get("args").or_else(|| f.get("arguments")),
                                     partial,
                                     out,
+                                    exhausted,
                                 );
                                 return;
                             }
@@ -586,7 +669,7 @@ impl Instance {
                     // Bedrock Converse `toolUse {toolUseId, name, input}`.
                     if let Some(f) = m.get("toolUse").and_then(|x| x.as_object()) {
                         if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                            self.judge(name, f.get("input"), partial, out);
+                            self.judge(name, f.get("input"), partial, out, exhausted);
                             return;
                         }
                     }
@@ -596,7 +679,7 @@ impl Instance {
                     // the call before its input arrives): at send the body is the caller's, so nothing in it
                     // relaxes the check.
                     let streamed = dir == Direction::Output && (k == "delta" || k == "start");
-                    self.walk(x, dir, depth + 1, partial || streamed, out);
+                    self.walk(x, dir, depth + 1, partial || streamed, out, exhausted);
                 }
             }
             _ => {}
@@ -610,15 +693,22 @@ impl Instance {
         dir: Direction,
         asm: &mut StreamAssembler,
         out: &mut Vec<ModFinding>,
+        exhausted: &mut bool,
     ) {
         if dir == Direction::Output && asm.observe(v) {
             return;
         }
-        self.event(v, dir, out);
+        self.event(v, dir, out, exhausted);
     }
 
     /// Walk one parsed document or streamed event.
-    fn event(&self, v: &Value, dir: Direction, out: &mut Vec<ModFinding>) {
+    fn event(
+        &self,
+        v: &Value,
+        dir: Direction,
+        out: &mut Vec<ModFinding>,
+        exhausted: &mut bool,
+    ) {
         // Start events are a model-stream shape; at send a caller could add a `type` member to relax the check.
         self.walk(
             v,
@@ -626,6 +716,7 @@ impl Instance {
             0,
             dir == Direction::Output && is_start_event(v),
             out,
+            exhausted,
         );
     }
 }
@@ -658,7 +749,27 @@ fn event_stream_payloads(b: &[u8], from: usize) -> Vec<&[u8]> {
 }
 
 impl ModuleInstance for Instance {
+    fn requires_whole(&self, _dir: Direction) -> bool {
+        true
+    }
+
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
+        let _ = self.check_call_checked(cx, out);
+    }
+
+    fn check_call_with_sha256_checked(
+        &self,
+        cx: &CallCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        self.check_call_checked(cx, out)
+    }
+}
+
+impl Instance {
+    fn check_call_checked(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) -> ModuleOutcome {
+        let mut exhausted = false;
         let ct = cx.content_type.trim().to_ascii_lowercase();
         if cx.framing == Framing::EventStream {
             // Binary frames: each payload is one JSON event (ConverseStream, or InvokeModel base64 `bytes`).
@@ -666,19 +777,23 @@ impl ModuleInstance for Instance {
             for payload in event_stream_payloads(cx.bytes, cx.prefix_len) {
                 match serde_json::from_slice::<Value>(payload) {
                     Ok(v) => {
-                        self.event_streamed(&v, cx.direction, &mut asm, out);
+                        self.event_streamed(&v, cx.direction, &mut asm, out, &mut exhausted);
                         if let Some(d) = v
                             .get("bytes")
                             .and_then(Value::as_str)
                             .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok())
                         {
                             match serde_json::from_slice::<Value>(&d) {
-                                Ok(inner) => {
-                                    self.event_streamed(&inner, cx.direction, &mut asm, out)
-                                }
+                                Ok(inner) => self.event_streamed(
+                                    &inner,
+                                    cx.direction,
+                                    &mut asm,
+                                    out,
+                                    &mut exhausted,
+                                ),
                                 Err(e) if json_fail(&e, &d, true, true) == JsonFail::Unread => {
                                     out.push(finding("args-invalid"));
-                                    return;
+                                    return ModuleOutcome::Complete;
                                 }
                                 Err(_) => {}
                             }
@@ -688,16 +803,25 @@ impl ModuleInstance for Instance {
                     // inside cannot be checked, so the gate does not pass it.
                     Err(e) if json_fail(&e, payload, true, true) == JsonFail::Unread => {
                         out.push(finding("args-invalid"));
-                        return;
+                        return ModuleOutcome::Complete;
                     }
                     Err(_) => {}
                 }
                 if out.len() >= MAX_CALLS {
-                    return;
+                    exhausted = true;
+                    return if out.is_empty() {
+                        ModuleOutcome::BudgetExhausted
+                    } else {
+                        ModuleOutcome::Complete
+                    };
                 }
             }
-            asm.finish(self, out);
-            return;
+            asm.finish(self, out, &mut exhausted);
+            return if exhausted && out.is_empty() {
+                ModuleOutcome::BudgetExhausted
+            } else {
+                ModuleOutcome::Complete
+            };
         }
         if cx.framing == Framing::JsonArray {
             let mut i = cx
@@ -713,8 +837,12 @@ impl ModuleInstance for Instance {
                 {
                     i += 1;
                 }
-                if i >= cx.bytes.len() || cx.bytes[i] == b']' || out.len() >= MAX_CALLS {
-                    return;
+                if i >= cx.bytes.len() || cx.bytes[i] == b']' {
+                    break;
+                }
+                if out.len() >= MAX_CALLS {
+                    exhausted = true;
+                    break;
                 }
                 let rest = &cx.bytes[i..];
                 let mut it = serde_json::Deserializer::from_slice(rest).into_iter::<Value>();
@@ -722,18 +850,23 @@ impl ModuleInstance for Instance {
                     Some(Ok(v)) => {
                         i += it.byte_offset();
                         if i > cx.prefix_len {
-                            self.event(&v, cx.direction, out);
+                            self.event(&v, cx.direction, out, &mut exhausted);
                         }
                     }
                     Some(Err(e)) => {
                         if json_fail(&e, rest, false, true) == JsonFail::Unread {
                             out.push(finding("args-invalid"));
                         }
-                        return;
+                        break;
                     }
-                    None => return,
+                    None => break,
                 }
             }
+            return if exhausted && out.is_empty() {
+                ModuleOutcome::BudgetExhausted
+            } else {
+                ModuleOutcome::Complete
+            };
         }
         // A `text/*` body that fails to parse is text, whatever it starts with; SSE `data:` lines are JSON events.
         let strict = !ct.starts_with("text/") || ct.starts_with("text/event-stream");
@@ -744,15 +877,19 @@ impl ModuleInstance for Instance {
         if cx.prefix_len == 0 {
             match serde_json::from_slice::<Value>(body) {
                 Ok(v) => {
-                    self.event(&v, cx.direction, out);
-                    return;
+                    self.event(&v, cx.direction, out, &mut exhausted);
+                    return if exhausted && out.is_empty() {
+                        ModuleOutcome::BudgetExhausted
+                    } else {
+                        ModuleOutcome::Complete
+                    };
                 }
                 // Too deeply nested to read, or refused by serde_json but read by a lenient receiver (a lone
                 // surrogate, `NaN`, a raw control character): a call inside cannot be checked, so the gate does
                 // not pass it.
                 Err(e) if json_fail(&e, body, true, strict) == JsonFail::Unread => {
                     out.push(finding("args-invalid"));
-                    return;
+                    return ModuleOutcome::Complete;
                 }
                 Err(_) => {}
             }
@@ -762,8 +899,12 @@ impl ModuleInstance for Instance {
         // lines end in LF, CRLF or a bare CR (WHATWG SSE, as `adapters::sse_events` reads them).
         let base = cx.bytes.len() - body.len();
         if cx.framing == Framing::Sse {
-            self.check_sse(cx, body, base, strict, out);
-            return;
+            self.check_sse(cx, body, base, strict, out, &mut exhausted);
+            return if exhausted && out.is_empty() {
+                ModuleOutcome::BudgetExhausted
+            } else {
+                ModuleOutcome::Complete
+            };
         }
         let mut asm = StreamAssembler::default();
         let mut at = base;
@@ -779,7 +920,7 @@ impl ModuleInstance for Instance {
                 continue;
             }
             match serde_json::from_slice::<Value>(line) {
-                Ok(v) => self.event_streamed(&v, cx.direction, &mut asm, out),
+                Ok(v) => self.event_streamed(&v, cx.direction, &mut asm, out, &mut exhausted),
                 Err(e) if json_fail(&e, line, true, strict) == JsonFail::Unread => {
                     out.push(finding("args-invalid"));
                     break;
@@ -787,14 +928,18 @@ impl ModuleInstance for Instance {
                 Err(_) => {}
             }
             if out.len() >= MAX_CALLS {
+                exhausted = true;
                 break;
             }
         }
-        asm.finish(self, out);
+        asm.finish(self, out, &mut exhausted);
+        if exhausted && out.is_empty() {
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
+        }
     }
-}
 
-impl Instance {
     /// An SSE body: each event's `data:` lines are joined with LF into one JSON document (WHATWG SSE, as
     /// `adapters::sse_events` reads them). Lines end in LF, CRLF or a bare CR; a blank line, or the end of the
     /// body, ends an event. An event whose last line ends within the released context was read with an earlier
@@ -806,6 +951,7 @@ impl Instance {
         base: usize,
         strict: bool,
         out: &mut Vec<ModFinding>,
+        exhausted: &mut bool,
     ) {
         let mut asm = StreamAssembler::default();
         let mut data: Vec<u8> = Vec::new();
@@ -832,7 +978,9 @@ impl Instance {
             if at_end || line.is_empty() {
                 if has_data && ev_end > cx.prefix_len && data.trim_ascii() != b"[DONE]" {
                     match serde_json::from_slice::<Value>(&data) {
-                        Ok(v) => self.event_streamed(&v, cx.direction, &mut asm, out),
+                        Ok(v) => {
+                            self.event_streamed(&v, cx.direction, &mut asm, out, exhausted);
+                        }
                         Err(e) if json_fail(&e, &data, true, strict) == JsonFail::Unread => {
                             out.push(finding("args-invalid"));
                             return;
@@ -840,13 +988,14 @@ impl Instance {
                         Err(_) => {}
                     }
                     if out.len() >= MAX_CALLS {
+                        *exhausted = true;
                         return;
                     }
                 }
                 data.clear();
                 has_data = false;
                 if at_end {
-                    asm.finish(self, out);
+                    asm.finish(self, out, exhausted);
                     return;
                 }
             } else if let Some(v) = line
@@ -1371,5 +1520,77 @@ mod tests {
             anth_ok.as_bytes()
         )
         .is_empty());
+    }
+
+    #[test]
+    fn nameless_argument_deltas_fail_closed_and_assembler_bounds_surface_exhaustion() {
+        let m = inst(params("allow")).unwrap();
+        assert!(m.requires_whole(Direction::Output));
+        assert!(!inst(Value::Null).unwrap().requires_whole(Direction::Output));
+
+        // Nameless argument delta without a prior start event is never silently ignored.
+        let orphan = concat!(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":5}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+        );
+        assert_eq!(
+            run_typed(
+                &*m,
+                Direction::Output,
+                "text/event-stream",
+                orphan.as_bytes()
+            ),
+            ["args-invalid"]
+        );
+
+        // Exceeding MAX_ASSEMBLED_CALLS surfaces BudgetExhausted.
+        let mut many = String::new();
+        for idx in 0..=MAX_ASSEMBLED_CALLS {
+            many.push_str(&format!(
+                "data: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t{idx}\",\"name\":\"get_weather\",\"input\":{{}}}}}}\n\n"
+            ));
+        }
+        let parsed = Parsed::default();
+        let cx = CallCx {
+            bytes: many.as_bytes(),
+            prefix_len: 0,
+            direction: Direction::Output,
+            path: "/v1/messages",
+            content_type: "text/event-stream",
+            parsed: &parsed,
+            is_final: true,
+            framing: Framing::Sse,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            m.check_call_with_sha256_checked(&cx, None, &mut out),
+            ModuleOutcome::BudgetExhausted
+        );
+
+        // Exceeding MAX_ASSEMBLED_BYTES surfaces BudgetExhausted.
+        let chunk = "a".repeat(64 * 1024);
+        let mut big = String::from(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t0\",\"name\":\"get_weather\",\"input\":{}}}\n\n",
+        );
+        for _ in 0..20 {
+            big.push_str(&format!(
+                "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{chunk}\"}}}}\n\n"
+            ));
+        }
+        let cx_big = CallCx {
+            bytes: big.as_bytes(),
+            prefix_len: 0,
+            direction: Direction::Output,
+            path: "/v1/messages",
+            content_type: "text/event-stream",
+            parsed: &parsed,
+            is_final: true,
+            framing: Framing::Sse,
+        };
+        let mut out_big = Vec::new();
+        assert_eq!(
+            m.check_call_with_sha256_checked(&cx_big, None, &mut out_big),
+            ModuleOutcome::BudgetExhausted
+        );
     }
 }

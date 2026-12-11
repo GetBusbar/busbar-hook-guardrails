@@ -4,7 +4,7 @@
 //! Codeaudit round 1, group g1: engine counting, deferral, degraded edits and settings validation.
 
 use busbar_hook_guardrails::{
-    Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
+    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
@@ -48,16 +48,18 @@ fn tap_counts_a_whole_call_finding_as_would_block() {
 }
 
 #[test]
-fn history_findings_are_masked_but_not_counted() {
+fn history_findings_are_shadow_audited_under_block_scope_new() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body = br#"{"messages":[{"role":"user","content":"card 4111111111111111"},{"role":"assistant","content":"ok"},{"role":"user","content":"thanks"}]}"#;
     let v = g.screen(
         &input(body, Direction::Send, Role::Gate, "application/json"),
         &mut Scratch::default(),
     );
-    assert!(matches!(v.decision, Decision::Rewrite(_)));
+    assert_eq!(v.decision, Decision::Abstain);
     assert!(!has(&v, Metric::Masked), "{:?}", v.counts);
-    assert!(!has(&v, Metric::Detected), "{:?}", v.counts);
+    assert!(!has(&v, Metric::Blocked), "{:?}", v.counts);
+    assert!(has(&v, Metric::Detected), "{:?}", v.counts);
+    assert!(has(&v, Metric::Logged), "{:?}", v.counts);
     // A tap carries the card only in monitor mode (R7), and counts no history finding either.
     let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let v = g.screen(
@@ -95,7 +97,7 @@ fn tap_counts_a_value_ending_at_the_prior_tail_boundary() {
 }
 
 #[test]
-fn gate_masks_an_open_stream_match_that_is_released_now() {
+fn gate_blocks_an_open_stream_match_that_is_released_now() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let e1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"card 4111 1111 1111 1111\"}}]}\n\n";
     let e2 = "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"hello world, hello world\"}}]}\n\n";
@@ -110,17 +112,16 @@ fn gate_masks_an_open_stream_match_that_is_released_now() {
     // The card's event is released by this call; only part of the second event is held back.
     i.release_len = Some(e1.len() + 4);
     let v = g.screen(&i, &mut Scratch::default());
-    let mut want = String::from(
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"card **** **** **** 1111\"}}]}\n\n",
-    );
-    want.push_str(e2);
-    assert_eq!(v.decision, Decision::Rewrite(want.into_bytes()));
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"
+    ));
 }
 
 #[test]
-fn degraded_window_never_cuts_a_json_escape() {
+fn degraded_window_blocks_secret_without_json_splice() {
     let g = Guardrails::open(
-        br#"{"rules": {"secrets.db-uri/keyvalue": {"mode": "enforce", "action": "mask"}}}"#,
+        br#"{"rules": {"secrets.db-uri/keyvalue": {"mode": "enforce", "action": "block"}}}"#,
     )
     .expect("open");
     let mut i = input(
@@ -131,13 +132,16 @@ fn degraded_window_never_cuts_a_json_escape() {
     );
     i.prior_tail = br#"{"choices":[{"message":{"content":""#;
     let v = g.screen(&i, &mut Scratch::default());
-    assert_eq!(v.decision, Decision::Fail(FailReason::Malformed));
+    assert!(matches!(
+        v.decision,
+        Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "secrets.db-uri"
+    ));
 }
 
 #[test]
 fn unedited_finding_in_the_holdback_is_counted_once_by_the_window_that_releases_it() {
     let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "mask", "action_by_kind": {"reasoning": "log"}}}}"#,
+        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block", "action_by_kind": {"reasoning": "log"}}}}"#,
     )
     .expect("open");
     let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"card 4111 1111 1111 1111 ok\"}}]}\n\n";
@@ -208,7 +212,7 @@ fn glob_threshold_override_applies() {
         &mut Scratch::default(),
     );
     assert!(
-        matches!(v.decision, Decision::Rewrite(_)),
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
         "{:?}",
         v.decision
     );

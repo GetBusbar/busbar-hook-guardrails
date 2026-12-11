@@ -167,3 +167,137 @@ fn unrelated_route_stage_abstains_cleanly() {
     let ans = decide(&g, Point::ROUTE, &call, None, &mut Scratch::default());
     assert!(matches!(ans, Answer::Abstain(counts) if counts.is_empty()));
 }
+
+#[test]
+fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
+    // 1. Deadline failure carries Unscreened::Deadline.
+    let g = open(BLOCK_CARD);
+    let mut call = send_call("openai", OPENAI_CHAT_CARD);
+    call.deadline_ms = Some(0);
+    match decide(&g, Point::ROUTE, &call, None, &mut Scratch::default()) {
+        Answer::Fail(_, counts) => {
+            assert!(
+                counts
+                    .iter()
+                    .any(|c| c.metric == Metric::Unscreened(Unscreened::Deadline)),
+                "expected Deadline count, got {counts:?}"
+            );
+        }
+        other => panic!("expected Fail(Deadline), got {other:?}"),
+    }
+
+    // 2. Malformed JSON failure carries Unscreened::UnknownFormat.
+    let bad_json = send_call("openai", b"{not valid json");
+    match decide(&g, Point::ROUTE, &bad_json, None, &mut Scratch::default()) {
+        Answer::Fail(_, counts) => {
+            assert!(
+                counts
+                    .iter()
+                    .any(|c| c.metric == Metric::Unscreened(Unscreened::UnknownFormat)),
+                "expected UnknownFormat count, got {counts:?}"
+            );
+        }
+        other => panic!("expected Fail(Malformed), got {other:?}"),
+    }
+
+    // 3. Missing content at a gate carries Unscreened::ModuleError.
+    let mut no_content = send_call("openai", OPENAI_CHAT_CLEAN);
+    no_content.content = None;
+    match decide(&g, Point::ROUTE, &no_content, None, &mut Scratch::default()) {
+        Answer::Fail(_, counts) => {
+            assert!(
+                counts
+                    .iter()
+                    .any(|c| c.metric == Metric::Unscreened(Unscreened::ModuleError)),
+                "expected ModuleError count, got {counts:?}"
+            );
+        }
+        other => panic!("expected Fail(NO_CONTENT), got {other:?}"),
+    }
+
+    // 4. Signed reject under `signed_finding: block` carries Metric::Blocked AND Unscreened::Signed.
+    let g_signed = open(
+        br#"{"signed_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
+    );
+    let thinking = br#"{"content":[{"type":"thinking","thinking":"card 4111 1111 1111 1111","signature":"abc"},{"type":"text","text":"done"}]}"#;
+    let mut signed_call = output_call("anthropic", thinking);
+    signed_call.path = Some("/v1/messages");
+    match decide(
+        &g_signed,
+        Point::ROUTE,
+        &signed_call,
+        None,
+        &mut Scratch::default(),
+    ) {
+        Answer::Reject(_, counts) => {
+            assert!(
+                counts.iter().any(|c| c.metric == Metric::Blocked),
+                "expected Blocked count on signed reject: {counts:?}"
+            );
+            assert!(
+                counts
+                    .iter()
+                    .any(|c| c.metric == Metric::Unscreened(Unscreened::Signed)),
+                "expected Signed count on signed reject: {counts:?}"
+            );
+        }
+        other => panic!("expected Reject(Signed), got {other:?}"),
+    }
+
+    // 5. Split reject under `split_finding: block` carries Metric::Blocked AND Unscreened::SplitUnmasked.
+    let g_split = open(
+        br#"{"split_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
+    );
+    let mut split_call = output_call("text", b" 1111 1111 thanks");
+    split_call.content_type = Some("text/plain");
+    split_call.prior_tail = b"hello card 4111 1111";
+    match decide(
+        &g_split,
+        Point::ROUTE,
+        &split_call,
+        None,
+        &mut Scratch::default(),
+    ) {
+        Answer::Reject(_, counts) => {
+            assert!(
+                counts.iter().any(|c| c.metric == Metric::Blocked),
+                "expected Blocked count on split reject: {counts:?}"
+            );
+            assert!(
+                counts
+                    .iter()
+                    .any(|c| c.metric == Metric::Unscreened(Unscreened::SplitUnmasked)),
+                "expected SplitUnmasked count on split reject: {counts:?}"
+            );
+        }
+        other => panic!("expected Reject(Split), got {other:?}"),
+    }
+
+    // 6. Windowed call with active `content.tool-args-schema` fails closed with Unscreened::NeedsWhole.
+    let g_tools = open(
+        br#"{"rules": {"content.tool-args-schema": {"mode": "enforce"}}, "params": {"content.tool-args-schema": {"tools": {"get_weather": {"type": "object", "required": ["city"]}}}}}"#,
+    );
+    let mut windowed = output_call(
+        "openai",
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":5}\"}}]}}]}\n\n",
+    );
+    windowed.content_type = Some("text/event-stream");
+    windowed.is_final = false;
+    match decide(
+        &g_tools,
+        Point::ROUTE,
+        &windowed,
+        None,
+        &mut Scratch::default(),
+    ) {
+        Answer::Fail(_, counts) => {
+            assert!(
+                counts
+                    .iter()
+                    .any(|c| c.metric == Metric::Unscreened(Unscreened::NeedsWhole)),
+                "expected NeedsWhole count, got {counts:?}"
+            );
+        }
+        other => panic!("expected Fail(NeedsWhole), got {other:?}"),
+    }
+}

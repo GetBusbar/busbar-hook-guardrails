@@ -33,6 +33,30 @@ fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
         .map(|v| v.as_str().expect("action string"))
         .collect();
     assert_eq!(actions, vec!["off", "log", "alert", "block"]);
+    assert_eq!(
+        schema["properties"]["count"]["enum"],
+        serde_json::json!(["new"])
+    );
+    assert_eq!(
+        schema["$defs"]["rule"]["properties"]["threshold"]["minimum"],
+        0
+    );
+    assert_eq!(
+        schema["$defs"]["rule"]["properties"]["threshold"]["maximum"],
+        1
+    );
+    assert!(Guardrails::open(
+        br#"{"count":"new","rules":{"pii.payment-card":{"mode":"enforce","action":"block","threshold":0.5}}}"#
+    )
+    .is_ok());
+    assert!(Guardrails::open(
+        br#"{"rules":{"pii.payment-card":{"mode":"enforce","action":"mask"}}}"#
+    )
+    .is_err());
+    assert!(Guardrails::open(
+        br#"{"rules":{"injection.hidden-text":{"mode":"enforce","action":"strip"}}}"#
+    )
+    .is_err());
     assert!(Guardrails::open_block_only(
         br#"{"rules":{"pii.payment-card":{"mode":"enforce","action":"block"}}}"#
     )

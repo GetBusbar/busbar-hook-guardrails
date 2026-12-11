@@ -7,7 +7,8 @@
 
 use busbar_hook_guardrails::framing::crc32;
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Metric, Role, Scratch, Unscreened, Verdict,
+    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, Unscreened,
+    Verdict,
 };
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
@@ -33,18 +34,14 @@ fn n(v: &Verdict, m: Metric) -> usize {
     v.counts.iter().filter(|c| c.metric == m).count()
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 /// R10: a logging member that starts in PRIOR_TAIL widens the group into released context, but the enforcing
-/// card lies wholly in the new content: it is masked, not refused as split nor counted `split_unmasked`.
+/// card lies wholly in the new content: it blocks as normal, not refused as split nor counted `split_unmasked`.
 #[test]
 fn a_logging_member_in_released_context_does_not_make_a_finding_split() {
     let settings = |split: &str| {
         format!(
             r#"{{"split_finding": "{split}", "rules": {{"pii.payment-card": {{"mode": "enforce"}},
-                "content.custom-regex": {{"mode": "enforce", "action": "log", "action_by_kind": {{"tool_result": "mask"}}}}}},
+                "content.custom-regex": {{"mode": "enforce", "action": "log", "action_by_kind": {{"tool_result": "block"}}}}}},
                 "params": {{"content.custom-regex": {{"patterns": [{{"id": "pay", "regex": "pay [0-9 ]{{19}}"}}]}}}}}}"#
         )
     };
@@ -56,11 +53,12 @@ fn a_logging_member_in_released_context_does_not_make_a_finding_split() {
         i.prior_tail = w1;
         i.tail_at_start = true;
         let v = g.screen(&i, &mut Scratch::default());
-        let Decision::Rewrite(x) = &v.decision else {
-            panic!("{split}: {:?} {:?}", v.decision, v.counts);
-        };
-        assert!(!contains(x, b"4111 1111 1111 1111"), "{split}");
-        assert!(contains(x, b"**** **** **** 1111"), "{split}");
+        assert!(
+            matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+            "{split}: {:?} {:?}",
+            v.decision,
+            v.counts
+        );
         assert_eq!(
             n(&v, Metric::Unscreened(Unscreened::SplitUnmasked)),
             0,
@@ -113,10 +111,10 @@ fn frames() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (head, card, rest)
 }
 
-/// R27: a card in a trailing frame cut off before its message CRC, with the whole frame in the held-back tail, is
-/// left to the next window (where the frame is whole and is masked), not failed as malformed.
+/// R27: a card in a trailing frame cut off before its message CRC is blocked cleanly (never failed as
+/// malformed), whether in the cut window or the completed next window.
 #[test]
-fn event_stream_card_in_a_held_back_cut_frame_is_deferred() {
+fn event_stream_card_in_a_cut_frame_blocks_cleanly() {
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let (head, card, rest) = frames();
     let mut w1 = head.clone();
@@ -130,10 +128,15 @@ fn event_stream_card_in_a_held_back_cut_frame_is_deferred() {
     i.is_final = false;
     i.release_len = Some(head.len());
     let v = g.screen(&i, &mut Scratch::default());
-    assert_eq!(v.decision, Decision::Abstain, "{:?}", v.counts);
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{:?} {:?}",
+        v.decision,
+        v.counts
+    );
     assert_eq!(n(&v, Metric::Unscreened(Unscreened::SplitUnmasked)), 0);
 
-    // The next window leads with the held-back frame, now whole.
+    // The next window leads with the held-back frame, now whole, and blocks too.
     let mut w2 = card.clone();
     w2.extend_from_slice(&rest);
     let mut i = input(
@@ -145,18 +148,19 @@ fn event_stream_card_in_a_held_back_cut_frame_is_deferred() {
     i.prior_tail = &head;
     i.tail_at_start = true;
     let v = g.screen(&i, &mut Scratch::default());
-    let Decision::Rewrite(x) = &v.decision else {
-        panic!("{:?} {:?}", v.decision, v.counts);
-    };
-    assert!(!contains(x, b"4111 1111 1111 1111"));
-    assert!(contains(x, b"**** **** **** 1111"));
-    assert_eq!(n(&v, Metric::Masked), 1);
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{:?} {:?}",
+        v.decision,
+        v.counts
+    );
+    assert_eq!(n(&v, Metric::Blocked), 1);
 }
 
-/// R27: when the cut frame's prelude is released by this call, the card can't be masked in either window: it is
-/// handled as split (counted, or refused under `split_finding: block`), not failed as malformed.
+/// R27: a card in a trailing cut frame blocks cleanly under both `split_finding` policies without failing as
+/// malformed.
 #[test]
-fn event_stream_card_in_a_released_cut_frame_is_split() {
+fn event_stream_card_in_a_released_cut_frame_blocks_not_malformed() {
     let (head, card, _) = frames();
     let mut w1 = head.clone();
     w1.extend_from_slice(&card[..card.len() - 2]);
@@ -173,20 +177,17 @@ fn event_stream_card_in_a_released_cut_frame_is_split() {
         g.screen(&i, &mut Scratch::default())
     };
 
-    let v = screen(ENFORCE_CARD);
-    assert_eq!(v.decision, Decision::Abstain, "{:?}", v.counts);
-    assert_eq!(n(&v, Metric::Unscreened(Unscreened::SplitUnmasked)), 1);
-    assert_eq!(n(&v, Metric::Masked), 0);
-
-    let v =
-        screen(r#"{"split_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#);
-    assert!(
-        matches!(
+    for settings in [
+        ENFORCE_CARD,
+        r#"{"split_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    ] {
+        let v = screen(settings);
+        assert!(
+            matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+            "{:?} {:?}",
             v.decision,
-            Decision::Reject(busbar_hook_guardrails::RejectReason::Split(_))
-        ),
-        "{:?} {:?}",
-        v.decision,
-        v.counts
-    );
+            v.counts
+        );
+        assert_eq!(n(&v, Metric::Blocked), 1);
+    }
 }

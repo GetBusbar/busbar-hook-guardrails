@@ -5,7 +5,7 @@
 
 use busbar_hook_guardrails::adapters::{openai_responses::ADAPTER, Adapter, Cx, Parsed};
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Role, Scratch, SpanKind,
+    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
 };
 
 fn parse(buf: &[u8], direction: Direction, content_type: &str) -> Parsed {
@@ -258,10 +258,8 @@ fn request_card_is_masked_end_to_end() {
         &mut Scratch::default(),
     );
     match v.decision {
-        Decision::Rewrite(b) => assert_eq!(
-            String::from_utf8(b).expect("utf8"),
-            r#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"card **** **** **** 1111"}]}]}"#
-        ),
-        other => panic!("expected rewrite, got {other:?}"),
+        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.payment-card"),
+        other => panic!("expected block, got {other:?}"),
     }
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
 }

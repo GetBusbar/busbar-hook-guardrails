@@ -4,7 +4,7 @@
 //! Packs carry the guardrails their documentation names (GUARDRAILS §8).
 
 use busbar_hook_guardrails::{
-    registry, Decision, Direction, Grant, Guardrails, Input, Role, Scratch,
+    registry, Decision, Direction, Grant, Guardrails, Input, RejectReason, Role, Scratch,
 };
 
 #[test]
@@ -29,11 +29,8 @@ fn health_identifiers_masks_a_bare_ssn_next_to_its_label() {
         &mut Scratch::default(),
     );
     match v.decision {
-        Decision::Rewrite(b) => {
-            let out = String::from_utf8(b).expect("utf8");
-            assert!(!out.contains("123456789"), "SSN left in {out}");
-        }
-        other => panic!("expected a rewrite, got {other:?}"),
+        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.us-ssn"),
+        other => panic!("expected a block, got {other:?}"),
     }
 }
 
