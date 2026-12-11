@@ -42,7 +42,7 @@ cases:
     expect:
       - { variant: script-url, match: "javascript:%" }
   - name: javascript url with a backslash escape first
-    text: '[x](javascript:alert(1))'
+    text: '[x](javascript:\alert(1))'
     kind: assistant
     direction: output
     expect:
