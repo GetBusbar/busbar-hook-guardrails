@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
     index_num, is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value,
-    walk_one, Adapter, Cx, ParseError, Parsed,
+    walk_one, walk_sse_event, Adapter, Cx, ParseError, Parsed,
 };
 use crate::json::{self, index_at, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -61,7 +61,7 @@ impl Adapter for Gemini {
                 match buf.get(i) {
                     Some(&b'[') => parse_array(buf, i + 1, cx, out),
                     // A JSON-array stream resynced at an element boundary (GUARDRAILS §11a O22).
-                    Some(&b',') => parse_array(buf, i, cx, out),
+                    Some(&b',') if cx.continued => parse_array(buf, i, cx, out),
                     _ => parse_response(buf, out),
                 }
             }
@@ -612,7 +612,9 @@ fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> &'r [u8] {
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Request);
-    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))?;
+    if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))? {
+        out.truncated = true;
+    }
     w.finish();
     let is_model = |m: u32| matches!(role_of(&w.roles, m), b"model" | b"assistant");
     let last_model = w
@@ -663,7 +665,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Chunk);
-    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))?;
+    if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))? {
+        out.truncated = true;
+    }
     w.finish();
     let mut signed_cands: Vec<u32> = w
         .parts
@@ -843,7 +847,7 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         let mut w = Walk::new(buf, Mode::Chunk);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is read
         // as far as it goes; a malformed one can't be screened, so the body fails.
-        walk_one(&buf[..ev.data_end], ev.data_start, &mut w)
+        walk_sse_event(buf, &ev, &mut w, out)
             .map_err(|_| ParseError::Malformed("gemini stream event"))?;
         if w.bad_index {
             return Err(ParseError::Malformed("gemini stream event"));
@@ -866,7 +870,7 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
 /// no separator left in the prefix, fails the parse.
 fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let resynced = buf.get(from) == Some(&b',');
-    let (streams, opaque) = (out.streams.len(), out.opaque_parts);
+    let (streams, opaque, truncated) = (out.streams.len(), out.opaque_parts, out.truncated);
     let mut start = from;
     for _ in 0..RESYNC_TRIES {
         let mut j = Joined::default();
@@ -886,6 +890,7 @@ fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result
                 };
                 out.streams.truncate(streams);
                 out.opaque_parts = opaque;
+                out.truncated = truncated;
                 start = n;
             }
         }
@@ -928,11 +933,23 @@ fn parse_elements(
     j: &mut Joined,
 ) -> Result<(), usize> {
     let mut i = from;
-    loop {
-        while i < buf.len() && matches!(buf[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
-            i += 1;
-        }
+    let mut saw_element = false;
+    // A resynced stream starts on the `,` separating the prior element from the first element we parse:
+    // consume that single separator and require an object after it (never `,` or `]`).
+    if buf.get(i) == Some(&b',') {
+        i = skip_ws(buf, i + 1);
         if i >= buf.len() {
+            out.truncated = true;
+            return Ok(());
+        }
+        if buf[i] != b'{' {
+            return Err(i);
+        }
+    }
+    loop {
+        i = skip_ws(buf, i);
+        if i >= buf.len() {
+            out.truncated = true;
             break;
         }
         if buf[i] == b']' {
@@ -943,8 +960,18 @@ fn parse_elements(
             }
             break;
         }
+        if saw_element {
+            if buf[i] != b',' {
+                return Err(i);
+            }
+            i = skip_ws(buf, i + 1);
+            if i >= buf.len() {
+                out.truncated = true;
+                break;
+            }
+        }
         if buf[i] != b'{' {
-            // Not an element we can read: the elements after it would go unscreened.
+            // Not an element we can read (including leading, duplicate, or trailing commas): fail closed.
             return Err(i);
         }
         let mut w = Walk::new(buf, Mode::Chunk);
@@ -957,9 +984,11 @@ fn parse_elements(
             Ok(End::Complete(end)) => {
                 w.finish();
                 j.chunk(out, buf, &w);
+                saw_element = true;
                 i = end;
             }
             Ok(End::Truncated) => {
+                out.truncated = true;
                 w.finish();
                 j.chunk(out, buf, &w);
                 break;

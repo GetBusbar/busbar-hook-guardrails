@@ -117,20 +117,18 @@ pub(crate) fn decide(
         _ => return Answer::Abstain(Vec::new()),
     };
     let Some(content) = call.content else {
+        let counts = if call.resend {
+            Vec::new()
+        } else {
+            vec![Count {
+                metric: Metric::Unscreened(Unscreened::ModuleError),
+                guardrail: None,
+                direction,
+            }]
+        };
         return match role {
-            Role::Gate => {
-                let counts = if call.resend {
-                    Vec::new()
-                } else {
-                    vec![Count {
-                        metric: Metric::Unscreened(Unscreened::ModuleError),
-                        guardrail: None,
-                        direction,
-                    }]
-                };
-                Answer::Fail(NO_CONTENT, counts)
-            }
-            Role::Tap => Answer::Abstain(Vec::new()),
+            Role::Gate => Answer::Fail(NO_CONTENT, counts),
+            Role::Tap => Answer::Abstain(counts),
         };
     };
     let wire_format = call.wire_format.or(call.content_type).unwrap_or_default();
@@ -148,7 +146,9 @@ pub(crate) fn decide(
         content_type,
         path: call.path.unwrap_or_default(),
         prior_tail: call.prior_tail,
-        tail_at_start: call.prior_tail.is_empty(),
+        // Hook ABI revision 2 carries PRIOR_TAIL bytes without a tail-at-start signal, so any non-empty tail
+        // must conservatively resync rather than assume it begins at byte 0 of the unit.
+        tail_at_start: false,
         release_len: call.release_len,
         is_final: call.is_final,
         deadline,

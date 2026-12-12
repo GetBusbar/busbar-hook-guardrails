@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, Adapter, Cx,
-    Joiner, ParseError, Parsed,
+    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, walk_sse_event,
+    Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -136,7 +136,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         logprobs: false,
         opaque: 0,
     };
-    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat request"))?;
+    if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat request"))? {
+        out.truncated = true;
+    }
     let last_assistant = v
         .roles
         .iter()
@@ -374,7 +376,9 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         duplicate_content: false,
         opaque: 0,
     };
-    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))?;
+    if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))? {
+        out.truncated = true;
+    }
     if v.duplicate_content {
         return Err(ParseError::Malformed("openai_chat duplicate content"));
     }
@@ -645,10 +649,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         };
         // Walk within the full buffer so offsets are absolute. An event that is not JSON (or carries several
         // `data:` lines, or a second document after the first) can't be screened: fail rather than pass it.
-        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err()
-            || v.bad_index
-            || v.duplicate_content
-        {
+        if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index || v.duplicate_content {
             return Err(ParseError::Malformed("openai_chat stream event"));
         }
         // A truncated event never closed its choice.

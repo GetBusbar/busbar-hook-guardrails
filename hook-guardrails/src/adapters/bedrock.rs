@@ -75,6 +75,9 @@ impl Adapter for Bedrock {
             return parse_event_stream(buf, cx, out);
         }
         let top = sniff(buf)?;
+        if top.truncated {
+            out.truncated = true;
+        }
         match cx.direction {
             Direction::Send => {
                 // The path decides Converse; an Anthropic body is one whose blocks all carry a `type` (a
@@ -130,6 +133,8 @@ struct Top {
     untyped_block: bool,
     /// The content block being walked, and whether it has a `type` key so far.
     block: Option<bool>,
+    /// Whether the sniffed JSON body was cut off before completion.
+    truncated: bool,
 }
 
 /// A request content block: `messages[i].content[j]`.
@@ -203,7 +208,7 @@ impl<'a> Visitor<'a> for Top {
 
 fn sniff(buf: &[u8]) -> Result<Top, ParseError> {
     let mut t = Top::default();
-    walk_one(buf, 0, &mut t).map_err(|_| ParseError::Malformed("bedrock body"))?;
+    t.truncated = walk_one(buf, 0, &mut t).map_err(|_| ParseError::Malformed("bedrock body"))?;
     if t.block == Some(false) {
         // Truncated inside a block that had no `type` yet.
         t.untyped_block = true;
@@ -449,7 +454,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         doc: None,
         opaque: 0,
     };
-    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("bedrock converse body"))?;
+    if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("bedrock converse body"))? {
+        out.truncated = true;
+    }
     if let Some(d) = v.doc.take() {
         // Truncated inside a document.
         v.docs.push(d);
@@ -678,11 +685,12 @@ fn is_event_stream(buf: &[u8], cx: &Cx<'_>) -> bool {
 /// resyncing: skipping a byte at or past it would pass the window's own bytes unscreened (the rest of a message
 /// whose start is lost, or a first message that doesn't parse), so the body fails instead, as a short tail does
 /// for SSE (GUARDRAILS §11a O22). A buffer that starts at the unit's first byte passes `keep = 0`.
-fn frames(buf: &[u8], keep: usize) -> Result<Vec<Frame<'_>>, ParseError> {
+fn frames(buf: &[u8], keep: usize) -> Result<(Vec<Frame<'_>>, bool), ParseError> {
     let mut out = Vec::new();
     let mut work = work_bound(buf);
     let mut i = 0usize;
     let mut need_sync = true;
+    let mut truncated_tail = false;
     while i < buf.len() {
         let f = if need_sync {
             synced_at(buf, i, &mut work)
@@ -707,6 +715,7 @@ fn frames(buf: &[u8], keep: usize) -> Result<Vec<Frame<'_>>, ParseError> {
                         "bedrock event stream: no message boundary before the window's own bytes",
                     ));
                     }
+                    truncated_tail = true;
                     break; // a cut-off prelude (or trailing bytes too short to be one)
                 }
                 if !need_sync {
@@ -723,7 +732,7 @@ fn frames(buf: &[u8], keep: usize) -> Result<Vec<Frame<'_>>, ParseError> {
             }
         }
     }
-    Ok(out)
+    Ok((out, truncated_tail))
 }
 
 /// Event names a payload may be wrapped in (`{"contentBlockDelta": {...}}`) instead of carried in a header.
@@ -862,9 +871,15 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
     let is_final = cx.is_final;
     // A buffer that starts at the unit's first byte must start on a message.
     let keep = if cx.continued { cx.prefix_len } else { 0 };
-    let frames = frames(buf, keep)?;
+    let (frames, truncated_tail) = frames(buf, keep)?;
+    if truncated_tail {
+        out.truncated = true;
+    }
     let mut joiner = Joiner::default();
     for f in frames {
+        if f.end > buf.len() {
+            out.truncated = true;
+        }
         if f.message_type.is_some_and(|m| m != b"event") {
             continue; // exception / error messages
         }
@@ -873,10 +888,16 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
             continue;
         }
         let mut v = StreamEv::default();
-        // A frame cut off at the end of the buffer walks as truncated; a payload that is not JSON can't be
-        // screened, so the body fails.
-        if walk_one(&buf[..pe], ps, &mut v).is_err() || v.bad_index {
-            return Err(ParseError::Malformed("bedrock stream event"));
+        // A frame cut off at the end of the buffer walks as truncated; a complete frame whose JSON payload is
+        // truncated, or any payload that is not JSON, can't be screened, so the body fails.
+        match walk_one(&buf[..pe], ps, &mut v) {
+            Ok(false) if !v.bad_index => {}
+            Ok(true) if !v.bad_index && f.end > buf.len() => {
+                out.truncated = true;
+            }
+            _ => {
+                return Err(ParseError::Malformed("bedrock stream event"));
+            }
         }
         out.opaque_parts += v.opaque;
         let idx = v.index;

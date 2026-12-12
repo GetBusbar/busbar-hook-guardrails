@@ -262,3 +262,97 @@ fn unsupported_json_schema_keywords_are_rejected_at_open() {
     )
     .is_err());
 }
+
+#[test]
+fn final_truncated_json_fails_closed_at_gate_and_counts_at_tap() {
+    let g_gate = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
+        .expect("open gate");
+    let g_tap = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#)
+        .expect("open tap");
+    let body = br#"{"messages":[{"role":"user","content":"truncated"#;
+    let mut input = Input {
+        bytes: body,
+        direction: Direction::Send,
+        role: Role::Gate,
+        grant: Grant::Ro,
+        wire_format: "openai_chat",
+        content_type: "application/json",
+        path: "/v1/chat/completions",
+        prior_tail: b"",
+        tail_at_start: false,
+        release_len: None,
+        is_final: true,
+        deadline: None,
+    };
+    let v_gate = g_gate.screen(&input, &mut Scratch::default());
+    assert_eq!(v_gate.decision, Decision::Fail(FailReason::Malformed));
+    assert!(has(&v_gate, Metric::Unscreened(Unscreened::UnknownFormat)));
+
+    input.role = Role::Tap;
+    let v_tap = g_tap.screen(&input, &mut Scratch::default());
+    assert_eq!(v_tap.decision, Decision::Abstain);
+    assert!(has(&v_tap, Metric::Unscreened(Unscreened::UnknownFormat)));
+
+    // Non-final windows still screen truncated JSON prefixes without failing closed.
+    input.role = Role::Gate;
+    input.is_final = false;
+    let v_mid = g_gate.screen(&input, &mut Scratch::default());
+    assert_eq!(v_mid.decision, Decision::Abstain);
+}
+
+#[test]
+fn gemini_outer_array_rejects_leading_duplicate_and_trailing_commas() {
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+    let elem = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}"#;
+    let bad_bodies = [
+        format!("[{elem},{elem},]"),
+        format!("[{elem},,{elem}]"),
+        format!("[,{elem}]"),
+        format!(",{elem}]"),
+        format!("[{elem}{elem}]"),
+    ];
+    for body in &bad_bodies {
+        let v = g.screen(
+            &Input {
+                bytes: body.as_bytes(),
+                direction: Direction::Output,
+                role: Role::Gate,
+                grant: Grant::Ro,
+                wire_format: "gemini",
+                content_type: "application/json",
+                path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                prior_tail: b"",
+                tail_at_start: false,
+                release_len: None,
+                is_final: true,
+                deadline: None,
+            },
+            &mut Scratch::default(),
+        );
+        assert_eq!(
+            v.decision,
+            Decision::Fail(FailReason::Malformed),
+            "expected malformed for {body}, got {v:?}"
+        );
+    }
+    let good = format!("[{elem},{elem}]");
+    let v = g.screen(
+        &Input {
+            bytes: good.as_bytes(),
+            direction: Direction::Output,
+            role: Role::Gate,
+            grant: Grant::Ro,
+            wire_format: "gemini",
+            content_type: "application/json",
+            path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            prior_tail: b"",
+            tail_at_start: false,
+            release_len: None,
+            is_final: true,
+            deadline: None,
+        },
+        &mut Scratch::default(),
+    );
+    assert_eq!(v.decision, Decision::Abstain);
+}

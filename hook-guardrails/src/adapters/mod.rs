@@ -68,6 +68,8 @@ pub struct Parsed {
     pub opaque_parts: u32,
     /// The structure couldn't be followed (a window starting mid-document); streams are raw text.
     pub degraded: bool,
+    /// A JSON document, event payload, or array stream was cut off before completion.
+    pub truncated: bool,
 }
 
 /// Why a parse failed.
@@ -302,26 +304,45 @@ pub(crate) fn tag_msg(out: &mut Parsed, from: usize, msg: Option<u32>) {
     }
 }
 
-/// Walk one JSON value at `b[start..]` and require only whitespace after it. A value cut off by the end of `b`
-/// is fine (a window can end inside it); a second value after the first is not: `json::walk` stops at the
-/// first, so the rest would go out unscreened.
+/// Walk one JSON value at `b[start..]` and require only whitespace after it. Returns `Ok(true)` when the
+/// value was cut off by the end of `b` (a non-final window can end inside it) and `Ok(false)` when complete.
+/// A second value after the first is an error: `json::walk` stops at the first, so the rest would go out
+/// unscreened.
 pub(crate) fn walk_one<'a, V: json::Visitor<'a>>(
     b: &'a [u8],
     start: usize,
     v: &mut V,
-) -> Result<(), json::Malformed> {
+) -> Result<bool, json::Malformed> {
     match json::walk(b, start, v)? {
-        json::End::Truncated => Ok(()),
+        json::End::Truncated => Ok(true),
         json::End::Complete(end) => {
             match b[end..]
                 .iter()
                 .position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
             {
-                None => Ok(()),
+                None => Ok(false),
                 Some(off) => Err(json::Malformed(end + off)),
             }
         }
     }
+}
+
+/// Walk one SSE event's JSON payload. A blank-line-terminated (`ev.complete`) event whose JSON is cut off
+/// is malformed even mid-stream; an unterminated trailing event marks `out.truncated` so a final window
+/// fails closed while a non-final window still screens what arrived.
+pub(crate) fn walk_sse_event<'a, V: json::Visitor<'a>>(
+    b: &'a [u8],
+    ev: &SseEvent<'_>,
+    v: &mut V,
+    out: &mut Parsed,
+) -> Result<(), json::Malformed> {
+    if walk_one(&b[..ev.data_end], ev.data_start, v)? {
+        if ev.complete {
+            return Err(json::Malformed(ev.data_end));
+        }
+        out.truncated = true;
+    }
+    Ok(())
 }
 
 /// A JSON number used as a stream index (`choices[].index`, a block `index`), read as a JavaScript or Python

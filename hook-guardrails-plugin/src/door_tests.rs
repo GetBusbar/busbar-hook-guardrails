@@ -200,7 +200,7 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         other => panic!("expected Fail(Malformed), got {other:?}"),
     }
 
-    // 3. Missing content at a gate carries Unscreened::ModuleError.
+    // 3. Missing content at a gate or tap carries Unscreened::ModuleError.
     let mut no_content = send_call("openai", OPENAI_CHAT_CLEAN);
     no_content.content = None;
     match decide(&g, Point::ROUTE, &no_content, None, &mut Scratch::default()) {
@@ -213,6 +213,23 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
             );
         }
         other => panic!("expected Fail(NO_CONTENT), got {other:?}"),
+    }
+    match decide(
+        &g,
+        Point::NOTIFY,
+        &no_content,
+        None,
+        &mut Scratch::default(),
+    ) {
+        Answer::Abstain(counts) => {
+            assert!(
+                counts
+                    .iter()
+                    .any(|c| c.metric == Metric::Unscreened(Unscreened::ModuleError)),
+                "expected ModuleError count at tap, got {counts:?}"
+            );
+        }
+        other => panic!("expected Abstain with ModuleError at tap, got {other:?}"),
     }
 
     // 4. Signed reject under `signed_finding: block` carries Metric::Blocked AND Unscreened::Signed.

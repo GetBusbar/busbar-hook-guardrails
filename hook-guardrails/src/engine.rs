@@ -324,7 +324,9 @@ impl Guardrails {
                 parsed.degraded = true;
                 count(counts, Metric::Unscreened(Unscreened::Degraded), None);
             }
-        } else if adapter.parse(buf, &cx, &mut parsed).is_err() {
+        } else if adapter.parse(buf, &cx, &mut parsed).is_err()
+            || (input.is_final && parsed.truncated)
+        {
             count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
             return if gate {
                 Decision::Fail(FailReason::Malformed)

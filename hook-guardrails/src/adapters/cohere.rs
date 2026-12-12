@@ -28,8 +28,8 @@
 use std::borrow::Cow;
 
 use super::{
-    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, Adapter, Cx,
-    Joiner, ParseError, Parsed,
+    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, walk_sse_event,
+    Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -189,7 +189,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         logprobs: false,
         opaque: 0,
     };
-    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere request"))?;
+    if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere request"))? {
+        out.truncated = true;
+    }
     // A binary search per string, not a scan: the lookup stays O(log n) however many messages there are.
     // The sort is stable, so a message's last `role` copy is still its last entry.
     v.roles.sort_by_key(|&(m, _)| m);
@@ -252,7 +254,9 @@ impl<'a> Visitor<'a> for Resp {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp { found: Vec::new() };
-    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere response"))?;
+    if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere response"))? {
+        out.truncated = true;
+    }
     for &(kind, s) in &v.found {
         push_single(out, buf, s, kind, true, false);
     }
@@ -365,7 +369,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         };
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() || v.bad_index {
+        if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index {
             return Err(ParseError::Malformed("cohere stream event"));
         }
         let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);

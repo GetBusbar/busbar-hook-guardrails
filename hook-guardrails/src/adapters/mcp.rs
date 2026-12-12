@@ -70,11 +70,11 @@ impl Adapter for Mcp {
                 if !matches!(first, None | Some(b'{') | Some(b'[')) {
                     continue;
                 }
-                parse_body(buf, ev.data_start, ev.data_end, send, out)?;
+                parse_body(buf, ev.data_start, ev.data_end, send, ev.complete, out)?;
             }
             return Ok(());
         }
-        parse_body(buf, 0, buf.len(), send, out)
+        parse_body(buf, 0, buf.len(), send, false, out)
     }
 }
 
@@ -84,6 +84,7 @@ fn parse_body(
     start: usize,
     end: usize,
     send: bool,
+    complete_event: bool,
     out: &mut Parsed,
 ) -> Result<(), ParseError> {
     let b = &buf[..end];
@@ -117,7 +118,15 @@ fn parse_body(
     if v.in_msg {
         v.flush();
     }
-    r.map_err(|_| ParseError::Malformed("mcp: malformed JSON"))
+    match r {
+        Ok(false) => Ok(()),
+        Ok(true) if complete_event => Err(ParseError::Malformed("mcp: truncated SSE event")),
+        Ok(true) => {
+            out.truncated = true;
+            Ok(())
+        }
+        Err(_) => Err(ParseError::Malformed("mcp: malformed JSON")),
+    }
 }
 
 /// A string inside a content block, by its path below the block.

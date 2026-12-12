@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use super::{
     index_num, is_text_media, key, push_base64, push_json, push_single, sse_events, tag_msg, value,
-    walk_one, Adapter, Cx, Joiner, ParseError, Parsed,
+    walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -319,7 +319,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         plain: Vec::new(),
         tool_desc: Vec::new(),
     };
-    walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("anthropic body"))?;
+    if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("anthropic body"))? {
+        out.truncated = true;
+    }
     // A body cut off at the end of the window leaves its last block open: screen what it has.
     if let Some(b) = v.cur.take() {
         v.blocks.push(b);
@@ -561,7 +563,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         };
         // An event that is not JSON (or carries several `data:` lines, or a second document after the first)
         // can't be screened: fail rather than pass it.
-        if walk_one(&buf[..ev.data_end], ev.data_start, &mut v).is_err() || v.bad_index {
+        if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index {
             return Err(ParseError::Malformed("anthropic stream event"));
         }
         if v.redacted {

@@ -736,7 +736,9 @@ fn emit(d: &Doc<'_>, out: &mut Parsed, mut arts: Option<&mut ArtJoin>, ev_close_
 
 fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
     let mut d = Doc::new(buf, request);
-    super::walk_one(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))?;
+    if super::walk_one(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))? {
+        out.truncated = true;
+    }
     emit(&d, out, None, 0);
     Ok(())
 }
@@ -747,7 +749,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut d = Doc::new(buf, false);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        super::walk_one(&buf[..ev.data_end], ev.data_start, &mut d)
+        super::walk_sse_event(buf, &ev, &mut d, out)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, out, Some(&mut arts), ev.data_end.saturating_sub(1));
     }

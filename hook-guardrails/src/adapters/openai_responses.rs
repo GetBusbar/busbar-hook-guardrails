@@ -40,7 +40,7 @@ use std::collections::HashMap;
 
 use super::{
     index_num, key, push_base64, push_json, push_single, sse_events, tag_msg, value, walk_one,
-    Adapter, Cx, Joiner, ParseError, Parsed,
+    walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -566,7 +566,9 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walker::new(buf, Mode::Request);
-    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))?;
+    if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))? {
+        out.truncated = true;
+    }
     w.finish_item();
     let last_out = w
         .items
@@ -597,7 +599,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walker::new(buf, Mode::Response);
-    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))?;
+    if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))? {
+        out.truncated = true;
+    }
     w.finish_item();
     for it in &w.items {
         emit_item(out, buf, it, Side::Response, true);
@@ -686,7 +690,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut w = Walker::new(buf, Mode::Event);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        if walk_one(&buf[..ev.data_end], ev.data_start, &mut w).is_err() || w.bad_index {
+        if walk_sse_event(buf, &ev, &mut w, out).is_err() || w.bad_index {
             return Err(ParseError::Malformed("openai_responses stream event"));
         }
         w.finish_item();
