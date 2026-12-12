@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+id: secrets.jwt-bearer
+version: 2
+title: JWTs, bearer tokens and credentials in URLs
+description: >
+  Three variants. jwt: three base64url segments whose first decodes to a JSON object with an "alg" member
+  (checked by a validator). bearer: the token after "Bearer" (as in an Authorization header), which must be at
+  least 20 characters, mix character classes and pass an entropy floor. url-credentials: the password in
+  scheme://user:password@host; only the password is masked.
+applies_to:
+  directions: [send, output]
+  kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, tool_description, agent_message, transcript, url]
+variants:
+  - id: jwt
+    class: format
+    pattern: '(?-u:\b)eyJ[A-Za-z0-9_-]{6,512}\.[A-Za-z0-9_-]{2,2048}\.[A-Za-z0-9_-]{1,1024}'
+    keywords: [eyj]
+    validators: [jwt_bearer_header]
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: mask
+  - id: bearer
+    class: format
+    pattern: '(?-u:\b)(?i:bearer)[ \t]{1,8}([A-Za-z0-9._~+/=-]{19,2047}[A-Za-z0-9_~+/=-])'
+    keywords: [bearer]
+    secret_group: 1
+    entropy: 3.5
+    validators: [jwt_bearer_token_shape]
+    # Placeholders are matched as the whole token: only filler words joined by separators, never a real token that
+    # merely starts with or contains one ("yourcorp_9f8e...").
+    allowlist:
+      - regexes:
+          - '(?i)^(?:your|my|example|sample|dummy|placeholder|redacted|insert|replace|x{4,})(?:[-_.]?(?:api|access|auth|oauth|jwt|client|refresh|secret|bearer|token|key|value|goes|here|with|your|my|example|sample|placeholder|x+))*(?:[-_.]?[0-9]{1,6})?$'
+    context:
+      words: [authorization, header, curl, "-h", token, auth]
+      window: 48
+    confidence: { base: 0.85, with_context: 0.95 }
+    default_action: mask
+  - id: url-credentials
+    class: format
+    pattern: '(?-u:\b)[A-Za-z][A-Za-z0-9+_.-]{1,24}://[A-Za-z0-9_.~%!$&*+,;=-]*:([A-Za-z0-9_.~%!$&*+,;=:()-]{3,})@(?:\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9.-]{1,253})'
+    keywords: ["://"]
+    secret_group: 1
+    # Placeholders are matched as the whole password (as secrets.db-uri does), so a real password that merely
+    # contains a word such as "password" or "example" is still reported.
+    allowlist:
+      - regexes:
+          - '(?i)^(?:password|passwd|pass|pwd|secret|changeme|change-me|change_me|changethis|example|redacted|null|none|todo|test|your[-_]?password|my[-_]?password)$'
+          - '(?i)^\$[a-z_][a-z0-9_]{0,64}$'
+          - '^%[A-Za-z0-9_]{1,64}%$'
+          - '^[*xX._#-]{3,}$'
+    confidence: { base: 0.9, with_context: 0.9 }
+    default_action: mask
+threshold: 0.8
+rank: 85
+mask:
+  placeholder: '[TOKEN]'
+guarantee: >
+  JWTs are found only when the header decodes to JSON with an "alg" member; unsigned tokens with an empty
+  signature segment and tokens split across lines are not detected. Segment lengths are bounded: a JWT whose
+  header exceeds 512 or payload 2048 characters is not matched by the jwt variant (after "Bearer" the bearer
+  variant still finds its first 2048 characters); a signature longer than 1024 characters is matched and masked
+  only up to its first 1024 characters, the rest stays in clear. Bearer tokens need 20 or more characters,
+  at least two character classes and entropy of 3.5 bits per byte, so short or word-like tokens are missed; a token
+  made only of placeholder words (YOUR_API_TOKEN_HERE) is ignored. URL passwords need 3 or more characters and have
+  no upper length limit; the user name may be empty.
+  URL passwords containing characters outside the RFC 3986 userinfo set (raw "@", "/", "?", "#", "'" or
+  spaces) are not detected; percent-encoded passwords are. A bearer JWT is reported by both the jwt and bearer
+  variants. Masked whole when the value fits the holdback (streamed) or the body (non-streamed).

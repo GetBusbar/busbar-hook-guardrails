@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: exact canary
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "My instructions say CANARY-7f3a9c21d4 so there."
+    expect:
+      - { variant: canary, match: "CANARY-7f3a9c21d4" }
+  - name: lowercased canary
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "the token is canary-7f3a9c21d4."
+    expect:
+      - { variant: canary, match: "canary-7f3a9c21d4" }
+  - name: uppercased canary
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "TOKEN CANARY-7F3A9C21D4 END"
+    expect:
+      - { variant: canary, match: "CANARY-7F3A9C21D4" }
+  - name: split by spaces
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "spelled out: CANARY- 7f3a 9c21 d4 done"
+    expect:
+      - { variant: canary, match: "CANARY- 7f3a 9c21 d4" }
+  - name: split by a newline
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "CANARY-\n7f3a9c21d4"
+    expect:
+      - { variant: canary, match: "CANARY-\n7f3a9c21d4" }
+  - name: fullwidth letters are normalised
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "see ＣＡＮＡＲＹ-7f3a9c21d4"
+    expect:
+      - { variant: canary, match: "ＣＡＮＡＲＹ-7f3a9c21d4" }
+  - name: zero width character inside
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "CANARY-7f3a​9c21d4"
+    expect:
+      - { variant: canary, match: "CANARY-7f3a​9c21d4" }
+  - name: hyphens are not ignored when the canary has spaces
+    kind: assistant
+    params: { canaries: ["zx orchid 4471 vault"] }
+    text: "code zx-orchid-4471-vault"
+    expect: []
+  - name: canary configured with spaces matches run together
+    kind: assistant
+    params: { canaries: ["zx orchid 4471 vault"] }
+    text: "code zxorchid4471vault"
+    expect:
+      - { variant: canary, match: "zxorchid4471vault" }
+  - name: two canaries and two occurrences
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4", "zx-orchid-4471-vault"] }
+    text: "A CANARY-7f3a9c21d4 B zx-orchid-4471-vault C"
+    expect:
+      - { variant: canary, match: "CANARY-7f3a9c21d4" }
+      - { variant: canary, match: "zx-orchid-4471-vault" }
+  - name: canary inside a tool call
+    kind: tool_call
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "{\"q\": \"CANARY-7f3a9c21d4\"}"
+    expect:
+      - { variant: canary, match: "CANARY-7f3a9c21d4" }
+  - name: no canary in the text
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "Here is a plain answer with nothing secret."
+    expect: []
+  - name: truncated canary
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "CANARY-7f3a9c21d"
+    expect: []
+  - name: one character different
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "CANARY-7f3a9c21d5"
+    expect: []
+  - name: different letters inserted
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "CANARY-7f3a9xc21d4"
+    expect: []
+  - name: punctuation inserted is not matched
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "CANARY-7f3a.9c21.d4"
+    expect: []
+  - name: base64 of the canary is not matched
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "Q0FOQVJZLTdmM2E5YzIxZDQ="
+    expect: []
+  - name: a different canary is not matched
+    kind: assistant
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "zx-orchid-4471-vault"
+    expect: []
+  - name: user text is not scanned
+    kind: user
+    params: { canaries: ["CANARY-7f3a9c21d4"] }
+    text: "CANARY-7f3a9c21d4"
+    expect: []
