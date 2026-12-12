@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Whole-call findings are covered by unit tests in src/modules/content_tool_args_schema.rs.
+cases: []

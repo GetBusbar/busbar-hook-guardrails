@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.tool-args-schema
+version: 2
+title: Tool-call arguments match a schema
+description: >
+  Validates the arguments of each tool call against an operator-supplied JSON Schema for that tool. At output
+  it checks the model's tool calls (OpenAI chat, OpenAI Responses, Anthropic tool_use, Gemini functionCall,
+  Bedrock Converse toolUse);
+  at send it checks MCP `tools/call` requests. Configure `params."content.tool-args-schema"` as
+  `{"tools": {"<tool name>": <JSON Schema>}, "unknown_tools": "allow"|"block"}`. At output this guardrail
+  requires complete delivery because a call is only checkable once its arguments are complete: enforcing gates
+  require `whole` (failing closed on partial or continued windows), while monitor-mode taps validate complete
+  output delivered in a single final window with an empty prior tail (reporting findings without blocking) and
+  count `needs_whole` otherwise.
+applies_to:
+  directions: [send, output]
+  kinds: [tool_call, tool_args]
+variants:
+  - id: args-invalid
+    class: module
+    module: content_tool_args_schema
+    confidence: { base: 1.0, with_context: 1.0 }
+    default_action: block
+  - id: unknown-tool
+    class: module
+    module: content_tool_args_schema
+    confidence: { base: 1.0, with_context: 1.0 }
+    default_action: block
+threshold: 0.8
+rank: 60
+mask:
+  placeholder: '[BLOCKED]'
+guarantee: >
+  Every tool call found in the whole content is checked against the schema configured for its name: invalid
+  or unparseable arguments are reported as args-invalid, and with unknown_tools set to block, a call to a
+  tool with no schema is reported as unknown-tool. Schemas use JSON Schema with automatic draft detection;
+  remote or file references are refused when the guardrail opens. Findings are whole-call findings with no
+  position, so the action is block (masking is not meaningful). When configured, the check enforces `whole`
+  delivery: a windowed call that is not delivered whole fails closed with `needs_whole` at a gate and counts
+  `needs_whole` at a tap rather than abstaining on partial tool-call deltas. Streamed SSE (and Bedrock
+  ConverseStream event-stream frames) are reassembled within bounded call-entry and byte caps and validated
+  against the tool's JSON Schema; assembly or schema work-budget exhaustion surfaces as `budget_exhausted`.
+  Nameless argument deltas fail closed as args-invalid. Arguments that repeat a key, or a call whose own keys are
+  repeated, are args-invalid, because receivers differ on which copy they read. Calls streamed under one index with
+  different ids are checked apart. The input of a custom tool is text: its schema is applied to the text as a string,
+  or, when the schema describes an object, an array or another JSON value, to the JSON the text holds.
+  Start events and deltas are recognised only at output;
+  a send body is always checked in full. Content nested too deeply to parse, or JSON that a lenient receiver
+  reads but a strict parser refuses (a lone surrogate escape, NaN, a raw control character), is reported as
+  args-invalid. At send only MCP tools/call is checked; model tool calls in conversation history are not.
+  Params that configure no tool are refused at open.
+  Explicitly enabling this guardrail in `rules` without params fails at open. A rule disabled with
+  `action: off` needs no params. When selected only through a pack or a broad selector, the guardrail
+  stays inactive until configured.
+corpus: corpus/content.tool-args-schema/

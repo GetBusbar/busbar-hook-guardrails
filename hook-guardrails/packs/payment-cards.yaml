@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+id: payment-cards
+title: Payment cards
+summary: "Mask card numbers, track data, IBANs and bearer tokens, and block secrets in prompts, answers and tool results."
+helps_with: [PCI DSS]
+does_not_cover:
+  - "Cardholder names and PIN blocks."
+  - "Tool calls and tool arguments (PII guardrails skip them by default)."
+  - "Non-text binary payloads, unless opaque is set to reject."
+  - "A block on a streamed answer may come after a prefix was already released."
+rules:
+  pii.payment-card: { action: mask }
+  pii.card-aux/track: { action: mask }
+  pii.card-aux/cvv: { action: mask }
+  pii.bank/iban: { action: mask }
+  secrets.gitleaks: { action: block }
+  secrets.gitleaks/freemius-secret-key: { action: audit }
+  secrets.gitleaks/hashicorp-tf-password: { action: audit }
+  secrets.gitleaks/kubernetes-secret-yaml: { action: audit }
+  secrets.gitleaks/nuget-config-password: { action: audit }
+  secrets.private-key/full: { action: block }
+  secrets.private-key/header: {}
+  secrets.db-uri: { action: block }
+  secrets.jwt-bearer: { action: mask }

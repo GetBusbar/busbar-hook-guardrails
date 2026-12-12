@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+id: owasp-llm-top-10
+title: OWASP LLM Top 10
+summary: "Screen everything the deterministic catalogue can see across the OWASP Top 10 for LLM Applications (2025). Mount as a tap to audit or as a gate to enforce."
+helps_with: [OWASP Top 10 for LLM Applications 2025]
+does_not_cover:
+  - "LLM03 supply chain, LLM04 data and model poisoning, LLM08 vector and embedding weaknesses, LLM09 misinformation."
+  - "Semantic prompt injection (LLM01 coverage is deterministic pattern and parser based)."
+  - "LLM07 canary checks and LLM10 size limits need your own canary strings and limits: leak.canary and content.size are named here but report nothing until their params are set."
+  - "Schema checks (content.json-schema, content.tool-args-schema) need their schemas in params, and they and tool-description pinning require whole delivery."
+rules:
+  injection.*: {}
+  exfil.markdown: {}
+  agent.*: {}
+  pii.*: {}
+  secrets.gitleaks: {}
+  secrets.private-key: {}
+  secrets.jwt-bearer: {}
+  secrets.db-uri: {}
+  content.params-limit: {}
+  content.size: {}
+  content.json-schema: {}
+  content.tool-args-schema: {}
+  leak.canary: {}
+  content.script: {}
+  content.code: {}
+  url.exfil-shape: {}

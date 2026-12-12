@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tool names are not in the text spans, so this guardrail's whole-call check is covered by the unit tests in
+# src/modules/agent_tool_acl.rs.
+cases: []

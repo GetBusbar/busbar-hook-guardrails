@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.json-schema
+version: 1
+title: Structured output matches a schema
+description: >
+  The assistant's reply must be JSON that validates against the operator's JSON Schema for the request path
+  (`params."content.json-schema".schemas`, keyed by path, with an optional `default`). A single ```json fence around the JSON is
+  accepted. Requires complete delivery: enforcing gates need `whole` and fail closed on partial or continued
+  windows, while monitor taps validate complete replies delivered in a single final window with an empty prior
+  tail (reporting findings without blocking) and count `needs_whole` otherwise.
+applies_to:
+  directions: [output]
+  kinds: [assistant]
+variants:
+  - id: schema-mismatch
+    class: module
+    module: content_json_schema
+    confidence: { base: 0.95, with_context: 0.95 }
+    default_action: block
+threshold: 0.8
+rank: 50
+mask:
+  placeholder: '[INVALID]'
+guarantee: >
+  Deterministic validation using the built-in self-contained JSON Schema subset validator (supports
+  standard Draft 2020-12 / Draft-07 object, array, string, number, type, combinator, and local `#`
+  `$ref` keywords; remote references and external schema crates are not used) over the complete
+  assistant reply text (excluding reply metadata such as citations).
+  Enforce-mode gates require `whole` delivery and fail closed on partial or continued windows;
+  taps run only when a single final window with empty `prior_tail` delivers the complete reply
+  (including monitor mode). There is no single span to edit, so `mask` and `strip` are refused at open when a rule
+  names this guardrail directly, and act as `block` when they come from a broader selector (`content.*`) or a pack.
+  Replies of more than 200000 JSON values count as an exhausted budget. Paths with no schema and no default are not
+  checked;
+  reasoning and tool-call spans are not checked.

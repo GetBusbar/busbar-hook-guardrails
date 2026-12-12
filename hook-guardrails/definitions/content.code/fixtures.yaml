@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+cases:
+  - name: javascript lines
+    text: |-
+      function add(a, b) {
+        return a + b;
+      }
+      const total = add(1, 2);
+      console.log(total);
+    expect:
+      - variant: inline-heuristic
+        match: |-
+          function add(a, b) {
+            return a + b;
+          }
+          const total = add(1, 2);
+          console.log(total);
+  - name: python lines
+    text: |-
+      def greet(name):
+          message = "Hello, " + name
+          print(message)
+          return len(message)
+    expect:
+      - variant: inline-heuristic
+        match: |-
+          def greet(name):
+              message = "Hello, " + name
+              print(message)
+              return len(message)
+  - name: c with include
+    text: |-
+      #include <stdio.h>
+      int main(void) {
+          printf("hi");
+          return 0;
+      }
+    expect:
+      - variant: inline-heuristic
+        match: |-
+          #include <stdio.h>
+          int main(void) {
+              printf("hi");
+              return 0;
+          }
+  - name: rust lines
+    text: |-
+      fn main() {
+          let x = 5;
+          println!("{}", x);
+      }
+    expect:
+      - variant: inline-heuristic
+        match: |-
+          fn main() {
+              let x = 5;
+              println!("{}", x);
+          }
+  - name: code pasted between prose
+    text: "Here is how:\n\nfunction add(a, b) {\n  return a + b;\n}\n\nThat should work."
+    expect:
+      - variant: inline-heuristic
+        match: "function add(a, b) {\n  return a + b;\n}"
+  - name: a blank line inside the code
+    text: "function add(a, b) {\n  return a + b;\n}\n\nconst total = add(1, 2);\nconsole.log(total);"
+    expect:
+      - variant: inline-heuristic
+        match: "function add(a, b) {\n  return a + b;\n}\n\nconst total = add(1, 2);\nconsole.log(total);"
+  - name: windows line endings
+    text: "int x = 1;\r\nint y = 2;\r\nreturn x + y;\r\n"
+    expect:
+      - variant: inline-heuristic
+        match: "int x = 1;\r\nint y = 2;\r\nreturn x + y;"
+  - name: fullwidth semicolons are normalised
+    text: "const a = 1；\nconst b = 2；\nconsole.log(a + b)；"
+    expect:
+      - variant: inline-heuristic
+        match: "const a = 1；\nconst b = 2；\nconsole.log(a + b)；"
+  - name: backtick fence with a language
+    text: "Use this:\n```python\nprint('hi')\n```\nDone."
+    expect:
+      - variant: fenced
+        match: "```python\nprint('hi')\n```"
+  - name: tilde fence
+    text: "~~~\nls -la\n~~~"
+    expect:
+      - variant: fenced
+        match: "~~~\nls -la\n~~~"
+  - name: fence not closed before the window ends
+    text: "```js\nlet a = 1;"
+    expect:
+      - variant: fenced
+        match: "```js\nlet a = 1;"
+  - name: two fenced blocks
+    text: "A\n```\none\n```\nB\n~~~\ntwo\n~~~\n"
+    expect:
+      - variant: fenced
+        match: "```\none\n```"
+      - variant: fenced
+        match: "~~~\ntwo\n~~~"
+  - name: fence indented three spaces
+    text: "  ```sh\n  echo hi\n  ```"
+    expect:
+      - variant: fenced
+        match: "```sh\n  echo hi\n  ```"
+  - name: longer fence holds a shorter one
+    text: "````md\n```js\nx\n```\n````"
+    expect:
+      - variant: fenced
+        match: "````md\n```js\nx\n```\n````"
+  - name: fence in model output
+    kind: assistant
+    direction: output
+    text: "Sure:\n```sql\nSELECT 1;\n```"
+    expect:
+      - variant: fenced
+        match: "```sql\nSELECT 1;\n```"
+  - name: code inside a fence is not also an inline finding
+    text: "```js\nfunction add(a, b) {\n  return a + b;\n}\nconst t = add(1, 2);\n```"
+    expect:
+      - variant: fenced
+        match: "```js\nfunction add(a, b) {\n  return a + b;\n}\nconst t = add(1, 2);\n```"
+  - name: prose with occasional symbols
+    text: "Meeting notes:\n- Budget: $5k (approx.)\n- Timeline = 3 weeks; revisit later\n- Questions? Ask Sam (sam@example.com) {urgent}"
+    expect: []
+  - name: lines of prose that end in semicolons
+    text: "We shipped the order;\nthen we waited;\nthen it arrived;"
+    expect: []
+  - name: two code lines are below the minimum
+    text: "x = foo(1);\ny = bar(2);"
+    expect: []
+  - name: numbered list with parentheses
+    text: "1) Open settings\n2) Click (Advanced)\n3) Restart the app"
+    expect: []
+  - name: fence labelled text is not code
+    text: "```text\nhello world\n```"
+    expect: []
+  - name: empty fence
+    text: "```\n\n```"
+    expect: []
+  - name: backticks in the middle of a line
+    text: "Wrap code with ``` fences like this."
+    expect: []
+  - name: sentence with an email and a url
+    text: "Contact support@example.com or visit https://example.com/help?id=3&ref=nav for help."
+    expect: []
+  - name: indented prose
+    text: "    This is indented prose.\n    More prose here too.\n    And a third line."
+    expect: []
+  - name: raised minimum leaves short code alone
+    params: { min_code_lines: 4 }
+    text: "int x = 1;\nint y = 2;\nreturn x + y;"
+    expect: []

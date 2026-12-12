@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+id: agent.tool-acl
+version: 2
+title: Tool allow/deny list
+description: >
+  Restricts which tools an agent may call. The operator sets either an allow list or a deny list of tool-name
+  globs (`*` and `?`) in the guardrail's params. A call to a tool that is not allowed (allow list) or is denied
+  (deny list) blocks the whole call. Checked when a tool is called: on the model's tool calls in the response
+  and on MCP `tools/call` requests. `tools/list` is not filtered.
+applies_to:
+  directions: [send, output]
+  # tool_call and tool_args are the kinds the rule is about. Whole-call findings have no text range and resolve
+  # to the strongest action across all configured kinds, so softening requires `action` rather than a single
+  # `action_by_kind` entry.
+  kinds: [tool_call, tool_args, user, assistant]
+variants:
+  - id: denied-tool
+    class: module
+    module: agent_tool_acl
+    confidence: { base: 1.0, with_context: 1.0 }
+    default_action: block
+threshold: 0.8
+rank: 80
+guarantee: >
+  Tool names are read from the response or request body itself (OpenAI chat, function and custom tool calls,
+  and Responses, Anthropic, Gemini,
+  Bedrock Converse, MCP tools/call; streamed events included: SSE, streamed JSON arrays and AWS event-stream
+  frames), compared case-sensitively against the configured globs. Blocks the whole call; nothing is masked.
+  Without allow or deny params the guardrail does nothing. Names that appear only inside tool arguments or tool
+  definitions are not treated as calls, and bodies that are not JSON or event streams are not checked. Calls
+  streamed under one index with different ids are checked apart, and against a deny list also as the one name they
+  spell together. JSON that can't be read blocks the call: valid JSON nested deeper than the parser limit (128
+  levels), JSON the parser
+  refuses that other parsers accept (numbers out of range, lone surrogate escapes, NaN or Infinity), and, under a
+  windowed gate, a non-streamed JSON response longer than one window (use `whole` for those).
+corpus: corpus/agent.tool-acl/

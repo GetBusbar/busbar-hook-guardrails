@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+id: content.size
+version: 1
+title: Request size limits
+description: >
+  Rejects oversized requests. Operator limits in `params."content.size"`: `max_body_bytes` (the whole request
+  body), `max_messages` (system, user, assistant and tool-result messages), `max_message_chars` (the longest
+  single message) and `max_total_chars` (all message text together). At least one limit must be set.
+applies_to:
+  directions: [send]
+  kinds: [system, user, assistant, tool_result]
+variants:
+  - id: body-bytes
+    class: module
+    module: content_size
+    default_action: block
+  - id: messages
+    class: module
+    module: content_size
+    default_action: block
+  - id: message-chars
+    class: module
+    module: content_size
+    default_action: block
+  - id: total-chars
+    class: module
+    module: content_size
+    default_action: block
+threshold: 0.8
+rank: 90
+mask:
+  placeholder: '[TOO LARGE]'
+guarantee: >
+  Deterministic whole-request check. The body limit is the exact byte length of the request. Message and
+  character limits are counted on the decoded text of the system, user, assistant and tool-result messages
+  the adapter found (characters are UTF-8 characters, JSON escapes resolved); other content (images, tool
+  definitions, parameters) is not counted. A request the adapter cannot parse is not checked against any
+  limit: a gate fails it as malformed, a tap counts it as unscreened.
+  Params that set no limit are refused at open.
+  Explicitly enabling this guardrail in `rules` without params fails at open. A rule disabled with
+  `action: off` needs no params. When selected only through a pack or a broad selector, the guardrail
+  stays inactive until configured.
+corpus: corpus/content.size/
