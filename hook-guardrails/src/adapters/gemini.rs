@@ -1261,7 +1261,7 @@ mod tests {
             ",\r\n{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"tail text\"}],\"role\":\"model\"},",
             "\"finishReason\":\"STOP\"}]}\r\n]",
         );
-        let out = parse(body.as_bytes(), Direction::Output, "application/json");
+        let out = parse_at(body.as_bytes(), Direction::Output, "application/json", 1);
         let t = texts(&out);
         assert_eq!(t.len(), 1);
         assert!(!find(&t, "tail text").3);
