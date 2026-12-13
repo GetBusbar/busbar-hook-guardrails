@@ -1,0 +1,259 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "pack": {
+      "type": "string",
+      "description": "The pack this instance starts from. Operator keys in `rules` always win over the pack. Execution role (`tap` = audit-only observer vs `gate` = inline enforcement) is controlled by the hook binding's `kind`.",
+      "enum": [
+        "agent-safety",
+        "coding-agents",
+        "eu-national-ids",
+        "health-identifiers",
+        "india-identifiers",
+        "owasp-llm-top-10",
+        "payment-cards"
+      ]
+    },
+    "rules": {
+      "type": "object",
+      "description": "Operator keys: a guardrail id, `id/variant`, `id/prefix*`, `@family` or `category.*`. The most specific key wins.",
+      "additionalProperties": { "$ref": "#/$defs/rule" }
+    },
+    "opaque": {
+      "type": "string",
+      "enum": ["pass", "reject"],
+      "description": "Parts no detector can read (images, PDFs, audio, binary frames): pass and count as `binary` (default), or a gate refuses."
+    },
+    "unsupported_format": {
+      "type": "string",
+      "enum": ["reject", "pass", "text"],
+      "description": "What a gate does for an unknown textual wire format or future plane without an adapter: `reject` (default, fail closed), `pass` (count `unknown_format` and pass through), or `text` (screen raw bytes as plain text)."
+    },
+    "signed_finding": {
+      "type": "string",
+      "enum": ["audit", "block"],
+      "description": "An enforcing finding inside a signed span, which cannot be edited: `audit` (default — `block` still blocks, `mask`/`strip` audit without editing) or `block` (refuse as signed)."
+    },
+    "split_finding": {
+      "type": "string",
+      "enum": ["count", "block"],
+      "description": "When an enforcing match straddles already-released bytes, the gate counts `split_unmasked`. The default `count` acts on the editable portion (blocking for `block`, editing the unreleased bytes for `mask`/`strip`). Choose `block` for a split-specific rejection."
+    },
+    "block_scope": {
+      "type": "string",
+      "enum": ["new", "all"],
+      "description": "`new` (default): a block applies to new spans only and history findings are audited. `all`: any span blocks."
+    },
+    "count": {
+      "type": "string",
+      "enum": ["new"],
+      "description": "Which spans increment counters: `new` (the only implemented value; historical block findings downgraded by `block_scope: new` still record detected and audited counts)."
+    },
+    "default_region": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Regions (ISO 3166-1 alpha-2) whose national phone formats are recognised."
+    },
+    "refuse_logprobs": {
+      "type": "boolean",
+      "description": "Refuse requests that ask for logprobs and output that carries logprobs."
+    },
+    "params": {
+      "type": "object",
+      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`). Explicitly enabling `agent.tool-acl`, `leak.canary`, `content.custom-regex`, `content.size`, or `content.tool-args-schema` in `rules` (`<id>`, `<id>/<variant>`, or `<id>/<prefix>*`) without `params` is rejected at open. Rules disabled with `action: off` need no parameters. When selected only via `pack` or broad selectors (`category.*`, `@family`), they stay inactive until `params` are set. Other parameterised modules without built-in rules (such as `content.json-schema`, `content.keywords`, `content.params-limit`, and `url.domains`) open without `params` and remain inactive until configured."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^leak\\.canary(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["leak.canary"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^content\\.custom-regex(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["content.custom-regex"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^content\\.size(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["content.size"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^content\\.tool-args-schema(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["content.tool-args-schema"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^agent\\.tool-acl(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["agent.tool-acl"]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "action": {
+      "type": "string",
+      "enum": ["off", "audit", "mask", "strip", "block"],
+      "description": "What a gate does on a match: `audit` (count only), `mask` (replace with placeholder/partial mask; requires `prompt: rw`), `strip` (remove matched bytes; requires `prompt: rw`), `block` (reject call), or `off` (disable). A `tap` always audits without altering or blocking traffic."
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": { "$ref": "#/$defs/action" },
+        "action_by_kind": {
+          "type": "object",
+          "description": "Per span kind actions; beat `action` on the same key (a more specific key setting either one still wins).",
+          "propertyNames": {
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "reasoning",
+              "tool_call",
+              "tool_args",
+              "tool_result",
+              "tool_description",
+              "agent_message",
+              "transcript",
+              "url"
+            ]
+          },
+          "additionalProperties": { "$ref": "#/$defs/action" }
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Overrides the definition's threshold (0..=1)."
+        }
+      }
+    }
+  }
+}
