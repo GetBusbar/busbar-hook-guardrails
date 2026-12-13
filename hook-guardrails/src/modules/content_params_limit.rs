@@ -40,16 +40,16 @@ const CONTAINERS: [&str; 4] = [
     "inference_config",
 ];
 
-/// A configured parameter and the keys it goes by inside a nested container.
+/// A configured parameter and the keys it goes by at the top level and inside a nested container.
 struct Param {
-    name: String,
+    top: Vec<String>,
     nested: Vec<String>,
 }
 
 impl Param {
     fn new(name: &str) -> Param {
         Param {
-            name: name.to_owned(),
+            top: top_keys(name),
             nested: nested_keys(name),
         }
     }
@@ -91,6 +91,25 @@ fn snake(name: &str) -> String {
     out
 }
 
+/// The keys to look for at the top level of a request object: the configured name itself plus top-level
+/// token-limit aliases (`max_tokens`, `max_completion_tokens`, `max_output_tokens`) so OpenAI Chat and
+/// Responses requests cannot bypass a `max_tokens` cap.
+fn top_keys(name: &str) -> Vec<String> {
+    let sn = snake(name);
+    let mut keys = vec![name.to_owned()];
+    if matches!(
+        sn.as_str(),
+        "max_tokens" | "max_completion_tokens" | "max_output_tokens"
+    ) {
+        for k in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+            keys.push(k.to_owned());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 /// The keys to look for inside a nested container: the name in snake_case and camelCase, whichever spelling
 /// the operator configured, plus the aliases.
 fn nested_keys(name: &str) -> Vec<String> {
@@ -103,6 +122,8 @@ fn nested_keys(name: &str) -> Vec<String> {
                 "maxTokens",
                 "max_output_tokens",
                 "max_tokens",
+                "max_completion_tokens",
+                "maxCompletionTokens",
             ] {
                 keys.push(k.to_owned());
             }
@@ -120,7 +141,10 @@ fn nested_keys(name: &str) -> Vec<String> {
 
 /// Does any non-null value of a parameter in one request object satisfy `f`?
 fn any_value(obj: &serde_json::Map<String, Value>, p: &Param, f: impl Fn(&Value) -> bool) -> bool {
-    if obj.get(&p.name).is_some_and(|v| !v.is_null() && f(v)) {
+    if p.top
+        .iter()
+        .any(|k| obj.get(k).is_some_and(|v| !v.is_null() && f(v)))
+    {
         return true;
     }
     CONTAINERS.iter().any(|c| match obj.get(*c) {
@@ -690,5 +714,20 @@ mod tests {
         assert_eq!(camel("max_output_tokens"), "maxOutputTokens");
         assert_eq!(camel("top_p"), "topP");
         assert_eq!(camel("n"), "n");
+    }
+
+    #[test]
+    fn top_level_token_limit_aliases_cannot_bypass_max_tokens() {
+        let p = json!({"max": {"max_tokens": 1000}});
+        assert_eq!(
+            run(p.clone(), r#"{"max_completion_tokens": 999999}"#),
+            ["over-max"]
+        );
+        assert_eq!(
+            run(p.clone(), r#"{"max_output_tokens": 999999}"#),
+            ["over-max"]
+        );
+        assert!(run(p.clone(), r#"{"max_completion_tokens": 500}"#).is_empty());
+        assert!(run(p, r#"{"max_output_tokens": 1000}"#).is_empty());
     }
 }

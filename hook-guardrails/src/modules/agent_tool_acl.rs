@@ -19,6 +19,7 @@
 //! non-final window, or one continuing a document), whose tool names can't all be seen.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use base64::Engine;
 use serde_json::Value;
@@ -345,15 +346,57 @@ fn name_of(v: &Value) -> Option<&str> {
     v.get("name").and_then(Value::as_str)
 }
 
-/// Collect the tool names an LLM response calls.
-fn collect_llm<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+/// Collect tool names from an LLM response, joining streamed OpenAI `delta.tool_calls` / `delta.function_call`
+/// name chunks across events into `joined` so split names (`"del"` + `"ete_db"`) cannot bypass ACL policies.
+fn collect_llm<'a>(
+    v: &'a Value,
+    out: &mut Vec<&'a str>,
+    joined: &mut BTreeMap<(u32, u32), String>,
+) {
     match v {
         Value::Array(a) => {
             for e in a {
-                collect_llm(e, out);
+                collect_llm(e, out, joined);
             }
         }
         Value::Object(m) => {
+            // Streamed OpenAI Chat choices[].delta.{tool_calls, function_call}: join name fragments by
+            // `(choice_index, tool_call_index)` across events.
+            if let Some(Value::Array(choices)) = m.get("choices") {
+                for (pos, choice) in choices.iter().enumerate() {
+                    let Some(cobj) = choice.as_object() else {
+                        continue;
+                    };
+                    let ci = cobj
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(pos as u32);
+                    if let Some(delta) = cobj.get("delta").and_then(Value::as_object) {
+                        if let Some(Value::Array(calls)) = delta.get("tool_calls") {
+                            for (tpos, call) in calls.iter().enumerate() {
+                                let Some(call_obj) = call.as_object() else {
+                                    continue;
+                                };
+                                let ti = call_obj
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|n| u32::try_from(n).ok())
+                                    .unwrap_or(tpos as u32);
+                                if let Some(n) = call_obj.get("function").and_then(name_of) {
+                                    joined.entry((ci, ti)).or_default().push_str(n);
+                                }
+                                if let Some(n) = call_obj.get("custom").and_then(name_of) {
+                                    joined.entry((ci, ti)).or_default().push_str(n);
+                                }
+                            }
+                        }
+                        if let Some(n) = delta.get("function_call").and_then(name_of) {
+                            joined.entry((ci, u32::MAX)).or_default().push_str(n);
+                        }
+                    }
+                }
+            }
             if matches!(
                 m.get("type").and_then(Value::as_str),
                 Some(
@@ -378,9 +421,28 @@ fn collect_llm<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
                     out.push(n);
                 }
             }
+            // Cohere v1 `tool_calls: [{"name": "...", "parameters": {...}}]` (no nested `function`/`custom`).
+            if let Some(Value::Array(calls)) = m.get("tool_calls") {
+                for c in calls {
+                    if let Some(co) = c.as_object() {
+                        if !co.contains_key("function") && !co.contains_key("custom") {
+                            if let Some(n) = name_of(c) {
+                                out.push(n);
+                            }
+                        }
+                    }
+                }
+            }
             for (k, child) in m {
+                if k == "delta"
+                    && child.as_object().is_some_and(|d| {
+                        d.contains_key("tool_calls") || d.contains_key("function_call")
+                    })
+                {
+                    continue;
+                }
                 if !SKIP_KEYS.contains(&k.as_str()) {
-                    collect_llm(child, out);
+                    collect_llm(child, out, joined);
                 }
             }
         }
@@ -396,11 +458,9 @@ fn collect_mcp<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
                 collect_mcp(e, out);
             }
         }
-        Value::Object(_) => {
-            if v.get("method").and_then(Value::as_str) == Some("tools/call") {
-                if let Some(n) = v.get("params").and_then(name_of) {
-                    out.push(n);
-                }
+        Value::Object(_) if v.get("method").and_then(Value::as_str) == Some("tools/call") => {
+            if let Some(n) = v.get("params").and_then(name_of) {
+                out.push(n);
             }
         }
         _ => {}
@@ -414,14 +474,20 @@ impl ModuleInstance for ToolAcl {
         }
         let (vals, unread) = values(cx);
         let mut names: Vec<&str> = Vec::new();
+        let mut joined: BTreeMap<(u32, u32), String> = BTreeMap::new();
         for v in &vals {
             match cx.direction {
-                Direction::Output => collect_llm(v, &mut names),
+                Direction::Output => collect_llm(v, &mut names, &mut joined),
                 Direction::Send => collect_mcp(v, &mut names),
             }
         }
         // JSON this module could not read could not be screened: fail closed.
-        if unread || names.iter().any(|n| !self.policy.permits(n)) {
+        if unread
+            || names.iter().any(|n| !self.policy.permits(n))
+            || joined
+                .values()
+                .any(|n| !n.is_empty() && !self.policy.permits(n))
+        {
             out.push(ModFinding {
                 variant: VARIANT.to_owned(),
                 start: 0,
@@ -903,5 +969,26 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn streamed_split_tool_name_and_cohere_v1_are_checked() {
+        let split = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"del\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ete_db\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(blocked(deny(&["delete_db"]), Direction::Output, SSE, split));
+        assert!(blocked(allow(&["read_*"]), Direction::Output, SSE, split));
+        assert!(!blocked(
+            allow(&["delete_db"]),
+            Direction::Output,
+            SSE,
+            split
+        ));
+        // Cohere v1 `tool_calls[].name`.
+        let cohere = r#"{"tool_calls":[{"name":"delete_db","parameters":{"id":1}}]}"#;
+        assert!(blocked(deny(&["delete_*"]), Direction::Output, JSON, cohere));
+        assert!(!blocked(allow(&["delete_db"]), Direction::Output, JSON, cohere));
     }
 }

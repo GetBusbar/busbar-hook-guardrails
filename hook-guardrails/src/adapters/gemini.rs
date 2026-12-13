@@ -34,10 +34,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    index_num, is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value,
-    walk_one, Adapter, Cx, ParseError, Parsed,
+    index_num, is_text_media, last_at, last_role, push_base64_single, push_json, push_single,
+    role_of, sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, ParseError, Parsed,
 };
-use crate::json::{self, index_at, End, JStr, PathSeg, Visitor};
+use crate::json::{self, index_at, skip_ws, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -59,9 +59,9 @@ impl Adapter for Gemini {
             Direction::Output => {
                 let i = skip_ws(buf, 0);
                 match buf.get(i) {
-                    Some(&b'[') => parse_array(buf, i + 1, cx, out),
+                    Some(&b'[') => parse_array(buf, i + 1, false, cx, out),
                     // A JSON-array stream resynced at an element boundary (GUARDRAILS §11a O22).
-                    Some(&b',') => parse_array(buf, i, cx, out),
+                    Some(&b',') if cx.continued => parse_array(buf, i, true, cx, out),
                     _ => parse_response(buf, out),
                 }
             }
@@ -140,13 +140,6 @@ fn partial_arg<'a>(rest: &[PathSeg<'a>]) -> Option<(u32, &'a [u8])> {
     }
 }
 
-fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    i
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // One walk over a request body or one response chunk.
 
@@ -211,11 +204,7 @@ impl Part {
     /// finds it (a malformed part, such as a repeated `partialArgs` key, may get another path for `n` or none; never
     /// a panic).
     fn arg_path(&self, n: u32) -> &[u8] {
-        let i = self.arg_paths.partition_point(|(m, _)| *m <= n);
-        match i.checked_sub(1).and_then(|k| self.arg_paths.get(k)) {
-            Some((m, p)) if *m == n => &p[..],
-            _ => &[],
-        }
+        last_at(&self.arg_paths, n).map_or(&[], |p| &p[..])
     }
 
     /// Whether this part signs its turn's model text.
@@ -311,11 +300,7 @@ impl<'b> Walk<'b> {
     /// duplicate `index` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go)
     /// reads it.
     fn cand_of(&self, pos: u32) -> u32 {
-        let i = self.cand_index.partition_point(|(p, _)| *p <= pos);
-        i.checked_sub(1)
-            .and_then(|i| self.cand_index.get(i))
-            .filter(|(p, _)| *p == pos)
-            .map_or(pos, |(_, c)| *c)
+        last_at(&self.cand_index, pos).copied().unwrap_or(pos)
     }
 }
 
@@ -529,12 +514,7 @@ fn push_data(out: &mut Parsed, buf: &[u8], part: &Part, s: JStr, kind: SpanKind,
         out.opaque_parts += 1;
         return;
     }
-    let mut st = Stream::new(kind, new, part.sig);
-    if push_base64(&mut st, buf, s) {
-        out.streams.push(st);
-    } else {
-        out.opaque_parts += 1;
-    }
+    push_base64_single(out, buf, s, kind, new, part.sig, false);
 }
 
 /// Emit a complete part as one stream per string. `text_signed`: its turn's model text is signed.
@@ -600,27 +580,14 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
-/// The role of content `m` (`user` when it has none; `roles` is in walk order, so sorted by index). A duplicate
-/// `role` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
-fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> &'r [u8] {
-    let i = roles.partition_point(|(j, _)| *j <= m);
-    i.checked_sub(1)
-        .and_then(|i| roles.get(i))
-        .filter(|(j, _)| *j == m)
-        .map_or(b"user".as_slice(), |(_, r)| &r[..])
-}
-
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Request);
-    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))?;
+    if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))? {
+        out.truncated = true;
+    }
     w.finish();
     let is_model = |m: u32| matches!(role_of(&w.roles, m), b"model" | b"assistant");
-    let last_model = w
-        .roles
-        .iter()
-        .map(|(m, _)| *m)
-        .filter(|&m| is_model(m))
-        .max();
+    let last_model = last_role(&w.roles, |r| matches!(r, b"model" | b"assistant"));
     let mut signed_msgs: Vec<u32> = w
         .parts
         .iter()
@@ -630,7 +597,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => None,
         })
         .collect();
-    signed_msgs.sort_unstable();
+    signed_msgs.sort();
     signed_msgs.dedup();
     for &s in &w.system_plain {
         push_single(out, buf, s, SpanKind::System, false, false);
@@ -663,7 +630,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Chunk);
-    walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))?;
+    if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))? {
+        out.truncated = true;
+    }
     w.finish();
     let mut signed_cands: Vec<u32> = w
         .parts
@@ -674,7 +643,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => None,
         })
         .collect();
-    signed_cands.sort_unstable();
+    signed_cands.sort();
     signed_cands.dedup();
     for part in &w.parts {
         if let Owner::Cand(c) = part.owner {
@@ -843,7 +812,7 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         let mut w = Walk::new(buf, Mode::Chunk);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is read
         // as far as it goes; a malformed one can't be screened, so the body fails.
-        walk_one(&buf[..ev.data_end], ev.data_start, &mut w)
+        walk_sse_event(buf, &ev, &mut w, out)
             .map_err(|_| ParseError::Malformed("gemini stream event"))?;
         if w.bad_index {
             return Err(ParseError::Malformed("gemini stream event"));
@@ -864,13 +833,18 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
 /// read-only prefix, it is retried from the next element separator that is still inside the prefix: every
 /// window byte is still parsed, only less released context is joined. A failure in the window's own bytes, or
 /// no separator left in the prefix, fails the parse.
-fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
-    let resynced = buf.get(from) == Some(&b',');
-    let (streams, opaque) = (out.streams.len(), out.opaque_parts);
+fn parse_array(
+    buf: &[u8],
+    from: usize,
+    resynced: bool,
+    cx: &Cx<'_>,
+    out: &mut Parsed,
+) -> Result<(), ParseError> {
+    let (streams, opaque, truncated) = (out.streams.len(), out.opaque_parts, out.truncated);
     let mut start = from;
     for _ in 0..RESYNC_TRIES {
         let mut j = Joined::default();
-        match parse_elements(buf, start, cx.prefix_len, out, &mut j) {
+        match parse_elements(buf, start, resynced, cx.prefix_len, out, &mut j) {
             Ok(()) => {
                 j.settle(out, cx);
                 return Ok(());
@@ -886,6 +860,7 @@ fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result
                 };
                 out.streams.truncate(streams);
                 out.opaque_parts = opaque;
+                out.truncated = truncated;
                 start = n;
             }
         }
@@ -923,16 +898,29 @@ impl Visitor<'_> for Check {}
 fn parse_elements(
     buf: &[u8],
     from: usize,
+    resynced: bool,
     prefix_len: usize,
     out: &mut Parsed,
     j: &mut Joined,
 ) -> Result<(), usize> {
     let mut i = from;
-    loop {
-        while i < buf.len() && matches!(buf[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
-            i += 1;
-        }
+    let mut saw_element = false;
+    // A resynced stream starts on the `,` separating the prior element from the first element we parse:
+    // consume that single separator and require an object after it (never `,` or `]`).
+    if resynced && buf.get(i) == Some(&b',') {
+        i = skip_ws(buf, i + 1);
         if i >= buf.len() {
+            out.truncated = true;
+            return Ok(());
+        }
+        if buf[i] != b'{' {
+            return Err(i);
+        }
+    }
+    loop {
+        i = skip_ws(buf, i);
+        if i >= buf.len() {
+            out.truncated = true;
             break;
         }
         if buf[i] == b']' {
@@ -943,8 +931,18 @@ fn parse_elements(
             }
             break;
         }
+        if saw_element {
+            if buf[i] != b',' {
+                return Err(i);
+            }
+            i = skip_ws(buf, i + 1);
+            if i >= buf.len() {
+                out.truncated = true;
+                break;
+            }
+        }
         if buf[i] != b'{' {
-            // Not an element we can read: the elements after it would go unscreened.
+            // Not an element we can read (including leading, duplicate, or trailing commas): fail closed.
             return Err(i);
         }
         let mut w = Walk::new(buf, Mode::Chunk);
@@ -957,9 +955,11 @@ fn parse_elements(
             Ok(End::Complete(end)) => {
                 w.finish();
                 j.chunk(out, buf, &w);
+                saw_element = true;
                 i = end;
             }
             Ok(End::Truncated) => {
+                out.truncated = true;
                 w.finish();
                 j.chunk(out, buf, &w);
                 break;
@@ -1267,7 +1267,7 @@ mod tests {
             ",\r\n{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"tail text\"}],\"role\":\"model\"},",
             "\"finishReason\":\"STOP\"}]}\r\n]",
         );
-        let out = parse(body.as_bytes(), Direction::Output, "application/json");
+        let out = parse_at(body.as_bytes(), Direction::Output, "application/json", 1);
         let t = texts(&out);
         assert_eq!(t.len(), 1);
         assert!(!find(&t, "tail text").3);

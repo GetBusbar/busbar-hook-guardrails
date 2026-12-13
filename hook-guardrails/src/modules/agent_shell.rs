@@ -253,7 +253,8 @@ fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>) {
     let n = text.len();
     let mut line: Vec<u8> = Vec::new();
     let mut count = 0usize;
-    let (mut first, mut last) = (0usize, 0usize);
+    let mut first = 0usize;
+    let mut last;
     let mut j = skip_ws(text, open + 1);
     loop {
         if j >= n {
@@ -617,7 +618,7 @@ fn match_parens(src: &[u8]) -> Vec<(usize, usize)> {
             .filter(|e| e.0 == b'(')
             .map(|e| (e.1, usize::MAX)),
     );
-    pairs.sort_unstable();
+    pairs.sort();
     pairs
 }
 

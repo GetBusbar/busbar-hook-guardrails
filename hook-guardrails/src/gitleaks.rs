@@ -39,7 +39,7 @@ include!(concat!(env!("OUT_DIR"), "/gitleaks_gen.rs"));
 
 /// The global allowlist regexes Gitleaks applies to every rule's secret (13 in v8.30.1), translated by W0g
 /// (ASCII `\d`/`\w`, literal braces escaped; repeats left unbounded: they only run on a candidate's secret).
-pub static GLOBAL_ALLOW: &[&str] = &[
+static GLOBAL_ALLOW: &[&str] = &[
     r"(?i)^true|false|null$",
     r"^(?i:a+|b+|c+|d+|e+|f+|g+|h+|i+|j+|k+|l+|m+|n+|o+|p+|q+|r+|s+|t+|u+|v+|w+|x+|y+|z+|\*+|\.+)$",
     r"^\$(?:(?-u:\d)+|\{(?-u:\d)+\})$",

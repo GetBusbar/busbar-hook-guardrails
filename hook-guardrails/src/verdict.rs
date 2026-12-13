@@ -42,6 +42,10 @@ pub enum RejectReason {
 pub enum FailReason {
     /// A module panicked or errored.
     Module(Arc<str>),
+    /// A module exhausted its decode, assembly, or validation work budget before screening the full input.
+    BudgetExhausted(Arc<str>),
+    /// A guardrail requiring whole-unit delivery received a windowed call.
+    NeedsWhole(Arc<str>),
     /// The deadline passed.
     Deadline,
     /// A mask or strip was needed but the grant is `ro`.
@@ -86,8 +90,10 @@ pub enum Unscreened {
     UnknownFormat,
     /// Deadline hit (tap).
     Deadline,
-    /// A module failed (tap).
+    /// A module failed (tap or gate).
     ModuleError,
+    /// A module exhausted its decode, assembly, or validation budget before screening the full input.
+    BudgetExhausted,
     /// Needs `whole`.
     NeedsWhole,
     /// Tail too short to see a value whole.

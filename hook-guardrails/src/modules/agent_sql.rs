@@ -483,11 +483,13 @@ fn analyse_toks(
             || k.part_starts(t, "utl_http")
             || k.part_starts(t, "utl_tcp")
             || k.part_starts(t, "utl_smtp")
+            || (k.is("load_file") && next.is_some_and(|n| n.is_p(b'(')))
         {
             end = Some(k.e);
-        } else if k.is("load_file") && next.is_some_and(|n| n.is_p(b'(')) {
-            end = Some(k.e);
-        } else if k.is("into") && next.is_some_and(|n| n.is("outfile") || n.is("dumpfile")) {
+        } else if (k.is("into") && next.is_some_and(|n| n.is("outfile") || n.is("dumpfile")))
+            || (k.is("bulk") && next.is_some_and(|n| n.is("insert")))
+            || (k.is("attach") && next.is_some_and(|n| n.is("database")))
+        {
             end = next.map(|n| n.e);
         } else if k.is("load") && next.is_some_and(|n| n.is("data")) {
             end = toks
@@ -496,10 +498,6 @@ fn analyse_toks(
                 .take(3)
                 .find(|x| x.is("infile"))
                 .map(|x| x.e);
-        } else if k.is("bulk") && next.is_some_and(|n| n.is("insert")) {
-            end = next.map(|n| n.e);
-        } else if k.is("attach") && next.is_some_and(|n| n.is("database")) {
-            end = next.map(|n| n.e);
         }
         if let Some(e) = end {
             hits.push(Hit {

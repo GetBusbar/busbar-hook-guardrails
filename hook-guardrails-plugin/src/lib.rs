@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `guardrails` hook as a droppable busbar plugin.
+//! The `guardrails` hook as a droppable busbar plugin: the `cdylib` a signed tarball carries (`kind: hook`,
+//! alias `guardrails`).
 //!
-//! PENDING the 1.6.0 hook ABI (DESIGN E2: `STAGE_SEND`, `S_WIRE_FORMAT`, `S_RELEASE_LEN`, `S_GRANT`,
-//! `PRIOR_TAIL`, `POINT_NOTIFY` for taps). When it lands, this crate maps each send or output call onto
-//! [`busbar_hook_guardrails::Guardrails::screen`] and its [`busbar_hook_guardrails::Verdict`] onto
-//! `abstain` / `rewrite(x′)` / `reject`, and emits the verdict's counters as METRIC records. Nothing else lives
-//! here: all behaviour is in the logic crate.
+//! In 1.6.0 this plugin operates in **detect + block / shadow-audit** mode over Hook ABI revision 2
+//! (`M_ON` sync hot path, zero live stream redaction / `VERB_REWRITE`):
+//!
+//! - **`STAGE_SEND` gate (`POINT_ROUTE`, `S_STAGE = STAGE_SEND`)**: screens upstream-bound wire bytes and
+//!   returns `ABSTAIN` or `REJECT` (pack/definition `mask`/`strip` defaults enforce as `block`).
+//! - **`STAGE_OUTPUT` gate (`POINT_ROUTE`, `S_STAGE = STAGE_OUTPUT`)**: screens response wire bytes (with
+//!   optional `PRIOR_TAIL` and `S_RELEASE_LEN`) and returns `ABSTAIN` or `REJECT`.
+//! - **`POINT_NOTIFY` async tap (`STAGE_SEND` / `STAGE_OUTPUT`)**: shadow-audits traffic, always abstains,
+//!   and emits `METRIC` observations for every detected/would-block/logged/alerted/unscreened counter.
+//!
+//! With the `dropped-in` feature the crate exports [`PLUGIN`] as this image's ONE symbol, `busbar_plugin`,
+//! via `busbar_plugin_sdk::export!`. No `unsafe` exists in this crate.
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub use busbar_hook_guardrails as logic;
+
+/// Hook C-ABI door mapping `STAGE_SEND`, `STAGE_OUTPUT`, and `POINT_NOTIFY` calls onto `Guardrails`.
+pub mod door;
+
+pub use door::{GuardrailsHook, PLUGIN};
+
+/// The exported symbol, behind `dropped-in` (the cdylib image only).
+#[cfg(feature = "dropped-in")]
+mod exported {
+    busbar_plugin_sdk::export!(crate::PLUGIN);
+}

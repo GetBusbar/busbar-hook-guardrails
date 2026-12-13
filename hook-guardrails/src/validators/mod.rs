@@ -11,7 +11,7 @@
 pub type ValidatorFn = fn(&[u8]) -> bool;
 
 mod generated {
-    #![allow(missing_docs, unused_imports)]
+    #![allow(missing_docs)]
     // Family files say `use super::{digits, ValidatorFn}`; `super` is this module.
     use super::{digits, ValidatorFn};
     include!(concat!(env!("OUT_DIR"), "/validators_gen.rs"));

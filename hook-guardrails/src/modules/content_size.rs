@@ -122,7 +122,7 @@ impl ModuleInstance for Size {
                 }
             }
         }
-        per_msg.sort_unstable_by_key(|&(m, _)| m);
+        per_msg.sort_by_key(|&(m, _)| m);
         for group in per_msg.chunk_by(|a, b| a.0 == b.0) {
             let n = group
                 .iter()

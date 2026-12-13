@@ -238,21 +238,14 @@ enum Atom {
     Group,
 }
 
-/// The cap for an unbounded repeat (`*`, `+`, `{n,}`) of `atom` with minimum `min` (GUARDRAILS §1.1):
-/// a lower bound of 64 or more marks a key or token body (8192); otherwise whitespace 64, an ASCII class 4096,
-/// any-character or a negated class 256 (each copy compiles to several UTF-8 states), a group 64.
-fn cap_for(atom: Atom, min: usize) -> usize {
-    let cap = if min >= 64 {
-        8192
-    } else {
-        match atom {
-            Atom::Space => 64,
-            Atom::Ascii => 4096,
-            Atom::Any => 256,
-            Atom::Group | Atom::None => 64,
-        }
-    };
-    cap.max(min)
+/// Maximum finite repeat span (`max - min`) allowed to unroll in the NFA. `regex-automata` compiles
+/// unbounded repeats (`*`, `+`, `{n,}`) into O(1) Thompson NFA states, whereas huge finite caps like
+/// `{64,8192}` unroll thousands of NFA states and inflate compile time and memory.
+fn max_unroll_for(atom: Atom) -> usize {
+    match atom {
+        Atom::Space | Atom::Ascii => 256,
+        Atom::Any | Atom::Group | Atom::None => 64,
+    }
 }
 
 /// A translated regex.
@@ -614,8 +607,16 @@ fn translate(src: &str, cap: bool) -> Translated {
                         '?' => (0, Some(1), 1),
                         _ => rep.unwrap_or((0, None, 1)),
                     };
-                    if cap && max.is_none() {
-                        let _ = write!(out, "{{{min},{}}}", cap_for(last, min));
+                    if cap {
+                        // Keep unbounded repeats (`*`, `+`, `{n,}`) un-unrolled: regex-automata executes them
+                        // in linear time with O(1) NFA states. Collapse huge finite spans (`{n,m}` where
+                        // `m - n > MAX_FINITE_REPEAT_SPAN`) into `{n,}` so they never explode the NFA.
+                        match max {
+                            Some(m) if m.saturating_sub(min) > max_unroll_for(last) => {
+                                let _ = write!(out, "{{{min},}}");
+                            }
+                            _ => out.extend(&s[i..i + n]),
+                        }
                     } else {
                         out.extend(&s[i..i + n]);
                     }

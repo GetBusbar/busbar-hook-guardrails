@@ -426,7 +426,7 @@ fn dest_stops(t: &[u8], closes: &HashMap<usize, usize>) -> HashMap<usize, usize>
     if starts.is_empty() {
         return stops;
     }
-    starts.sort_unstable();
+    starts.sort();
     starts.dedup();
     // Open destinations and the parenthesis depth (relative to `d`) at their start, oldest first. A `)` at
     // the depth a destination started at closes it, so the depths never decrease from front to back.

@@ -1,0 +1,111 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "pack": {
+      "type": "string",
+      "description": "The pack this instance starts from (GUARDRAILS §8). Operator keys in `rules` always win over the pack. In 1.6.0 (detect + block / shadow-audit only), pack defaults that request masking or stripping enforce as `block` at a gate and shadow-audit at a tap.",
+      "enum": [
+        "agent-safety",
+        "coding-agents",
+        "eu-national-ids",
+        "health-identifiers",
+        "india-identifiers",
+        "owasp-llm-top-10",
+        "payment-cards"
+      ]
+    },
+    "default_mode": {
+      "$ref": "#/$defs/mode",
+      "description": "The mode for guardrails no key names. Default: monitor."
+    },
+    "rules": {
+      "type": "object",
+      "description": "Operator keys: a guardrail id, `id/variant`, `id/prefix*`, `@family` or `category.*`. The most specific key wins.",
+      "additionalProperties": { "$ref": "#/$defs/rule" }
+    },
+    "opaque": {
+      "type": "string",
+      "enum": ["pass", "reject"],
+      "description": "Parts no detector can read (images, PDFs, audio): pass and count as `binary` (default), or a gate refuses."
+    },
+    "signed_finding": {
+      "type": "string",
+      "enum": ["log", "block"],
+      "description": "A finding inside a signed span, which is never edited: count only (default) or refuse."
+    },
+    "split_finding": {
+      "type": "string",
+      "enum": ["count", "block"],
+      "description": "A value split across windows: count `split_unmasked` (default), or refuse."
+    },
+    "block_scope": {
+      "type": "string",
+      "enum": ["new", "all"],
+      "description": "`new` (default): a block applies to new spans only and history findings are shadow-audited. `all`: any span blocks."
+    },
+    "count": {
+      "type": "string",
+      "enum": ["new"],
+      "description": "Which spans increment counters: `new` (the only implemented value)."
+    },
+    "default_region": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Regions (ISO 3166-1 alpha-2) whose national phone formats are recognised."
+    },
+    "refuse_logprobs": {
+      "type": "boolean",
+      "description": "Refuse requests that ask for logprobs (Console sets it when a windowed output gate enforces)."
+    },
+    "params": {
+      "type": "object",
+      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Guardrails that take them report nothing until they are set."
+    }
+  },
+  "$defs": {
+    "mode": {
+      "type": "string",
+      "enum": ["monitor", "enforce"]
+    },
+    "action": {
+      "type": "string",
+      "enum": ["off", "log", "alert", "block"],
+      "description": "1.6.0 ships detect + block / shadow-audit only (no live redaction / rewrite)."
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "$ref": "#/$defs/mode" },
+        "action": { "$ref": "#/$defs/action" },
+        "action_by_kind": {
+          "type": "object",
+          "description": "Per span kind actions; beat `action` inside the same layer.",
+          "propertyNames": {
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "reasoning",
+              "tool_call",
+              "tool_args",
+              "tool_result",
+              "tool_description",
+              "agent_message",
+              "transcript",
+              "url"
+            ]
+          },
+          "additionalProperties": { "$ref": "#/$defs/action" }
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Overrides the definition's threshold (0..=1)."
+        }
+      }
+    }
+  }
+}

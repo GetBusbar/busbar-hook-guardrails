@@ -9,15 +9,20 @@ publish.workspace = true
 description = "First-party kind:hook plugin cdylib: busbar's packaged guardrails (module: guardrails), packaged as a droppable busbar plugin."
 
 [lib]
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what the unit tests link (a cdylib-only package builds a trivial test harness and never produces the
+# library).
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# The dropped-in export. Wired when the 1.6.0 send/output hook ABI lands (DESIGN E2); until then this crate
-# only re-exports the logic.
+# THE DROPPED-IN IMAGE: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it. OFF by default; the release image step turns it on for this package only.
 dropped-in = []
 
 [lints]
 workspace = true
 
 [dependencies]
+# THE LOGIC, same repo: every behaviour lives there; this crate is the door (door.rs) and the export.
 busbar-hook-guardrails = { path = "../hook-guardrails" }
+busbar-plugin-sdk = { workspace = true }

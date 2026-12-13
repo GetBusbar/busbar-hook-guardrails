@@ -11,14 +11,15 @@ use crate::adapters::{self, Cx, Parsed};
 use crate::compile::{compile, Compiled};
 use crate::def::{Definition, PackDef};
 use crate::framing::Framing;
-use crate::modules::CallCx;
+use crate::modules::{CallCx, ModuleOutcome, Sha256Fn};
 use crate::registry;
-use crate::rewrite::{self, Edits, Op};
-use crate::scan::{scan_stream, Finding, ModuleError, Scratch as ScanScratch};
+use crate::scan::{scan_stream, Finding, ModuleError, ModuleErrorKind, Scratch as ScanScratch};
 use crate::settings::{BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding};
 use crate::types::{Action, Direction, Grant, Mode, Role, SpanKind};
 use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreened, Verdict};
-use crate::view::{Enc, RawPiece, Stream};
+#[cfg(test)]
+use crate::view::RawPiece;
+use crate::view::{Enc, Stream};
 
 /// One call's input: the wire bytes and core's facts (DESIGN §2.2).
 #[derive(Clone, Copy, Debug)]
@@ -79,10 +80,29 @@ fn slot(role: Role, dir: Direction) -> usize {
 }
 
 impl Guardrails {
-    /// Open from the settings document. Every pattern, validator and module named is compiled here, so a bad
-    /// setting fails at open, never on traffic.
+    /// Open from the settings document in 1.6.0 detect + block / shadow-audit mode (zero live redaction /
+    /// `VERB_REWRITE` across both shipped artifacts).
+    ///
+    /// Every pattern, validator and module named is compiled here, so a bad setting fails at open, never on
+    /// traffic. Explicit operator `mask` / `strip` actions in `rules` are rejected at open so the settings
+    /// contract and runtime match; pack and definition `mask` / `strip` defaults enforce as `block` at a gate
+    /// and shadow-audit at a tap.
     pub fn open(settings_json: &[u8]) -> Result<Guardrails, String> {
         let settings = Settings::parse(settings_json)?;
+        for (key, rule) in &settings.rules {
+            if matches!(rule.action, Some(Action::Mask | Action::Strip)) {
+                return Err(format!(
+                    "settings: rules.{key}.action: mask/strip redaction is not enabled in 1.6.0 (use off, log, alert, or block)"
+                ));
+            }
+            for (kind, action) in &rule.action_by_kind {
+                if matches!(action, Action::Mask | Action::Strip) {
+                    return Err(format!(
+                        "settings: rules.{key}.action_by_kind.{kind:?}: mask/strip redaction is not enabled in 1.6.0 (use off, log, alert, or block)"
+                    ));
+                }
+            }
+        }
         let cat = registry::catalogue()?;
         settings.check(&cat.definitions)?;
         let pack = match &settings.pack {
@@ -112,6 +132,11 @@ impl Guardrails {
         Ok(g)
     }
 
+    /// Alias for [`Guardrails::open`]: 1.6.0 always runs in detect + block / shadow-audit mode.
+    pub fn open_block_only(settings_json: &[u8]) -> Result<Guardrails, String> {
+        Self::open(settings_json)
+    }
+
     fn compiled_for(&self, role: Role, dir: Direction) -> Result<&Compiled, &String> {
         self.compiled[slot(role, dir)]
             .get_or_init(|| {
@@ -134,10 +159,27 @@ impl Guardrails {
 
     /// Screen one call.
     pub fn screen(&self, input: &Input<'_>, scratch: &mut Scratch) -> Verdict {
+        self.screen_with_sha256(input, scratch, None)
+    }
+
+    /// Screen one call with a host-supplied FIPS SHA-256 digester (used for `injection.tool-description` pinning).
+    pub fn screen_with_sha256(
+        &self,
+        input: &Input<'_>,
+        scratch: &mut Scratch,
+        sha256: Option<Sha256Fn<'_>>,
+    ) -> Verdict {
         let mut counts = Vec::new();
         let decision = match self.compiled_for(input.role, input.direction) {
-            Ok(c) => self.screen_with(c, input, scratch, &mut counts),
-            Err(_) => Decision::Fail(FailReason::Malformed),
+            Ok(c) => self.screen_with(c, input, sha256, scratch, &mut counts),
+            Err(_) => {
+                counts.push(Count {
+                    metric: Metric::Unscreened(Unscreened::ModuleError),
+                    guardrail: None,
+                    direction: input.direction,
+                });
+                Decision::Fail(FailReason::Malformed)
+            }
         };
         let decision = match (input.role, decision) {
             // A tap never changes traffic.
@@ -151,6 +193,7 @@ impl Guardrails {
         &self,
         c: &Compiled,
         input: &Input<'_>,
+        sha256: Option<Sha256Fn<'_>>,
         scratch: &mut Scratch,
         counts: &mut Vec<Count>,
     ) -> Decision {
@@ -174,7 +217,7 @@ impl Guardrails {
         }
 
         // Adapter.
-        let adapter = match adapters::for_format(input.wire_format) {
+        let adapter = match adapters::for_format_with_path(input.wire_format, input.path) {
             Some(a) => a,
             None => {
                 if is_textual(input.content_type) {
@@ -281,7 +324,9 @@ impl Guardrails {
                 parsed.degraded = true;
                 count(counts, Metric::Unscreened(Unscreened::Degraded), None);
             }
-        } else if adapter.parse(buf, &cx, &mut parsed).is_err() {
+        } else if adapter.parse(buf, &cx, &mut parsed).is_err()
+            || (input.is_final && parsed.truncated)
+        {
             count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
             return if gate {
                 Decision::Fail(FailReason::Malformed)
@@ -319,20 +364,22 @@ impl Guardrails {
                     input.path,
                     input.deadline,
                     continued,
+                    sha256,
                     &mut scratch.scan,
                     &mut scratch.findings,
                     &mut scratch.errors,
                 )
             };
             if expired {
+                count(counts, Metric::Unscreened(Unscreened::Deadline), None);
                 if gate {
                     return Decision::Fail(FailReason::Deadline);
                 }
-                count(counts, Metric::Unscreened(Unscreened::Deadline), None);
                 return Decision::Abstain;
             }
         }
-        // Whole-call module checks (size, parameter limits).
+        // Whole-call module checks (size, parameter limits, tool-args schema).
+        let is_whole = input.is_final && input.prior_tail.is_empty();
         let mut whole: Vec<(u32, Arc<str>)> = Vec::new();
         {
             // A resyncing stream gives modules its resynced buffer, so an event or element straddling the window
@@ -355,19 +402,43 @@ impl Guardrails {
             for cm in &c.modules {
                 // The deadline is checked before each whole-call module too, as before each stream.
                 if input.deadline.is_some_and(|d| Instant::now() >= d) {
+                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
                     if gate {
                         return Decision::Fail(FailReason::Deadline);
                     }
-                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
                     return Decision::Abstain;
                 }
-                let mut out = Vec::new();
-                let r = catch_unwind(AssertUnwindSafe(|| cm.instance.check_call(&ccx, &mut out)));
-                if r.is_err() {
-                    scratch.errors.push(ModuleError {
-                        gid: cm.gid.clone(),
-                    });
+                if cm.instance.requires_whole(dir) && !is_whole {
+                    count(
+                        counts,
+                        Metric::Unscreened(Unscreened::NeedsWhole),
+                        Some(&cm.gid),
+                    );
+                    if gate {
+                        return Decision::Fail(FailReason::NeedsWhole(cm.gid.clone()));
+                    }
                     continue;
+                }
+                let mut out = Vec::new();
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    cm.instance
+                        .check_call_with_sha256_checked(&ccx, sha256, &mut out)
+                }));
+                match r {
+                    Err(_) => {
+                        scratch.errors.push(ModuleError {
+                            gid: cm.gid.clone(),
+                            kind: ModuleErrorKind::Panic,
+                        });
+                        continue;
+                    }
+                    Ok(ModuleOutcome::BudgetExhausted) => {
+                        scratch.errors.push(ModuleError {
+                            gid: cm.gid.clone(),
+                            kind: ModuleErrorKind::BudgetExhausted,
+                        });
+                    }
+                    Ok(ModuleOutcome::Complete) => {}
                 }
                 for f in out {
                     if let Some(&(_, vi)) = cm.variants.iter().find(|(id, _)| **id == *f.variant) {
@@ -376,18 +447,31 @@ impl Guardrails {
                 }
             }
         }
-        if let Some(e) = scratch.errors.first() {
-            if gate {
+        for e in &scratch.errors {
+            let reason = match e.kind {
+                ModuleErrorKind::Panic => Unscreened::ModuleError,
+                ModuleErrorKind::BudgetExhausted => Unscreened::BudgetExhausted,
+            };
+            count(counts, Metric::Unscreened(reason), Some(&e.gid));
+        }
+        if gate {
+            if let Some(e) = scratch
+                .errors
+                .iter()
+                .find(|e| e.kind == ModuleErrorKind::Panic)
+            {
                 return Decision::Fail(FailReason::Module(e.gid.clone()));
             }
-            for e in &scratch.errors {
-                count(
-                    counts,
-                    Metric::Unscreened(Unscreened::ModuleError),
-                    Some(&e.gid),
-                );
-            }
         }
+        let budget_exhausted_gid = if gate {
+            scratch
+                .errors
+                .iter()
+                .find(|e| e.kind == ModuleErrorKind::BudgetExhausted)
+                .map(|e| e.gid.clone())
+        } else {
+            None
+        };
 
         // Whole-call findings: no range to edit, so any enforcing action blocks. They belong to no single
         // kind: the strongest action across the variant's kinds applies.
@@ -444,24 +528,15 @@ impl Guardrails {
             }
         }
 
-        // An AWS event-stream frame whose prelude is already released can't be rebuilt, so nothing before the
-        // first whole frame of the content is editable: a value there is handled as split (GUARDRAILS §2).
+        // An AWS event-stream frame whose prelude is already released precedes the first whole frame of the
+        // content: a finding starting before that point is counted as split (GUARDRAILS §2).
         let editable_from = if framing == Framing::EventStream && !groups.is_empty() {
             crate::framing::first_frame(buf, prefix_len).unwrap_or(buf.len())
         } else {
             prefix_len
         };
-        // ... and nothing in a trailing frame cut off by the end of the window: it can't be rebuilt either.
-        let editable_to = if framing == Framing::EventStream && !groups.is_empty() {
-            crate::framing::whole_frames_end(buf, editable_from)
-        } else {
-            buf.len()
-        };
         let release_len = input.release_len.unwrap_or(input.bytes.len());
         let holdback_follows = release_len < input.bytes.len() && !input.is_final;
-        let mut edits = Edits::default();
-        // Where a degraded window's strings are, built on its first edit.
-        let mut raw_json: Option<RawJson> = None;
 
         for g in &groups {
             let st = &parsed.streams[g.stream as usize];
@@ -530,7 +605,7 @@ impl Guardrails {
                 }
             }
 
-            let Some((mut action, avar)) = act else {
+            let Some((action, avar)) = act else {
                 // Nothing enforce-mode enforcing. Monitor-mode findings count what enforcing would do (GUARDRAILS
                 // §3 rule 4): the strongest monitor-mode action among the members, for that member's guardrail.
                 // A label that only logs or alerts counts its own outcome too.
@@ -565,29 +640,33 @@ impl Guardrails {
                 }
                 continue;
             }
-            // A block edits nothing, so a block in a new signed span is enforced like any other (GUARDRAILS §1.1);
-            // `signed_finding` governs the mask- and strip-level findings that would have to edit it (§2).
-            if st.signed && !(action == Action::Block && st.new) {
-                // `signed_finding: block` applies to new spans; in history a signed finding is only logged.
-                if self.scope.signed_finding == SignedFinding::Block && st.new {
+            // 1.6.0 ships detect + block / shadow-audit only: pack/definition mask & strip defaults
+            // enforce as block at a gate (never emitting VERB_REWRITE).
+            let action = if matches!(action, Action::Mask | Action::Strip) {
+                Action::Block
+            } else {
+                action
+            };
+            // Evaluate `block_scope` before signed-span handling so `block_scope: all` blocks on signed
+            // history spans too (a block edits nothing), while `block_scope: new` shadow-audits history
+            // spans and emits shadow counts cleanly.
+            let block_applies =
+                st.new || dir != Direction::Send || self.scope.block_scope == BlockScope::All;
+            if action == Action::Block && !block_applies {
+                if !held {
                     count(counts, Metric::Detected, Some(&gid));
-                    count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
-                    return Decision::Reject(RejectReason::Signed(agid));
-                }
-                if counted && !held {
-                    count(counts, Metric::Detected, Some(&gid));
-                    count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                    if st.signed {
+                        count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                    }
                     count(counts, Metric::Logged, Some(&agid));
                 }
                 continue;
             }
-            if action == Action::Block
-                && dir == Direction::Send
-                && !st.new
-                && self.scope.block_scope == BlockScope::New
-            {
-                // History: a block would refuse every later turn; mask instead (GUARDRAILS §2).
-                action = Action::Mask;
+            if st.signed && self.scope.signed_finding == SignedFinding::Block {
+                count(counts, Metric::Detected, Some(&gid));
+                count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                count(counts, Metric::Blocked, Some(&agid));
+                return Decision::Reject(RejectReason::Signed(agid));
             }
             // The action applies over the union of the enforcing members' spans (GUARDRAILS §3 rule 3), never over
             // text only a logging or monitor-mode member widened the group to, so those spans alone decide whether
@@ -603,22 +682,13 @@ impl Guardrails {
                     _ => ranges.push((m.start, m.end)),
                 }
             }
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
+            let mut lo = usize::MAX;
             for &(s, e) in &ranges {
                 for p in st.raw_pieces(s, e) {
                     lo = lo.min(p.1 as usize);
-                    hi = hi.max(p.2 as usize);
                 }
             }
-            // An AWS event-stream frame cut off by the end of the window can't be rebuilt, so no edit can reach
-            // into it. A finding in the held-back tail whose cut frame starts there too leads the next window, where
-            // that frame is whole, and is handled there; otherwise the part in it is handled as split (GUARDRAILS §2).
-            let cut = matches!(action, Action::Mask | Action::Strip) && hi > editable_to;
-            let release_end = prefix_len + release_len;
-            if cut && holdback_follows && lo >= release_end && editable_to >= release_end {
-                continue;
-            }
-            let straddles = lo < editable_from || cut;
+            let straddles = lo < editable_from;
             if straddles && self.scope.split_finding == SplitFinding::Block {
                 count(counts, Metric::Detected, Some(&gid));
                 count(
@@ -626,95 +696,28 @@ impl Guardrails {
                     Metric::Unscreened(Unscreened::SplitUnmasked),
                     Some(&agid),
                 );
+                count(counts, Metric::Blocked, Some(&agid));
                 return Decision::Reject(RejectReason::Split(agid));
             }
-            match action {
-                Action::Block => {
-                    count(counts, Metric::Detected, Some(&gid));
-                    if straddles {
-                        // Part of the value was already released before the block.
-                        count(
-                            counts,
-                            Metric::Unscreened(Unscreened::SplitUnmasked),
-                            Some(&agid),
-                        );
-                    }
-                    count(counts, Metric::Blocked, Some(&agid));
-                    return Decision::Reject(RejectReason::Blocked(agid));
+            if action == Action::Block {
+                count(counts, Metric::Detected, Some(&gid));
+                if straddles {
+                    // Part of the value was already released before the block.
+                    count(
+                        counts,
+                        Metric::Unscreened(Unscreened::SplitUnmasked),
+                        Some(&agid),
+                    );
                 }
-                Action::Mask | Action::Strip => {
-                    if input.grant == Grant::Ro {
-                        return Decision::Fail(FailReason::Grant);
-                    }
-                    // A raw-scanned (degraded) JSON window: an edit that cuts an escape, covers a quote or lies
-                    // outside a string would leave invalid JSON, so the gate fails closed instead.
-                    if parsed.degraded {
-                        let json: &RawJson = raw_json.get_or_insert_with(|| RawJson::new(buf));
-                        if !ranges.iter().all(|&(s, e)| {
-                            raw_edit_safe(buf, &st.raw_pieces(s, e), prefix_len, json)
-                        }) {
-                            return Decision::Fail(FailReason::Malformed);
-                        }
-                    }
-                    let op = if action == Action::Mask {
-                        Op::Mask(&av.mask)
-                    } else {
-                        Op::Strip
-                    };
-                    let mut edited = false;
-                    for &(s, e) in &ranges {
-                        edited |= rewrite::add(
-                            &mut edits,
-                            buf,
-                            st,
-                            g.stream,
-                            s,
-                            e,
-                            op,
-                            editable_from,
-                            editable_to,
-                        );
-                    }
-                    // Edited now, so never seen again: counted now, the holdback included. Masked (stripped) is
-                    // counted only when a piece was actually edited.
-                    if counted {
-                        count(counts, Metric::Detected, Some(&gid));
-                        if straddles {
-                            count(
-                                counts,
-                                Metric::Unscreened(Unscreened::SplitUnmasked),
-                                Some(&agid),
-                            );
-                        }
-                        if edited {
-                            count(
-                                counts,
-                                if action == Action::Mask {
-                                    Metric::Masked
-                                } else {
-                                    Metric::Stripped
-                                },
-                                Some(&agid),
-                            );
-                        }
-                    }
-                }
-                _ => {}
+                count(counts, Metric::Blocked, Some(&agid));
+                return Decision::Reject(RejectReason::Blocked(agid));
             }
         }
 
-        if edits.is_empty() {
-            return Decision::Abstain;
+        if let Some(gid) = budget_exhausted_gid {
+            return Decision::Fail(FailReason::BudgetExhausted(gid));
         }
-        let list = rewrite::collect(editable_from, edits, &parsed.streams);
-        if framing == Framing::EventStream {
-            // Edited frames carry new lengths and CRCs; an edit that can't be reframed fails closed.
-            return match crate::framing::rebuild_event_stream(buf, prefix_len, &list) {
-                Ok(x) => Decision::Rewrite(x),
-                Err(_) => Decision::Fail(FailReason::Malformed),
-            };
-        }
-        Decision::Rewrite(rewrite::splice(buf, prefix_len, list))
+        Decision::Abstain
     }
 }
 
@@ -797,6 +800,7 @@ fn raw_window(buf: &[u8], prefix_len: usize, kind: SpanKind, open: bool) -> Stre
 /// Where the strings of a raw-scanned JSON window are. The window starts mid-document, so whether its first byte
 /// is inside a string is inferred: outside strings, JSON holds only structure, numbers and literals. When both
 /// readings (or neither) fit, it is unknown.
+#[cfg(test)]
 struct RawJson {
     /// Offsets of the unescaped quotes.
     quotes: Vec<usize>,
@@ -804,6 +808,7 @@ struct RawJson {
     starts_inside: Option<bool>,
 }
 
+#[cfg(test)]
 impl RawJson {
     fn new(buf: &[u8]) -> RawJson {
         let mut quotes = Vec::new();
@@ -866,6 +871,7 @@ impl RawJson {
 
 /// Whether reading `quotes` as the window's unescaped quotes fits JSON. Region k runs between quote k-1 and quote
 /// k; if the first byte is outside a string, even regions are outside, and must hold only bytes JSON allows there.
+#[cfg(test)]
 fn fits(buf: &[u8], quotes: &[usize], first_outside: bool) -> bool {
     let mut start = 0;
     for k in 0..=quotes.len() {
@@ -880,6 +886,7 @@ fn fits(buf: &[u8], quotes: &[usize], first_outside: bool) -> bool {
 }
 
 /// A byte JSON allows outside strings: whitespace, structure, numbers and the letters of `true`, `false`, `null`.
+#[cfg(test)]
 fn json_outside(b: u8) -> bool {
     b.is_ascii_digit() || b" \t\n\r{}[],:-+.eEtrufalsn".contains(&b)
 }
@@ -888,6 +895,7 @@ fn json_outside(b: u8) -> bool {
 /// released context and never edited. No edited piece may start or end inside an escape, contain an unescaped
 /// quote (it could cover structure), or lie outside a string (a bare number or literal). Whole escapes inside a
 /// piece are replaced with it and are safe.
+#[cfg(test)]
 fn raw_edit_safe(buf: &[u8], pieces: &[RawPiece], from: usize, json: &RawJson) -> bool {
     pieces
         .iter()
@@ -902,12 +910,14 @@ fn raw_edit_safe(buf: &[u8], pieces: &[RawPiece], from: usize, json: &RawJson) -
 }
 
 /// The number of consecutive backslashes right before `at`.
+#[cfg(test)]
 fn backslashes_before(buf: &[u8], at: usize) -> usize {
     buf[..at].iter().rev().take_while(|&&b| b == b'\\').count()
 }
 
 /// Whether offset `at` falls strictly inside a JSON escape: right after an escaping backslash, or inside the
 /// `u` and four hex digits of a `\uXXXX` escape.
+#[cfg(test)]
 fn inside_escape(buf: &[u8], at: usize) -> bool {
     if at == 0 {
         return false;

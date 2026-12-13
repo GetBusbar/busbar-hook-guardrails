@@ -37,8 +37,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{
-    is_text_media, push_base64, push_json, push_single, sse_events, tag_msg, value, Adapter, Cx,
-    ParseError, Parsed,
+    is_text_media, push_base64_single, push_json, push_single, sse_events, tag_msg, value, Adapter,
+    Cx, ParseError, Parsed,
 };
 use crate::json::{JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -579,25 +579,13 @@ impl ArtJoin {
     }
 }
 
+work_counter!();
+
 #[cfg(test)]
 thread_local! {
-    /// Lookups and stream closes done so far on this thread (tests only), so a test can bound the work without a
-    /// clock.
-    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Parts visited during multi-event batch emission (tests only), to verify linear O(N) grouping.
     static BATCH_PART_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-
-/// Count `n` units of work (tests only).
-#[cfg(test)]
-fn work(n: u64) {
-    WORK.with(|w| w.set(w.get() + n));
-}
-
-/// Count `n` units of work: a no-op outside tests.
-#[cfg(not(test))]
-#[inline(always)]
-fn work(_: u64) {}
 
 #[cfg(test)]
 fn note_batch_part_visit() {
@@ -648,9 +636,8 @@ fn emit_part(
     if part.is(b"file") {
         let text = part.text_media;
         for &s in &part.bytes {
-            let mut st = Stream::new(kind, new, false);
-            if text && push_base64(&mut st, buf, s) {
-                out.streams.push(st);
+            if text {
+                push_base64_single(out, buf, s, kind, new, false, false);
             } else {
                 out.opaque_parts += 1;
             }
@@ -736,7 +723,9 @@ fn emit(d: &Doc<'_>, out: &mut Parsed, mut arts: Option<&mut ArtJoin>, ev_close_
 
 fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
     let mut d = Doc::new(buf, request);
-    super::walk_one(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))?;
+    if super::walk_one(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))? {
+        out.truncated = true;
+    }
     emit(&d, out, None, 0);
     Ok(())
 }
@@ -747,7 +736,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         let mut d = Doc::new(buf, false);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
-        super::walk_one(&buf[..ev.data_end], ev.data_start, &mut d)
+        super::walk_sse_event(buf, &ev, &mut d, out)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, out, Some(&mut arts), ev.data_end.saturating_sub(1));
     }
@@ -759,17 +748,7 @@ mod tests {
     use super::*;
 
     fn parse(buf: &[u8], direction: Direction, content_type: &str) -> Parsed {
-        let cx = Cx {
-            direction,
-            path: "/a2a",
-            content_type,
-            prefix_len: 0,
-            continued: false,
-            is_final: true,
-        };
-        let mut out = Parsed::default();
-        ADAPTER.parse(buf, &cx, &mut out).expect("parse");
-        out
+        super::super::test_parse(&ADAPTER, buf, direction, "/a2a", content_type)
     }
 
     /// The parse's result and the work it counted.

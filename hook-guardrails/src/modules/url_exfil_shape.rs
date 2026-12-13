@@ -308,7 +308,9 @@ impl ExfilShape {
         }
         let mut encoded = false;
         if let Some(mut segs) = u.path_segments() {
-            encoded = segs.any(encoded_segment);
+            encoded = segs.any(|s| {
+                encoded_segment(s) || (s.contains('%') && encoded_segment(&pct_decode(s)))
+            });
         }
         let mut entropy_hit = false;
         let mut key_hit = false;
@@ -384,7 +386,13 @@ impl ModuleInstance for ExfilShape {
                 continue;
             };
             let mut e = s + plen;
-            while e < text.len() && is_url_byte(text[e]) {
+            let mut in_bracket = false;
+            while e < text.len() && (is_url_byte(text[e]) || (in_bracket && text[e] == b']')) {
+                if text[e] == b'[' {
+                    in_bracket = true;
+                } else if text[e] == b']' {
+                    in_bracket = false;
+                }
                 e += 1;
             }
             // Trailing punctuation and an unbalanced closing parenthesis are not part of the URL (GFM).

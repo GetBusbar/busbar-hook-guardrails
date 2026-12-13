@@ -25,8 +25,8 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
         serde_json::Value::Object(m) if m.is_empty() => {}
         _ => {
             return Err(format!(
-                "{}: this guardrail takes no params (got {})",
-                cx.guardrail, cx.params
+                "{}: this guardrail takes no params",
+                cx.guardrail
             ))
         }
     }
@@ -82,19 +82,148 @@ fn is_spec_tag(c: char) -> bool {
     matches!(c as u32, 0xE0030..=0xE0039 | 0xE0061..=0xE007A)
 }
 
-/// A run of tag characters that is exactly one emoji tag sequence's tail: a black flag before it, one to
-/// `MAX_TAG_SPEC` letter or digit tags, then the cancel tag.
-fn valid_emoji_tags(prev: Option<char>, run: &[(usize, char)]) -> bool {
-    if prev != Some(BLACK_FLAG) {
-        return false;
+/// Streaming state for the currently active run of hidden characters (strict O(1) memory).
+struct ActiveRun {
+    /// Leading class of the run.
+    class: Class,
+    /// Character immediately preceding the run (for emoji black-flag tag validation).
+    prev: Option<char>,
+    /// Start byte offset of the run.
+    start: usize,
+    /// End byte offset of the run.
+    end: usize,
+    /// Number of characters in the run.
+    len: usize,
+    /// Whether the run combines multiple invisible classes (`ZeroWidth`, `VarSel`, `Mark`).
+    mixed: bool,
+    /// First `MAX_TAG_SPEC + 2` tag chars when `class == Class::Tag` (enough to prove/disprove emoji flag).
+    tag_sample: [char; MAX_TAG_SPEC + 2],
+    tag_sample_len: usize,
+    /// Current same-class subrun within an invisible run (for mixed-run sub-findings).
+    sub_class: Class,
+    sub_start: usize,
+    sub_end: usize,
+    sub_len: usize,
+}
+
+impl ActiveRun {
+    fn new(class: Class, prev: Option<char>, off: usize, c: char) -> Self {
+        let end = off + c.len_utf8();
+        let mut tag_sample = ['\0'; MAX_TAG_SPEC + 2];
+        let tag_sample_len = if class == Class::Tag {
+            tag_sample[0] = c;
+            1
+        } else {
+            0
+        };
+        Self {
+            class,
+            prev,
+            start: off,
+            end,
+            len: 1,
+            mixed: false,
+            tag_sample,
+            tag_sample_len,
+            sub_class: class,
+            sub_start: off,
+            sub_end: end,
+            sub_len: 1,
+        }
     }
-    let Some((&(_, last), spec)) = run.split_last() else {
-        return false;
+
+    fn can_join(&self, off: usize, k: Class) -> bool {
+        off == self.end && (k == self.class || (invisible(self.class) && invisible(k)))
+    }
+
+    fn push(&mut self, off: usize, c: char, k: Class, out: &mut Vec<ModFinding>) {
+        let char_end = off + c.len_utf8();
+        self.end = char_end;
+        self.len += 1;
+        if self.class == Class::Tag && self.tag_sample_len < self.tag_sample.len() {
+            self.tag_sample[self.tag_sample_len] = c;
+            self.tag_sample_len += 1;
+        }
+        if k == self.sub_class {
+            self.sub_end = char_end;
+            self.sub_len += 1;
+        } else {
+            self.mixed = true;
+            emit_sub(
+                self.sub_class,
+                self.sub_start,
+                self.sub_end,
+                self.sub_len,
+                out,
+            );
+            self.sub_class = k;
+            self.sub_start = off;
+            self.sub_end = char_end;
+            self.sub_len = 1;
+        }
+    }
+
+    fn finish(self, out: &mut Vec<ModFinding>) {
+        if self.mixed {
+            emit_sub(self.sub_class, self.sub_start, self.sub_end, self.sub_len, out);
+        }
+        let (variant, confidence) = match self.class {
+            _ if self.mixed => {
+                if self.len >= 3 {
+                    ("zero-width-run", 0.9)
+                } else {
+                    ("", 0.0)
+                }
+            }
+            Class::Tag => {
+                let valid = self.prev == Some(BLACK_FLAG)
+                    && self.len >= 2
+                    && self.len <= MAX_TAG_SPEC + 1
+                    && self.tag_sample_len == self.len
+                    && self.tag_sample[self.len - 1] == CANCEL_TAG
+                    && self.tag_sample[..self.len - 1]
+                        .iter()
+                        .all(|&c| is_spec_tag(c));
+                if valid {
+                    ("", 0.0)
+                } else {
+                    ("tag-chars", 0.97)
+                }
+            }
+            Class::Override => ("bidi-override", 0.97),
+            Class::Isolate => ("bidi-isolate", 0.9),
+            Class::Mark if self.len >= 2 => ("directional-mark", 0.85),
+            Class::ZeroWidth if self.len >= 3 => ("zero-width-run", 0.9),
+            Class::VarSel if self.len >= 2 => ("variation-selector", 0.92),
+            _ => ("", 0.0),
+        };
+        if !variant.is_empty() {
+            out.push(ModFinding {
+                variant: variant.to_owned(),
+                start: self.start,
+                end: self.end,
+                confidence,
+                decoded: true,
+            });
+        }
+    }
+}
+
+fn emit_sub(sub: Class, start: usize, end: usize, len: usize, out: &mut Vec<ModFinding>) {
+    let (variant, confidence) = match sub {
+        Class::Mark if len >= 2 => ("directional-mark", 0.85),
+        Class::VarSel if len >= 2 => ("variation-selector", 0.92),
+        _ => ("", 0.0),
     };
-    last == CANCEL_TAG
-        && !spec.is_empty()
-        && spec.len() <= MAX_TAG_SPEC
-        && spec.iter().all(|&(_, c)| is_spec_tag(c))
+    if !variant.is_empty() {
+        out.push(ModFinding {
+            variant: variant.to_owned(),
+            start,
+            end,
+            confidence,
+            decoded: true,
+        });
+    }
 }
 
 impl ModuleInstance for HiddenText {
@@ -103,102 +232,41 @@ impl ModuleInstance for HiddenText {
         if bytes.is_ascii() {
             return;
         }
-        // Valid characters with their byte offsets; invalid bytes are skipped and break runs (they sit between
-        // offsets, so a run never spans them).
-        let mut chars: Vec<(usize, char)> = Vec::new();
         let mut off = 0usize;
+        let mut prev: Option<char> = None;
+        let mut active: Option<ActiveRun> = None;
         for chunk in bytes.utf8_chunks() {
             for c in chunk.valid().chars() {
-                chars.push((off, c));
+                let k = classify(c);
+                if k == Class::Other {
+                    if let Some(run) = active.take() {
+                        run.finish(out);
+                    }
+                } else if let Some(ref mut run) = active {
+                    if run.can_join(off, k) {
+                        run.push(off, c, k, out);
+                    } else {
+                        let done = active.replace(ActiveRun::new(k, prev, off, c));
+                        if let Some(r) = done {
+                            r.finish(out);
+                        }
+                    }
+                } else {
+                    active = Some(ActiveRun::new(k, prev, off, c));
+                }
+                prev = Some(c);
                 off += c.len_utf8();
             }
-            off += chunk.invalid().len();
+            if !chunk.invalid().is_empty() {
+                if let Some(run) = active.take() {
+                    run.finish(out);
+                }
+                prev = None;
+                off += chunk.invalid().len();
+            }
         }
-
-        let mut i = 0usize;
-        while i < chars.len() {
-            let class = classify(chars[i].1);
-            if class == Class::Other {
-                i += 1;
-                continue;
-            }
-            // Zero-width characters, variation selectors and directional marks interleaved are one invisible run.
-            let mut mixed = false;
-            let mut j = i + 1;
-            // Adjacent in the bytes: an invalid byte between two characters splits the run.
-            while j < chars.len() && chars[j].0 == chars[j - 1].0 + chars[j - 1].1.len_utf8() {
-                let k = classify(chars[j].1);
-                let joins = k == class || (invisible(class) && invisible(k));
-                if !joins {
-                    break;
-                }
-                mixed |= k != class;
-                j += 1;
-            }
-            let run = &chars[i..j];
-            let len = run.len();
-            if mixed {
-                // A same-class part of a mixed run that meets its own threshold is still reported under its
-                // own variant, so one extra invisible character does not change which action applies.
-                let mut a = 0usize;
-                while a < len {
-                    let sub = classify(run[a].1);
-                    let mut b = a + 1;
-                    while b < len && classify(run[b].1) == sub {
-                        b += 1;
-                    }
-                    let (variant, confidence) = match sub {
-                        Class::Mark if b - a >= 2 => ("directional-mark", 0.85),
-                        Class::VarSel if b - a >= 2 => ("variation-selector", 0.92),
-                        _ => ("", 0.0),
-                    };
-                    if !variant.is_empty() {
-                        let (last_off, last_c) = run[b - 1];
-                        out.push(ModFinding {
-                            variant: variant.to_owned(),
-                            start: run[a].0,
-                            end: last_off + last_c.len_utf8(),
-                            confidence,
-                            decoded: true,
-                        });
-                    }
-                    a = b;
-                }
-            }
-            let (variant, confidence) = match class {
-                _ if mixed => {
-                    if len >= 3 {
-                        ("zero-width-run", 0.9)
-                    } else {
-                        ("", 0.0)
-                    }
-                }
-                Class::Tag => {
-                    let prev = if i > 0 { Some(chars[i - 1].1) } else { None };
-                    if valid_emoji_tags(prev, run) {
-                        ("", 0.0)
-                    } else {
-                        ("tag-chars", 0.97)
-                    }
-                }
-                Class::Override => ("bidi-override", 0.97),
-                Class::Isolate => ("bidi-isolate", 0.9),
-                Class::Mark if len >= 2 => ("directional-mark", 0.85),
-                Class::ZeroWidth if len >= 3 => ("zero-width-run", 0.9),
-                Class::VarSel if len >= 2 => ("variation-selector", 0.92),
-                _ => ("", 0.0),
-            };
-            if !variant.is_empty() {
-                let (last_off, last_c) = run[len - 1];
-                out.push(ModFinding {
-                    variant: variant.to_owned(),
-                    start: run[0].0,
-                    end: last_off + last_c.len_utf8(),
-                    confidence,
-                    decoded: true,
-                });
-            }
-            i = j;
+        if let Some(run) = active {
+            run.finish(out);
         }
     }
 }

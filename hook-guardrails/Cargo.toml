@@ -26,7 +26,6 @@ base64 = { workspace = true }
 smallvec = { workspace = true }
 unicode-normalization = { workspace = true }
 url = { workspace = true }
-jsonschema = { workspace = true }
 
 [build-dependencies]
 toml = { workspace = true }
@@ -34,6 +33,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+sha2 = { workspace = true }
 
 [[bench]]
 name = "screen"

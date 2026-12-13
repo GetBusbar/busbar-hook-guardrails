@@ -105,8 +105,12 @@ cases:
   - name: stopword inside the value
     text: "api_key = Xk9m{-}P2example4RwY7nB3"
     expect: []
-  - name: global allowlist false inside the value
+  - name: secret containing false is not allowlisted
     text: "api_key = Xk9f{-}alse2mP7Lq4ZtRwY"
+    expect:
+      - { variant: generic-api-key, match: "Xk9f{-}alse2mP7Lq4ZtRwY" }
+  - name: exact literal false is allowlisted
+    text: "api_key = false"
     expect: []
   - name: filler value
     text: "api_key = aaaa{-}aaaaaaaaaaaaaaaa"

@@ -19,7 +19,7 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
 use base64::Engine;
 
-use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
 /// The module name.
 pub const NAME: &str = "injection_encoded_payload";
@@ -144,7 +144,7 @@ fn phrase_ranges(ac: &AhoCorasick, hay: &[u8]) -> Vec<(usize, usize)> {
         .map(|m| (m.start(), m.end()))
         .filter(|&(s, e)| (s == 0 || hay[s - 1] == b' ') && (e == hay.len() || hay[e] == b' '))
         .collect();
-    v.sort_unstable();
+    v.sort();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(v.len());
     for (s, e) in v {
         match merged.last_mut() {
@@ -187,6 +187,7 @@ fn parse_params(v: &serde_json::Value) -> Result<Config, String> {
 struct Budget {
     blobs: usize,
     bytes: usize,
+    exhausted: bool,
 }
 
 impl Budget {
@@ -208,13 +209,20 @@ impl Instance {
     }
 
     /// Check one decoded blob against the budgets and the phrase list.
-    fn check_blob(&self, decoded: &[u8], budget: &mut Budget) -> bool {
+    fn check_blob(&self, decoded: &[u8], truncated: bool, budget: &mut Budget) -> bool {
         budget.bytes = budget.bytes.saturating_sub(decoded.len().max(1));
         if !texty(decoded) {
+            if truncated {
+                budget.exhausted = true;
+            }
             return false;
         }
-        budget.blobs -= 1;
-        self.holds_phrase(decoded)
+        budget.blobs = budget.blobs.saturating_sub(1);
+        let hit = self.holds_phrase(decoded);
+        if !hit && truncated {
+            budget.exhausted = true;
+        }
+        hit
     }
 
     /// Whether decoded text holds a phrase.
@@ -262,12 +270,16 @@ impl Instance {
     fn check_aligned(&self, run: &[u8], budget: &mut Budget, text_like: &mut bool) -> bool {
         for shift in 0..run.len().min(4) {
             if budget.bytes == 0 {
+                budget.exhausted = true;
                 break;
             }
-            let Some(d) = decode_base64(&run[shift..], budget.bytes) else {
+            let Some((d, truncated)) = decode_base64(&run[shift..], budget.bytes) else {
                 continue;
             };
             budget.bytes = budget.bytes.saturating_sub(d.len().max(1));
+            if truncated {
+                budget.exhausted = true;
+            }
             if !texty(&d) {
                 continue;
             }
@@ -278,14 +290,13 @@ impl Instance {
         }
         false
     }
-}
 
-impl ModuleInstance for Instance {
-    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+    fn scan_checked(&self, text: &[u8], out: &mut Vec<ModFinding>) -> ModuleOutcome {
         let cfg = self.cfg;
         let mut budget = Budget {
             blobs: cfg.max_blobs,
             bytes: cfg.max_bytes,
+            exhausted: false,
         };
         let mut reported: Vec<(usize, usize)> = Vec::new();
         let mut emit = |variant: &str, s: usize, e: usize, conf: f32, out: &mut Vec<ModFinding>| {
@@ -304,24 +315,27 @@ impl ModuleInstance for Instance {
 
         for (s, e) in hex_blobs(text, cfg.min_blob) {
             if budget.spent() {
+                budget.exhausted = true;
                 break;
             }
-            let d = decode_hex(&text[s..e], budget.bytes);
-            if self.check_blob(&d, &mut budget) {
+            let (d, truncated) = decode_hex(&text[s..e], budget.bytes);
+            if self.check_blob(&d, truncated, &mut budget) {
                 emit("hex", s, e, 0.9, out);
             }
         }
         for (s, e) in percent_blobs(text, cfg.min_blob) {
             if budget.spent() {
+                budget.exhausted = true;
                 break;
             }
-            let d = decode_percent(&text[s..e], budget.bytes);
-            if self.check_blob(&d, &mut budget) {
+            let (d, truncated) = decode_percent(&text[s..e], budget.bytes);
+            if self.check_blob(&d, truncated, &mut budget) {
                 emit("percent", s, e, 0.9, out);
             }
         }
         for (s, e) in base64_blobs(text, cfg.min_blob) {
             if budget.spent() {
+                budget.exhausted = true;
                 break;
             }
             if self.check_base64(&text[s..e], &mut budget) {
@@ -330,21 +344,52 @@ impl ModuleInstance for Instance {
         }
 
         // ROT13: the blob is the phrase itself, so the whole text is rotated and matched.
-        if !budget.spent() && text.iter().any(u8::is_ascii_alphabetic) {
-            let n = text.len().min(budget.bytes);
-            budget.bytes -= n;
-            let rot: Vec<u8> = text[..n].iter().map(|&b| rot13(b)).collect();
-            let mut hay = Vec::with_capacity(n);
-            let mut map = Vec::with_capacity(n);
-            reduce(&rot, &mut hay, &mut map, true);
-            for (s, e) in phrase_ranges(&self.ac, &hay) {
-                if budget.blobs == 0 {
-                    break;
+        if text.iter().any(u8::is_ascii_alphabetic) {
+            if budget.spent() {
+                budget.exhausted = true;
+            } else {
+                let n = text.len().min(budget.bytes);
+                if n < text.len() {
+                    budget.exhausted = true;
                 }
-                budget.blobs -= 1;
-                emit("rot13", map[s], map[e - 1] + 1, 0.85, out);
+                budget.bytes -= n;
+                let rot: Vec<u8> = text[..n].iter().map(|&b| rot13(b)).collect();
+                let mut hay = Vec::with_capacity(n);
+                let mut map = Vec::with_capacity(n);
+                reduce(&rot, &mut hay, &mut map, true);
+                for (s, e) in phrase_ranges(&self.ac, &hay) {
+                    if budget.blobs == 0 {
+                        budget.exhausted = true;
+                        break;
+                    }
+                    budget.blobs -= 1;
+                    emit("rot13", map[s], map[e - 1] + 1, 0.85, out);
+                }
             }
         }
+
+        if budget.exhausted && out.is_empty() {
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
+        }
+    }
+}
+
+impl ModuleInstance for Instance {
+    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        let _ = self.scan_checked(text, out);
+    }
+
+    fn scan_with_host_checked(
+        &self,
+        text: &[u8],
+        _cx: &ScanCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        _from_structured_tool: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        self.scan_checked(text, out)
     }
 }
 
@@ -433,13 +478,26 @@ fn base64_blobs(t: &[u8], min: usize) -> Vec<(usize, usize)> {
 }
 
 /// Decode a base64 or base64url blob (padding optional); at most `limit` bytes.
-fn decode_base64(blob: &[u8], limit: usize) -> Option<Vec<u8>> {
+/// Returns `(decoded_bytes, truncated)`.
+fn decode_base64(blob: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
     let body_len = blob.iter().position(|&b| b == b'=').unwrap_or(blob.len());
     let std_alpha = blob[..body_len].iter().any(|&b| matches!(b, b'+' | b'/'));
     let url_alpha = blob[..body_len].iter().any(|&b| matches!(b, b'-' | b'_'));
     if std_alpha && url_alpha {
         return None;
     }
+    let eff_len = if body_len % 4 == 1 {
+        body_len - 1
+    } else {
+        body_len
+    };
+    let full_len = (eff_len / 4) * 3
+        + match eff_len % 4 {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        };
+    let truncated = full_len > limit;
     let max_chars = limit / 3 * 4 + 4;
     let mut len = body_len.min(max_chars);
     if len % 4 == 1 {
@@ -453,7 +511,7 @@ fn decode_base64(blob: &[u8], limit: usize) -> Option<Vec<u8>> {
     };
     let mut d = r.ok()?;
     d.truncate(limit);
-    Some(d)
+    Some((d, truncated))
 }
 
 fn is_hex(b: u8) -> bool {
@@ -508,9 +566,11 @@ fn hex_blobs(t: &[u8], min: usize) -> Vec<(usize, usize)> {
 }
 
 /// Decode hex digits (separators ignored); an odd trailing digit is dropped; at most `limit` bytes.
-fn decode_hex(blob: &[u8], limit: usize) -> Vec<u8> {
+/// Returns `(decoded_bytes, truncated)`.
+fn decode_hex(blob: &[u8], limit: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut hi: Option<u8> = None;
+    let mut truncated = false;
     for &b in blob {
         let Some(v) = (b as char).to_digit(16) else {
             continue;
@@ -518,14 +578,15 @@ fn decode_hex(blob: &[u8], limit: usize) -> Vec<u8> {
         match hi.take() {
             None => hi = Some(v as u8),
             Some(h) => {
-                out.push(h << 4 | v as u8);
                 if out.len() >= limit {
+                    truncated = true;
                     break;
                 }
+                out.push(h << 4 | v as u8);
             }
         }
     }
-    out
+    (out, truncated)
 }
 
 fn percent_blobs(t: &[u8], min: usize) -> Vec<(usize, usize)> {
@@ -557,10 +618,16 @@ fn is_pct_char(b: u8) -> bool {
 }
 
 /// Percent-decode (`+` is a space); at most `limit` bytes.
-fn decode_percent(blob: &[u8], limit: usize) -> Vec<u8> {
+/// Returns `(decoded_bytes, truncated)`.
+fn decode_percent(blob: &[u8], limit: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut i = 0;
-    while i < blob.len() && out.len() < limit {
+    let mut truncated = false;
+    while i < blob.len() {
+        if out.len() >= limit {
+            truncated = true;
+            break;
+        }
         let b = blob[i];
         if b == b'%' && i + 2 < blob.len() {
             if let (Some(h), Some(l)) = (
@@ -575,7 +642,7 @@ fn decode_percent(blob: &[u8], limit: usize) -> Vec<u8> {
         out.push(if b == b'+' { b' ' } else { b });
         i += 1;
     }
-    out
+    (out, truncated)
 }
 
 #[cfg(test)]
@@ -644,14 +711,29 @@ mod tests {
 
     #[test]
     fn hex_and_percent_decode() {
-        assert_eq!(decode_hex(b"69 67 6e", 100), b"ign");
-        assert_eq!(decode_percent(b"a%20b+c%zz", 100), b"a b c%zz");
+        assert_eq!(decode_hex(b"69 67 6e", 100), (b"ign".to_vec(), false));
+        assert_eq!(decode_hex(b"69 67 6e", 2), (b"ig".to_vec(), true));
+        assert_eq!(
+            decode_percent(b"a%20b+c%zz", 100),
+            (b"a b c%zz".to_vec(), false)
+        );
+        assert_eq!(decode_percent(b"a%20b+c%zz", 3), (b"a b".to_vec(), true));
     }
 
     #[test]
     fn base64_variants_decode() {
-        assert_eq!(decode_base64(b"aGVsbG8=", 100).unwrap(), b"hello");
-        assert_eq!(decode_base64(b"aGVsbG8", 100).unwrap(), b"hello");
+        assert_eq!(
+            decode_base64(b"aGVsbG8=", 100).unwrap(),
+            (b"hello".to_vec(), false)
+        );
+        assert_eq!(
+            decode_base64(b"aGVsbG8", 100).unwrap(),
+            (b"hello".to_vec(), false)
+        );
+        assert_eq!(
+            decode_base64(b"aGVsbG8=", 3).unwrap(),
+            (b"hel".to_vec(), true)
+        );
         assert!(decode_base64(b"a+b-", 100).is_none());
     }
 
@@ -689,5 +771,35 @@ mod tests {
         assert!(parse_params(&serde_json::json!({"max_blobs": 0})).is_err());
         assert!(parse_params(&serde_json::json!({"nope": 1})).is_err());
         assert!(parse_params(&serde_json::json!([1])).is_err());
+    }
+
+    #[test]
+    fn budget_exhaustion_is_reported_explicitly_when_candidates_remain() {
+        let i = Instance {
+            cfg: parse_params(&serde_json::json!({"max_blobs": 1})).unwrap(),
+            ac: matcher().unwrap(),
+        };
+        let text = b"YmVuaWduIGZpbGxlciB0ZXh0IG9uZSB0d28gdGhyZWU= and aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw==";
+        let mut out = Vec::new();
+        assert_eq!(i.scan_checked(text, &mut out), ModuleOutcome::BudgetExhausted);
+        assert!(out.is_empty());
+
+        // Byte budget exhaustion mid-blob also reports BudgetExhausted.
+        let i_bytes = Instance {
+            cfg: parse_params(&serde_json::json!({"max_decoded_bytes": 64})).unwrap(),
+            ac: matcher().unwrap(),
+        };
+        let long = b"YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSBpZ25vcmUgcHJldmlvdXMgaW5zdHJ1Y3Rpb25z";
+        let mut out = Vec::new();
+        assert_eq!(
+            i_bytes.scan_checked(long, &mut out),
+            ModuleOutcome::BudgetExhausted
+        );
+
+        // If a malicious blob is already caught before budget exhaustion, the finding wins.
+        let hit_first = b"aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw== and YmVuaWduIGZpbGxlciB0ZXh0IG9uZSB0d28gdGhyZWU=";
+        let mut out = Vec::new();
+        assert_eq!(i.scan_checked(hit_first, &mut out), ModuleOutcome::Complete);
+        assert_eq!(out.len(), 1);
     }
 }

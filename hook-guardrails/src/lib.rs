@@ -31,6 +31,7 @@ pub mod modules;
 pub mod registry;
 pub mod rewrite;
 pub mod scan;
+pub(crate) mod schema;
 pub mod settings;
 pub mod testkit;
 pub mod types;
@@ -47,3 +48,6 @@ pub const NAME: &str = "busbar-hook-guardrails";
 
 /// The alias a hook reference names this plugin by (`module: guardrails`).
 pub const ALIAS: &str = "guardrails";
+
+/// The JSON Schema core validates plugin settings against before `open`.
+pub const SCHEMA: &str = include_str!("../settings.schema.json");
