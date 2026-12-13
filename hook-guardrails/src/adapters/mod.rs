@@ -34,7 +34,6 @@ macro_rules! work_counter {
         fn work(_: u64) {}
     };
 }
-pub(crate) use work_counter;
 
 pub mod a2a;
 pub mod anthropic;
