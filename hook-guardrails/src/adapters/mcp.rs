@@ -34,11 +34,11 @@
 use std::collections::HashSet;
 
 use super::{
-    is_text_media, push_base64, push_single, sse_events, value, Adapter, Cx, ParseError, Parsed,
+    is_text_media, last_key, push_base64_single, push_single, sse_events, value, work_counter,
+    Adapter, Cx, ParseError, Parsed,
 };
-use crate::json::{path_is, path_starts, JStr, PathSeg, Visitor};
+use crate::json::{path_is, path_starts, skip_ws, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
-use crate::view::Stream;
 
 /// The adapter.
 pub struct Mcp;
@@ -88,10 +88,7 @@ fn parse_body(
     out: &mut Parsed,
 ) -> Result<(), ParseError> {
     let b = &buf[..end];
-    let mut i = start;
-    while i < end && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
+    let i = skip_ws(b, start);
     let base = match b.get(i) {
         // An empty body (a `202 Accepted`, a notification's answer) carries nothing.
         None => return Ok(()),
@@ -140,13 +137,6 @@ enum Piece {
     /// A tool description offered to a model: `tool_description`.
     Desc,
     Skip,
-}
-
-fn last_key<'b>(p: &[PathSeg<'b>]) -> Option<&'b [u8]> {
-    match p.last() {
-        Some(PathSeg::Key(k)) => Some(*k),
-        _ => None,
-    }
 }
 
 /// How far below `content` a sampling block's `input`/`structuredContent` key is looked for. In a block it sits
@@ -392,14 +382,15 @@ impl<'b> Msg<'b, '_> {
                 self.out.opaque_parts += 1;
                 continue;
             }
-            let mut st = Stream::new(SpanKind::ToolResult, true, false);
-            if push_base64(&mut st, self.buf, s) {
-                if !st.text.is_empty() {
-                    self.out.streams.push(st);
-                }
-            } else {
-                self.out.opaque_parts += 1;
-            }
+            push_base64_single(
+                self.out,
+                self.buf,
+                s,
+                SpanKind::ToolResult,
+                true,
+                false,
+                true,
+            );
         }
         // Clearing a non-empty set walks its whole capacity, which never shrinks: after one big message every
         // later message of the batch would pay for it. A grown set is dropped instead.
@@ -458,22 +449,7 @@ impl<'b> Visitor<'b> for Msg<'b, '_> {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Lookups done so far on this thread (tests only), so a test can bound the work without a clock.
-    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Count `n` units of work (tests only).
-#[cfg(test)]
-fn work(n: u64) {
-    WORK.with(|w| w.set(w.get() + n));
-}
-
-/// Count `n` units of work: a no-op outside tests.
-#[cfg(not(test))]
-#[inline(always)]
-fn work(_: u64) {}
+work_counter!();
 
 #[cfg(test)]
 mod tests {
@@ -481,17 +457,8 @@ mod tests {
 
     /// The parse's result and the lookups it counted.
     fn measured(buf: &[u8], direction: Direction) -> (Parsed, u64) {
-        let cx = Cx {
-            direction,
-            path: "/mcp",
-            content_type: "application/json",
-            prefix_len: 0,
-            continued: false,
-            is_final: true,
-        };
         WORK.with(|w| w.set(0));
-        let mut out = Parsed::default();
-        ADAPTER.parse(buf, &cx, &mut out).expect("parse");
+        let out = super::super::test_parse(&ADAPTER, buf, direction, "/mcp", "application/json");
         (out, WORK.with(|w| w.get()))
     }
 

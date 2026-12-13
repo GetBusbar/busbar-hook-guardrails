@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Every definition parses and compiles, every pack loads, and every fixture passes.
+//! Every definition parses and compiles, every pack loads, every fixture passes, and build/README/pack/regex
+//! invariants hold.
+
+mod common;
 
 use std::path::PathBuf;
 
-use busbar_hook_guardrails::{registry, testkit, Guardrails};
+use busbar_hook_guardrails::testkit::{self, Fixtures, SPLIT};
+use busbar_hook_guardrails::{
+    gitleaks, registry, Decision, Direction, Guardrails, RejectReason, Role, Scratch,
+};
+use regex_automata::meta::Regex;
+use regex_automata::nfa::thompson::{Compiler, Config, WhichCaptures};
 use sha2::{Digest, Sha256};
 
 fn test_sha256(data: &[u8]) -> Option<[u8; 32]> {
@@ -140,4 +148,158 @@ fn fixtures_never_carry_a_whole_ftp_url_with_a_password() {
         "split the scheme as `ftp:{{-}}//` so no scanner sees a whole credential URL:\n{}",
         hits.join("\n")
     );
+}
+
+#[test]
+fn db_uri_fixtures_carry_no_whole_secret() {
+    let path = defs_dir().join("secrets.db-uri").join("fixtures.yaml");
+    let raw = std::fs::read_to_string(&path).expect("secrets.db-uri fixtures.yaml");
+    let fixtures: Fixtures = serde_saphyr::from_str(&raw).expect("fixtures parse");
+    let mut bad = Vec::new();
+    for case in &fixtures.cases {
+        for e in &case.expect {
+            let secret = testkit::unsplit(&e.matched);
+            if !e.matched.contains(SPLIT) || raw.contains(&secret) {
+                bad.push(format!(
+                    "{}: expected secret appears whole; split it with {SPLIT}",
+                    case.name
+                ));
+            }
+        }
+        if case.expect.is_empty() {
+            continue;
+        }
+        let text = case.text.to_ascii_lowercase();
+        for k in ["password", "pwd"] {
+            if text.contains(k) {
+                bad.push(format!(
+                    "{}: key word {k:?} appears whole; split it with {SPLIT}",
+                    case.name
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+#[test]
+fn every_definition_directory_is_in_the_catalogue() {
+    let on_disk = std::fs::read_dir(defs_dir())
+        .expect("definitions dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.join("def.yaml").is_file())
+        .count();
+    let cat = registry::catalogue().expect("catalogue");
+    assert!(on_disk > 0);
+    assert_eq!(cat.definitions.len(), on_disk);
+}
+
+#[test]
+fn gitleaks_rules_are_converted() {
+    assert_eq!(gitleaks::RULES.len(), 220);
+    assert_eq!(gitleaks::variants().len(), 220);
+}
+
+#[test]
+fn readme_counts_match_the_catalogue() {
+    let cat = registry::catalogue().expect("catalogue");
+    let rules: usize = cat.definitions.iter().map(|d| d.variants.len()).sum();
+    let want = format!(
+        "- **{} guardrails**, **{rules} detection rules** ({} from Gitleaks v8.30.1), **{} packs**.",
+        cat.definitions.len(),
+        gitleaks::RULES.len(),
+        cat.packs.len()
+    );
+    let readme = include_str!("../../README.md");
+    assert!(readme.contains(&want), "README.md should say: {want}");
+}
+
+#[test]
+fn health_identifiers_masks_a_bare_ssn_next_to_its_label() {
+    let g = common::open(r#"{"pack": "health-identifiers"}"#);
+    let body = br#"{"model":"m","messages":[{"role":"user","content":"patient SSN: 123456789"}]}"#;
+    let v = g.screen(
+        &common::input(
+            body,
+            Direction::Send,
+            Role::Gate,
+            "openai_chat",
+            common::JSON,
+        ),
+        &mut Scratch::default(),
+    );
+    match v.decision {
+        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.us-ssn"),
+        other => panic!("expected a block, got {other:?}"),
+    }
+}
+
+#[test]
+fn owasp_pack_names_the_guardrails_section_8_maps() {
+    let cat = registry::catalogue().expect("catalogue");
+    let p = cat
+        .packs
+        .iter()
+        .find(|p| p.id == "owasp-llm-top-10")
+        .expect("owasp pack");
+    for id in [
+        "leak.canary",
+        "content.size",
+        "content.params-limit",
+        "content.json-schema",
+        "content.tool-args-schema",
+    ] {
+        assert!(
+            p.rules.contains_key(id),
+            "owasp-llm-top-10 does not name {id}"
+        );
+    }
+}
+
+/// The meta regex default NFA size limit, which `compile.rs` builds definition patterns with.
+const META_DEFAULT_NFA_LIMIT: usize = 10 * (1 << 20);
+
+fn email_pattern() -> &'static str {
+    let cat = registry::catalogue().expect("catalogue");
+    let d = cat
+        .definitions
+        .iter()
+        .find(|d| d.id == "pii.email")
+        .expect("pii.email");
+    let v = d
+        .variants
+        .iter()
+        .find(|v| v.id == "email")
+        .expect("email variant");
+    v.pattern.as_deref().expect("email pattern")
+}
+
+#[test]
+fn email_pattern_fits_the_nfa_size_limit_forward_and_reverse() {
+    let p = email_pattern();
+    for reverse in [false, true] {
+        let built = Compiler::new()
+            .configure(
+                Config::new()
+                    .nfa_size_limit(Some(META_DEFAULT_NFA_LIMIT))
+                    .reverse(reverse)
+                    .which_captures(WhichCaptures::None),
+            )
+            .build(p);
+        if let Err(e) = built {
+            panic!("pii.email NFA (reverse: {reverse}) does not fit: {e}");
+        }
+    }
+}
+
+#[test]
+fn email_pattern_finds_long_idn_labels_and_stops_at_cjk_punctuation() {
+    let re = Regex::new(email_pattern()).expect("pii.email compiles");
+    let label = "д".repeat(63);
+    let text = format!("mail user@{label}.пример.рф now");
+    let m = re.find(text.as_str()).expect("idn address");
+    assert_eq!(&text[m.range()], format!("user@{label}.пример.рф"));
+    let text = "请联系bob@example.com。www.example.org";
+    let m = re.find(text).expect("address before 。");
+    assert_eq!(&text[m.range()], "bob@example.com");
 }

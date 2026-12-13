@@ -28,12 +28,11 @@
 use std::borrow::Cow;
 
 use super::{
-    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, walk_sse_event,
-    Adapter, Cx, Joiner, ParseError, Parsed,
+    is_schema_desc, key, last_at_by, last_role, push_single, set_index, sse_events, tag_msg, value,
+    walk_one, walk_sse_event, work_counter, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
-use crate::view::Stream;
 
 /// The adapter.
 pub struct Cohere;
@@ -98,8 +97,7 @@ impl<'a> Visitor<'a> for Req<'a> {
                 // The tool's description and every `description` inside its parameter schema: the model
                 // reads all of them as instructions.
                 if path_is(p, &["tools", "*", "function", "description"])
-                    || (path_starts(p, &["tools", "*", "function", "parameters"])
-                        && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+                    || is_schema_desc(p, &["tools", "*", "function", "parameters"])
                 {
                     self.tool_desc.push(s);
                 }
@@ -148,36 +146,13 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
+work_counter!();
+
 /// The role of message `i` (`user` when it has none); `roles` is sorted (stably) by message index. A duplicate
 /// `role` key resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
 fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
-    let at = roles.partition_point(|(m, _)| {
-        work(1);
-        *m <= i
-    });
-    match at.checked_sub(1).and_then(|at| roles.get(at)) {
-        Some((m, r)) if *m == i => &r[..],
-        _ => b"user".as_slice(),
-    }
+    last_at_by(roles, i, || work(1)).map_or(b"user".as_slice(), |r| &r[..])
 }
-
-#[cfg(test)]
-thread_local! {
-    /// Comparisons and stream closes done so far on this thread (tests only), so a test can bound the work without
-    /// a clock.
-    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Count `n` units of work (tests only).
-#[cfg(test)]
-fn work(n: u64) {
-    WORK.with(|w| w.set(w.get() + n));
-}
-
-/// Count `n` units of work: a no-op outside tests.
-#[cfg(not(test))]
-#[inline(always)]
-fn work(_: u64) {}
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Req {
@@ -196,15 +171,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     // The sort is stable, so a message's last `role` copy is still its last entry.
     v.roles.sort_by_key(|&(m, _)| m);
     // The last assistant message by its resolved role: the last entry recorded for each message.
-    let last_assistant = v
-        .roles
-        .iter()
-        .enumerate()
-        .filter(|&(k, (m, r))| {
-            &r[..] == b"assistant" && v.roles.get(k + 1).is_none_or(|(n, _)| n != m)
-        })
-        .map(|(_, (m, _))| *m)
-        .max();
+    let last_assistant = last_role(&v.roles, |r| r == b"assistant");
     for &(i, which, s) in &v.pending {
         let kind = match which {
             Which::Content => role_kind(role_of(&v.roles, i)),
@@ -286,10 +253,7 @@ struct Ev<'b> {
 impl<'a> Visitor<'a> for Ev<'a> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
-            match index_num(raw) {
-                Some(n) => self.index = n,
-                None => self.bad_index |= raw != b"null",
-            }
+            set_index(raw, &mut self.index, &mut self.bad_index);
         }
     }
 
@@ -388,19 +352,13 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                     continue;
                 }
             };
-            let i = joiner.get(out, k, kind, true, false);
-            let st: &mut Stream = &mut out.streams[i];
-            push_json(st, buf, s);
-            if !st.open {
+            let (i, was_open) = joiner.push(out, buf, k, kind, false, s);
+            if !was_open {
                 opened.push(i);
             }
-            st.open = true;
         }
         match ty {
-            b"content-end" => {
-                joiner.close(out, key(F_TEXT, idx, 0));
-                joiner.close(out, key(F_THINKING, idx, 0));
-            }
+            b"content-end" => joiner.close_families(out, &[F_TEXT, F_THINKING], idx, 0),
             b"tool-call-end" => joiner.close(out, key(F_TOOL_ARGS, idx, 0)),
             // Only joined streams are ever open (citations are whole), and each is in `opened`.
             b"message-end" => {
@@ -420,22 +378,11 @@ mod tests {
     use super::*;
 
     fn cx(direction: Direction, content_type: &str) -> Cx<'_> {
-        Cx {
-            direction,
-            path: "/v2/chat",
-            content_type,
-            prefix_len: 0,
-            continued: false,
-            is_final: true,
-        }
+        super::super::test_cx(direction, "/v2/chat", content_type)
     }
 
     fn parse(buf: &[u8], direction: Direction, ct: &str) -> Parsed {
-        let mut out = Parsed::default();
-        ADAPTER
-            .parse(buf, &cx(direction, ct), &mut out)
-            .expect("parse");
-        out
+        super::super::test_parse(&ADAPTER, buf, direction, "/v2/chat", ct)
     }
 
     fn texts(out: &Parsed) -> Vec<(SpanKind, bool, String)> {

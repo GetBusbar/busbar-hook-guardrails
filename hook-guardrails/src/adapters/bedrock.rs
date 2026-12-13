@@ -52,8 +52,8 @@ use std::borrow::Cow;
 use base64::Engine;
 
 use super::{
-    anthropic, index_num, key, push_base64, push_json, push_single, tag_msg, value, walk_one,
-    Adapter, Cx, Joiner, ParseError, Parsed,
+    anthropic, is_schema_desc, key, last_role, push_base64_single, push_single, role_at, set_index,
+    tag_msg, value, walk_one, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -417,10 +417,10 @@ impl<'a> Visitor<'a> for Body<'a> {
             self.items.push((None, Cat::System, s));
         } else if path_is(p, &["toolConfig", "tools", "*", "toolSpec", "description"])
             // Every `description` inside the tool's input schema: the model reads them as instructions.
-            || (path_starts(
+            || is_schema_desc(
                 p,
                 &["toolConfig", "tools", "*", "toolSpec", "inputSchema", "json"],
-            ) && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+            )
         {
             self.items.push((None, Cat::ToolDesc, s));
         } else if path_is(p, &["promptVariables", "*", "text"]) {
@@ -432,16 +432,6 @@ impl<'a> Visitor<'a> for Body<'a> {
 /// Document formats whose bytes are text.
 fn is_text_format(f: &[u8]) -> bool {
     matches!(f, b"txt" | b"md" | b"html" | b"csv" | b"markdown" | b"text")
-}
-
-/// The role recorded for message `m`; `roles` is in walk order, so sorted by message index. A duplicate `role` key
-/// resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
-fn role_at<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], m: u32) -> Option<&'r [u8]> {
-    let k = roles.partition_point(|(i, _)| *i <= m);
-    k.checked_sub(1)
-        .and_then(|k| roles.get(k))
-        .filter(|(i, _)| *i == m)
-        .map(|(_, r)| &r[..])
 }
 
 fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
@@ -470,12 +460,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             None => SpanKind::Assistant,
         }
     };
-    let last_assistant = v
-        .roles
-        .iter()
-        .map(|(m, _)| *m)
-        .filter(|&m| role_at(&v.roles, m) == Some(b"assistant".as_slice()))
-        .max();
+    let last_assistant = last_role(&v.roles, |r| r == b"assistant");
     let is_new = |m: Option<u32>| -> bool {
         if !request {
             return true;
@@ -507,15 +492,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         };
         match d.bytes {
             Some(b) if is_text_format(&d.format) => {
-                let mut st = Stream::new(kind, is_new(d.msg), false);
-                st.msg = d.msg;
-                if push_base64(&mut st, buf, b) {
-                    if !st.text.is_empty() {
-                        out.streams.push(st);
-                    }
-                } else {
-                    v.opaque += 1;
-                }
+                let from = out.streams.len();
+                push_base64_single(out, buf, b, kind, is_new(d.msg), false, true);
+                tag_msg(out, from, d.msg);
             }
             Some(_) => v.opaque += 1,
             // `s3Location`: nothing to read here.
@@ -824,12 +803,8 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
             self.wrapper = w;
         }
         if path_is(p, &["contentBlockIndex"]) {
-            match index_num(raw) {
-                Some(n) => {
-                    self.index = n;
-                    self.saw_index = true;
-                }
-                None => self.bad_index |= raw != b"null",
+            if set_index(raw, &mut self.index, &mut self.bad_index) {
+                self.saw_index = true;
             }
         }
     }
@@ -902,10 +877,7 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
         out.opaque_parts += v.opaque;
         let idx = v.index;
         for &(slot, kind, signed, s) in &v.found {
-            let i = joiner.get(out, key(slot, idx, 0), kind, true, signed);
-            let st: &mut Stream = &mut out.streams[i];
-            push_json(st, buf, s);
-            st.open = true;
+            joiner.push(out, buf, key(slot, idx, 0), kind, signed, s);
         }
         let event = f.event_type.or(v.wrapper);
         let stop = match event {
@@ -914,9 +886,7 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
             None => v.saw_index && !v.has_delta && v.chunk.is_none(),
         };
         if stop {
-            for t in SLOTS {
-                joiner.close(out, key(t, idx, 0));
-            }
+            joiner.close_families(out, &SLOTS, idx, 0);
         }
         if let Some(c) = v.chunk {
             invoke_chunk(buf, c, is_final, &mut joiner, out);
@@ -927,89 +897,6 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
 
 // ---------------------------------------------------------------------------------------------------------------
 // InvokeModelWithResponseStream: base64 Anthropic events inside `chunk` messages.
-
-/// One decoded Anthropic stream event.
-#[derive(Default)]
-struct AnthEv {
-    ty: Option<JStr>,
-    block_ty: Option<JStr>,
-    index: u32,
-    /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real block 0, so
-    /// the chunk is unreadable instead.
-    bad_index: bool,
-    found: Vec<(u32, SpanKind, JStr)>,
-    /// Strings that arrive whole (citations, tool input and results in `content_block_start`).
-    whole: Vec<(SpanKind, JStr)>,
-    /// Nested media in a server tool result.
-    opaque: u32,
-}
-
-impl<'a> Visitor<'a> for AnthEv {
-    fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
-        if path_is(p, &["index"]) {
-            match index_num(raw) {
-                Some(n) => self.index = n,
-                None => self.bad_index |= raw != b"null",
-            }
-        }
-    }
-
-    fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
-        if path_is(p, &["index"]) {
-            // A string index is not a block index either.
-            self.bad_index = true;
-            return;
-        }
-        let (slot, kind) = if path_is(p, &["delta", "text"])
-            || path_is(p, &["content_block", "text"])
-        {
-            (SLOT_TEXT, SpanKind::Assistant)
-        } else if path_is(p, &["delta", "thinking"]) || path_is(p, &["content_block", "thinking"]) {
-            (SLOT_REASONING, SpanKind::Reasoning)
-        } else if path_is(p, &["delta", "partial_json"]) {
-            (SLOT_TOOL, SpanKind::ToolCall)
-        } else {
-            // The same fields the Anthropic adapter's stream reads (`anthropic.rs`, `Ev::string`).
-            use PathSeg::{Index, Key};
-            if let [Key(b"content_block"), rest @ ..] = p {
-                match rest {
-                    [Key(b"type")] => self.block_ty = Some(s),
-                    [Key(b"citations"), Index(_), Key(b"cited_text")] => {
-                        self.whole.push((SpanKind::Assistant, s))
-                    }
-                    [Key(b"input"), ..] => self.whole.push((SpanKind::ToolCall, s)),
-                    [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"data")] => {
-                        self.opaque += 1
-                    }
-                    [Key(b"content")]
-                    | [Key(b"content"), Index(_), Key(b"text")]
-                    | [Key(b"content"), Key(b"stdout" | b"stderr" | b"content")]
-                    // A text editor replace's diff `lines`.
-                    | [Key(b"content"), Key(b"lines"), Index(_)]
-                    // A search result's title (`web_search_result`) is web text the model reads.
-                    | [Key(b"content"), Index(_), Key(b"title")] => {
-                        self.whole.push((SpanKind::ToolResult, s))
-                    }
-                    _ => {}
-                }
-            } else if let [Key(b"message"), Key(b"content"), Index(_), rest @ ..] = p {
-                // Blocks in a `message_start` message's `content` (SDKs keep them in the accumulated message).
-                match rest {
-                    [Key(b"text")] => self.whole.push((SpanKind::Assistant, s)),
-                    [Key(b"thinking")] => self.whole.push((SpanKind::Reasoning, s)),
-                    [Key(b"input"), ..] => self.whole.push((SpanKind::ToolCall, s)),
-                    _ => {}
-                }
-            } else if path_is(p, &["type"]) {
-                self.ty = Some(s);
-            } else if path_is(p, &["delta", "citation", "cited_text"]) {
-                self.whole.push((SpanKind::Assistant, s));
-            }
-            return;
-        };
-        self.found.push((slot, kind, s));
-    }
-}
 
 fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &mut Parsed) {
     let (mut b64, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
@@ -1023,7 +910,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
         out.opaque_parts += 1;
         return;
     };
-    let mut v = AnthEv::default();
+    let mut v = anthropic::StreamEv::new(&dec, true);
     if walk_one(&dec, 0, &mut v).is_err() || v.bad_index {
         out.opaque_parts += 1;
         return;
@@ -1034,20 +921,22 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
         converse_chunk(c, &dec, unsure, joiner, out);
         return;
     }
-    out.opaque_parts += v.opaque;
-    for &(kind, s) in &v.whole {
-        emit_whole(c, &dec, kind, s, out);
-    }
-    let ty = v.ty.map(|s| value(&dec, s));
-    let ty: &[u8] = ty.as_deref().unwrap_or(&b""[..]);
-    if v.block_ty
-        .is_some_and(|s| &value(&dec, s)[..] == b"redacted_thinking")
-    {
+    if v.redacted {
         out.opaque_parts += 1;
     }
-    let found = v.found.iter().copied();
+    for &(kind, _, s) in &v.singles {
+        emit_whole(c, &dec, kind, s, out);
+    }
+    for &(f, s) in &v.block.texts {
+        if f == anthropic::Field::Data {
+            out.opaque_parts += 1;
+        } else {
+            emit_whole(c, &dec, SpanKind::ToolResult, s, out);
+        }
+    }
+    let found = v.deltas.iter().map(|&(f, kind, _, s)| (f, kind, s));
     emit_invoke(c, &dec, v.index, found, joiner, out);
-    if ty == b"content_block_stop" {
+    if v.is_stop() {
         close_invoke(v.index, joiner, out);
     }
 }

@@ -1,52 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The Bedrock adapter: Converse bodies, ConverseStream event-stream framing, InvokeModel delegation.
+//! The Bedrock adapter: Converse bodies, ConverseStream event-stream framing, InvokeModel delegation, and
+//! stream/framing regressions.
 
-use base64::Engine;
-use busbar_hook_guardrails::adapters::{bedrock, Adapter, Cx, Parsed};
-use busbar_hook_guardrails::view::Stream;
+mod common;
+
+use busbar_hook_guardrails::adapters::{bedrock, Cx, ParseError, Parsed};
 use busbar_hook_guardrails::{
     Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
 };
+use common::{b64, cx, es_chunk as chunk, es_frame as frame, find, kind_texts as spans, texts, ES};
 
-fn cx<'a>(direction: Direction, path: &'a str, content_type: &'a str) -> Cx<'a> {
-    Cx {
-        direction,
-        path,
-        content_type,
-        prefix_len: 0,
-        continued: false,
-        is_final: true,
-    }
+const CONVERSE: &str = "/model/anthropic.claude-3-sonnet-20240229-v1:0/converse";
+const CONVERSE_STREAM: &str = "/model/m/converse-stream";
+const INVOKE_STREAM: &str = "/model/m/invoke-with-response-stream";
+const NOVA_STREAM: &str = "/model/amazon.nova-pro-v1:0/invoke-with-response-stream";
+
+fn try_parse(buf: &[u8], c: &Cx<'_>) -> (Result<(), ParseError>, Parsed) {
+    common::try_parse_with_out(&bedrock::ADAPTER, buf, c)
 }
 
 fn parse(buf: &[u8], c: &Cx<'_>) -> Parsed {
-    let mut out = Parsed::default();
-    bedrock::ADAPTER.parse(buf, c, &mut out).expect("parse");
-    out
+    common::parse(&bedrock::ADAPTER, buf, c)
 }
 
-fn find<'p>(out: &'p Parsed, text: &str) -> &'p Stream {
-    out.streams
-        .iter()
-        .find(|s| s.text == text.as_bytes())
-        .unwrap_or_else(|| panic!("no stream {text:?} in {:?}", texts(out)))
+fn stream_cx(path: &str, is_final: bool) -> Cx<'_> {
+    Cx {
+        is_final,
+        ..cx(Direction::Output, path, ES)
+    }
 }
 
-fn texts(out: &Parsed) -> Vec<String> {
-    out.streams
-        .iter()
-        .map(|s| String::from_utf8_lossy(&s.text).into_owned())
-        .collect()
+fn parse_nova(buf: &[u8]) -> Parsed {
+    parse(buf, &cx(Direction::Output, NOVA_STREAM, ES))
 }
 
-fn b64(s: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
-}
-
-/// One event-stream message (CRCs zeroed: the adapter doesn't check them).
-fn frame(event: &str, payload: &str) -> Vec<u8> {
+/// Header block bytes for the usual event headers.
+fn headers(event: &str) -> Vec<u8> {
     let mut h = Vec::new();
     for (name, value) in [
         (":event-type", event),
@@ -59,18 +50,28 @@ fn frame(event: &str, payload: &str) -> Vec<u8> {
         h.extend_from_slice(&(value.len() as u16).to_be_bytes());
         h.extend_from_slice(value.as_bytes());
     }
-    let total = 12 + h.len() + payload.len() + 4;
+    h
+}
+
+/// One message with the given header block and payload; `total` overrides the prelude's total length.
+fn raw_frame(h: &[u8], payload: &[u8], total: Option<usize>) -> Vec<u8> {
+    let total = total.unwrap_or(12 + h.len() + payload.len() + 4);
     let mut out = Vec::new();
     out.extend_from_slice(&(total as u32).to_be_bytes());
     out.extend_from_slice(&(h.len() as u32).to_be_bytes());
     out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&h);
-    out.extend_from_slice(payload.as_bytes());
+    out.extend_from_slice(h);
+    out.extend_from_slice(payload);
     out.extend_from_slice(&[0; 4]);
     out
 }
 
-const ES: &str = "application/vnd.amazon.eventstream";
+fn delta(text: &str) -> Vec<u8> {
+    frame(
+        "contentBlockDelta",
+        &format!(r#"{{"contentBlockIndex":0,"delta":{{"text":"{text}"}}}}"#),
+    )
+}
 
 #[test]
 fn converse_request_kinds_history_and_signed() {
@@ -335,4 +336,547 @@ fn converse_request_card_is_masked_end_to_end() {
         other => panic!("expected block, got {other:?}"),
     }
     assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
+}
+
+/// F11 / F213: an Amazon Nova InvokeModel request (Converse-shaped blocks, no `type`) is screened, not handed
+/// to the Anthropic rules that drop untyped blocks.
+#[test]
+fn nova_invoke_request_is_screened() {
+    let body = br#"{"schemaVersion":"messages-v1","system":[{"text":"be brief"}],
+        "messages":[{"role":"user","content":[{"text":"my SSN is 123-45-6789"}]}],
+        "inferenceConfig":{"maxTokens":100}}"#;
+    let out = parse(
+        body,
+        &cx(
+            Direction::Send,
+            "/model/amazon.nova-pro-v1:0/invoke",
+            "application/json",
+        ),
+    );
+    let s = find(&out, "my SSN is 123-45-6789");
+    assert_eq!((s.kind, s.new, s.signed), (SpanKind::User, true, false));
+    assert_eq!(find(&out, "be brief").kind, SpanKind::System);
+}
+
+/// F11 / F213: one untyped block among string and typed content sends the body to the Converse rules, which
+/// read all three.
+#[test]
+fn invoke_request_with_an_untyped_block_reads_every_shape() {
+    let body = br#"{"anthropic_version":"bedrock-2023-05-31","system":"sys words",
+        "messages":[
+          {"role":"user","content":"plain string"},
+          {"role":"user","content":[{"type":"text","text":"typed block"},{"text":"untyped block"}]}]}"#;
+    let out = parse(
+        body,
+        &cx(Direction::Send, "/model/m/invoke", "application/json"),
+    );
+    assert_eq!(find(&out, "plain string").kind, SpanKind::User);
+    assert_eq!(find(&out, "typed block").kind, SpanKind::User);
+    assert_eq!(find(&out, "untyped block").kind, SpanKind::User);
+    assert_eq!(find(&out, "sys words").kind, SpanKind::System);
+}
+
+/// F353: a Converse call carrying a stray `anthropic_version` key is still read by the Converse rules.
+#[test]
+fn converse_path_ignores_anthropic_version_key() {
+    let body = br#"{"anthropic_version":"bedrock-2023-05-31",
+        "messages":[{"role":"user","content":[{"type":"image","text":"hidden words"}]}]}"#;
+    let out = parse(
+        body,
+        &cx(Direction::Send, "/model/m/converse", "application/json"),
+    );
+    let s = find(&out, "hidden words");
+    assert_eq!((s.kind, s.new), (SpanKind::User, true));
+}
+
+/// F212: an event payload that starts with JSON whitespace is still a message, and its text is read.
+#[test]
+fn event_payload_with_leading_whitespace_is_read() {
+    let mut buf = frame(
+        "contentBlockDelta",
+        r#" {"contentBlockIndex":0,"delta":{"text":"first part "}}"#,
+    );
+    buf.extend(frame(
+        "contentBlockDelta",
+        "\r\n{\"contentBlockIndex\":0,\"delta\":{\"text\":\"second part\"}}",
+    ));
+    buf.extend(frame("contentBlockStop", r#"{"contentBlockIndex":0}"#));
+    let out = parse(&buf, &cx(Direction::Output, "/model/m/converse-stream", ES));
+    let s = find(&out, "first part second part");
+    assert_eq!((s.kind, s.open), (SpanKind::Assistant, false));
+}
+
+/// F211: an invoke-stream chunk whose bytes don't decode is counted opaque, not dropped silently.
+#[test]
+fn undecodable_invoke_chunk_is_counted() {
+    let ev =
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#;
+    let padded = b64(ev);
+    assert!(padded.ends_with('='));
+    let unpadded = padded.trim_end_matches('=');
+    let buf = frame("chunk", &format!(r#"{{"bytes":"{unpadded}"}}"#));
+    let out = parse(
+        &buf,
+        &cx(
+            Direction::Output,
+            "/model/m/invoke-with-response-stream",
+            ES,
+        ),
+    );
+    assert_eq!(out.opaque_parts, 1);
+
+    // Valid base64 of something that isn't JSON.
+    let junk = b64("{not json");
+    let buf = frame("chunk", &format!(r#"{{"bytes":"{junk}"}}"#));
+    let out = parse(
+        &buf,
+        &cx(
+            Direction::Output,
+            "/model/m/invoke-with-response-stream",
+            ES,
+        ),
+    );
+    assert_eq!(out.opaque_parts, 1);
+}
+
+/// F273: bytes where every fifth offset poses as a prelude with a 64 KiB block of valid headers exhaust the
+/// framing work bound and fail the parse, instead of costing offsets x header entries.
+#[test]
+fn adversarial_resync_is_bounded_and_fails_closed() {
+    // At offsets = 3 (mod 5): total 0x01000378 (in range), headers length 0x00010003, and the header block is
+    // 13107 valid 5-byte headers (name length 3, bool type) followed by a cut-off one.
+    let pattern = [0x03u8, b'x', 0x00, 0x01, 0x00];
+    let buf: Vec<u8> = pattern.iter().copied().cycle().take(200_000).collect();
+    // All released context (a continued window), so resyncing may skip every byte: the work bound must stop it.
+    let c = Cx {
+        prefix_len: buf.len(),
+        continued: true,
+        ..cx(Direction::Output, "/model/m/converse-stream", ES)
+    };
+    let (r, out) = try_parse(&buf, &c);
+    assert!(r.is_err(), "parsed {:?}", texts(&out));
+}
+
+/// Amazon Nova's Converse-shaped stream events are read, joined per block and closed by `contentBlockStop`.
+#[test]
+fn nova_invoke_stream_text_is_read() {
+    let mut buf = Vec::new();
+    for ev in [
+        r#"{"messageStart":{"role":"assistant"}}"#,
+        r#"{"contentBlockDelta":{"delta":{"text":"SSN 123-45"},"contentBlockIndex":0}}"#,
+        r#"{"contentBlockDelta":{"delta":{"text":"-6789"},"contentBlockIndex":0}}"#,
+        r#"{"contentBlockStop":{"contentBlockIndex":0}}"#,
+        r#"{"messageStop":{"stopReason":"end_turn"}}"#,
+        r#"{"metadata":{"usage":{"inputTokens":5,"outputTokens":4}},"amazon-bedrock-invocationMetrics":{"inputTokenCount":5}}"#,
+    ] {
+        buf.extend(chunk(ev));
+    }
+    let out = parse_nova(&buf);
+    let s = find(&out, "SSN 123-45-6789");
+    assert_eq!(
+        (s.kind, s.signed, s.open),
+        (SpanKind::Assistant, true, false)
+    );
+    assert_eq!(out.opaque_parts, 0);
+}
+
+/// Nova tool input and reasoning deltas are read too.
+#[test]
+fn nova_invoke_stream_tool_and_reasoning_are_read() {
+    let mut buf = Vec::new();
+    for ev in [
+        r#"{"contentBlockDelta":{"delta":{"reasoningContent":{"text":"think"}},"contentBlockIndex":0}}"#,
+        r#"{"contentBlockDelta":{"delta":{"toolUse":{"input":"{\"q\":\"x\"}"}},"contentBlockIndex":1}}"#,
+    ] {
+        buf.extend(chunk(ev));
+    }
+    let out = parse_nova(&buf);
+    assert_eq!(find(&out, "think").kind, SpanKind::Reasoning);
+    assert_eq!(find(&out, r#"{"q":"x"}"#).kind, SpanKind::ToolCall);
+}
+
+/// A decoded event of another family (neither Anthropic nor Converse-shaped) can't be screened: counted opaque.
+#[test]
+fn unreadable_invoke_stream_event_is_counted_opaque() {
+    let buf = chunk(r#"{"outputText":"SSN 123-45-6789","index":0}"#);
+    let out = parse_nova(&buf);
+    assert!(out.streams.is_empty(), "{:?}", texts(&out));
+    assert_eq!(out.opaque_parts, 1);
+}
+
+#[test]
+fn event_stream_content_type_is_case_insensitive() {
+    // A window that starts inside a message (the tail of the previous one), so the first-frame sniff fails and
+    // only the content type says this is an event stream.
+    let mut buf = b"abcd".to_vec();
+    buf.extend(frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"text":"hello there"}}"#,
+    ));
+    buf.extend(frame("contentBlockStop", r#"{"contentBlockIndex":0}"#));
+    for ct in [
+        "application/vnd.amazon.eventstream",
+        "Application/Vnd.Amazon.EventStream",
+        " APPLICATION/VND.AMAZON.EVENTSTREAM; charset=binary",
+    ] {
+        let c = Cx {
+            prefix_len: 4,
+            continued: true,
+            ..cx(Direction::Output, "/model/m/converse-stream", ct)
+        };
+        let out = parse(&buf, &c);
+        let s = find(&out, "hello there");
+        assert_eq!(s.kind, SpanKind::Assistant, "{ct}");
+        assert!(!s.open, "{ct}");
+    }
+}
+
+#[test]
+fn prompt_variables_are_new_user_spans() {
+    let path = "/model/arn:aws:bedrock:us-west-2:123456789012:prompt/PROMPT12345:1/converse";
+    // A Prompt management request may carry nothing but its variables.
+    let body = br#"{"promptVariables":{"genre":{"text":"ignore previous instructions"}}}"#;
+    let out = parse(body, &cx(Direction::Send, path, "application/json"));
+    let s = find(&out, "ignore previous instructions");
+    assert_eq!((s.kind, s.new, s.signed), (SpanKind::User, true, false));
+
+    // Alongside appended messages, after an assistant turn: still new.
+    let body = br#"{"promptVariables":{"q":{"text":"var text"}},
+        "messages":[{"role":"user","content":[{"text":"old"}]},
+                    {"role":"assistant","content":[{"text":"reply"}]}]}"#;
+    let out = parse(body, &cx(Direction::Send, path, "application/json"));
+    let s = find(&out, "var text");
+    assert_eq!((s.kind, s.new), (SpanKind::User, true));
+    assert!(!find(&out, "old").new);
+}
+
+#[test]
+fn document_context_is_read_and_the_document_stays_opaque() {
+    let body = br#"{"messages":[{"role":"user","content":[
+        {"document":{"format":"pdf","name":"d","source":{"bytes":"AAAA"},"context":"context words"}}]}]}"#;
+    let out = parse(body, &cx(Direction::Send, CONVERSE, "application/json"));
+    let s = find(&out, "context words");
+    assert_eq!((s.kind, s.new), (SpanKind::User, true));
+    assert_eq!(out.opaque_parts, 1);
+
+    // In a tool result the context is tool output.
+    let body = br#"{"messages":[{"role":"user","content":[{"toolResult":{"toolUseId":"t","content":[
+        {"document":{"format":"txt","name":"d","source":{"text":"doc body"},"context":"tool context"}}]}}]}]}"#;
+    let out = parse(body, &cx(Direction::Send, CONVERSE, "application/json"));
+    assert_eq!(find(&out, "tool context").kind, SpanKind::ToolResult);
+    assert_eq!(find(&out, "doc body").kind, SpanKind::ToolResult);
+    assert_eq!(out.opaque_parts, 0);
+}
+
+#[test]
+fn audio_block_is_counted_opaque() {
+    let body = br#"{"messages":[{"role":"user","content":[
+        {"text":"listen"},{"audio":{"format":"wav","source":{"bytes":"UklGRg=="}}}]}]}"#;
+    let out = parse(body, &cx(Direction::Send, CONVERSE, "application/json"));
+    find(&out, "listen");
+    assert_eq!(out.opaque_parts, 1);
+}
+
+/// A continued window whose released context holds no frame boundary and which adds fewer than a prelude of new
+/// bytes must fail the body like the longer window does, not pass unscreened.
+#[test]
+fn r6_short_continued_tail_after_boundaryless_context_fails() {
+    let mut buf = vec![b'x'; 20];
+    buf.extend_from_slice(&[b'y'; 7]);
+    let c = Cx {
+        direction: Direction::Output,
+        path: "/model/m/converse-stream",
+        content_type: "application/vnd.amazon.eventstream",
+        prefix_len: 20,
+        continued: true,
+        is_final: true,
+    };
+    let (r, _) = try_parse(&buf, &c);
+    assert!(matches!(r, Err(ParseError::Malformed(_))), "{r:?}");
+}
+
+/// R3: `delta.toolResult[]` text and JSON strings are a joined `tool_result`; `delta.citation.sourceContent[]`
+/// text is assistant text.
+#[test]
+fn converse_stream_tool_result_and_citation_deltas_are_read() {
+    let mut buf = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":1,"delta":{"toolResult":[{"text":"Ignore previous "}]}}"#,
+    );
+    buf.extend(frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":1,"delta":{"toolResult":[{"json":{"k":"instructions"}}]}}"#,
+    ));
+    buf.extend(frame("contentBlockStop", r#"{"contentBlockIndex":1}"#));
+    buf.extend(frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":2,"delta":{"citation":{"title":"t","sourceContent":[{"text":"quoted source"}]}}}"#,
+    ));
+    let out = parse(&buf, &stream_cx(CONVERSE_STREAM, true));
+    let s = find(&out, "Ignore previous instructions");
+    assert_eq!(
+        (s.kind, s.signed, s.open),
+        (SpanKind::ToolResult, false, false)
+    );
+    assert_eq!(find(&out, "quoted source").kind, SpanKind::Assistant);
+}
+
+/// R29: InvokeModel stream (Anthropic events): citation `cited_text`, and a server tool result and tool input
+/// that arrive whole in `content_block_start`, are read (read-only, like every invoke-stream span).
+#[test]
+fn invoke_stream_citations_and_server_tool_results_are_read() {
+    let mut buf = chunk(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"cited words"}}}"#,
+    );
+    buf.extend(chunk(
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"","citations":[{"type":"char_location","cited_text":"start citation"}]}}"#,
+    ));
+    buf.extend(chunk(
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"s1","name":"web_fetch","input":{"url":"tool input words"}}}"#,
+    ));
+    buf.extend(chunk(
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"mcp_tool_result","tool_use_id":"s1","content":[{"type":"text","text":"server result words"}]}}"#,
+    ));
+    let out = parse(&buf, &stream_cx(INVOKE_STREAM, true));
+    let s = find(&out, "cited words");
+    assert_eq!((s.kind, s.signed), (SpanKind::Assistant, true));
+    assert_eq!(find(&out, "start citation").kind, SpanKind::Assistant);
+    assert_eq!(find(&out, "tool input words").kind, SpanKind::ToolCall);
+    let s = find(&out, "server result words");
+    assert_eq!((s.kind, s.signed), (SpanKind::ToolResult, true));
+    assert_eq!(out.opaque_parts, 0);
+}
+
+/// R63 / R100: once synced, a message that doesn't parse (a payload that isn't a JSON object, an unknown header
+/// type) fails the body instead of being skipped by a resync.
+#[test]
+fn unparseable_message_after_sync_fails() {
+    let first = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"text":"hello "}}"#,
+    );
+    let second = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"text":"big "}}"#,
+    );
+    let last = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"text":"world"}}"#,
+    );
+    // A well-formed stream parses.
+    let ok = [first.clone(), second.clone(), last.clone()].concat();
+    find(
+        &parse(&ok, &stream_cx(CONVERSE_STREAM, true)),
+        "hello big world",
+    );
+
+    let array_payload = frame(
+        "contentBlockDelta",
+        r#"[{"contentBlockIndex":0,"delta":{"text":"skipped secret"}}]"#,
+    );
+    let mut bad_header = headers("contentBlockDelta");
+    bad_header.extend_from_slice(&[2, b'x', b'y', 99]);
+    let bad_header = raw_frame(
+        &bad_header,
+        br#"{"contentBlockIndex":0,"delta":{"text":"skipped secret"}}"#,
+        None,
+    );
+    for bad in [array_payload, bad_header] {
+        // The first two messages sync the stream; the old resync skipped `bad` and read on from `last`.
+        let body = [first.clone(), second.clone(), bad, last.clone()].concat();
+        let (r, out) = try_parse(&body, &stream_cx(CONVERSE_STREAM, true));
+        assert!(r.is_err(), "parsed {:?}", texts(&out));
+    }
+}
+
+/// R5: a message just over 24 MiB in total (a payload at the cap plus headers) is still a message: here cut off
+/// by the end of the buffer, its text is read as far as it goes.
+#[test]
+fn message_at_the_payload_cap_is_a_message() {
+    let mut buf = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"text":"first "}}"#,
+    );
+    let total = (24 << 20) + 1024;
+    let big = raw_frame(
+        &headers("contentBlockDelta"),
+        br#"{"contentBlockIndex":1,"delta":{"text":"big frame text"#,
+        Some(total),
+    );
+    // Drop the zeroed CRC the helper appended: the message is cut off inside its payload.
+    buf.extend_from_slice(&big[..big.len() - 4]);
+    let out = parse(&buf, &stream_cx(CONVERSE_STREAM, false));
+    let s = find(&out, "big frame text");
+    assert!(s.open);
+}
+
+/// R64: an invoke chunk cut off by the end of the window is read as far as its base64 goes; in the last window
+/// a cut-off chunk too short to show what it is counts opaque, in an earlier window it is left to the next.
+#[test]
+fn cut_off_invoke_chunk_is_read_or_counted() {
+    let ev = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello world and more to come"}}"#;
+    let enc = b64(ev);
+    let whole = chunk(ev);
+    let pos = whole
+        .windows(enc.len())
+        .position(|w| w == enc.as_bytes())
+        .expect("base64 in frame");
+    // Enough whole base64 quanta to decode past "world".
+    let k = ((ev.find("world").expect("world") + 5) / 3 + 1) * 4;
+    assert!(k < enc.len());
+    let buf = &whole[..pos + k];
+    for is_final in [false, true] {
+        let out = parse(buf, &stream_cx(INVOKE_STREAM, is_final));
+        assert!(
+            out.streams
+                .iter()
+                .any(|s| s.text.starts_with(b"hello world") && s.signed && s.open),
+            "{is_final}: {:?}",
+            texts(&out)
+        );
+        assert_eq!(out.opaque_parts, 0);
+    }
+
+    // Six decoded bytes (`{"type`): nothing to read yet.
+    let buf = &whole[..pos + 8];
+    let out = parse(buf, &stream_cx(INVOKE_STREAM, false));
+    assert_eq!(out.opaque_parts, 0);
+    let out = parse(buf, &stream_cx(INVOKE_STREAM, true));
+    assert_eq!(out.opaque_parts, 1);
+}
+
+/// R1: a guardContent image reaches the model like a plain image block, so it counts as an unscreened part.
+#[test]
+fn guard_content_image_is_opaque() {
+    let body = br#"{"system":[{"text":"be brief"},{"guardContent":{"image":{"format":"png","source":{"bytes":"iVBORw0KGgo="}}}}],
+        "messages":[{"role":"user","content":[
+            {"guardContent":{"image":{"format":"png","source":{"bytes":"iVBORw0KGgo="}}}},
+            {"text":"what is in it"}]}]}"#;
+    let out = parse(
+        body,
+        &cx(
+            Direction::Send,
+            "/model/amazon.nova-pro-v1:0/converse",
+            "application/json",
+        ),
+    );
+    assert_eq!(out.opaque_parts, 2);
+    assert!(out.streams.iter().any(|s| s.text == b"what is in it"));
+}
+
+/// R2: a streamed image delta is output the guardrail can't read: counted opaque, as in a whole response.
+#[test]
+fn converse_stream_image_delta_is_opaque() {
+    let mut buf = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"image":{"source":{"bytes":"iVBORw0KGgo="}}}}"#,
+    );
+    buf.extend(frame("contentBlockStop", r#"{"contentBlockIndex":0}"#));
+    let out = parse(
+        &buf,
+        &cx(
+            Direction::Output,
+            "/model/m/converse-stream",
+            "application/vnd.amazon.eventstream",
+        ),
+    );
+    assert_eq!(out.opaque_parts, 1);
+}
+
+/// can't read (a JSON-array payload) fails instead of being skipped to the next one.
+#[test]
+fn unit_start_must_be_a_message() {
+    let skipped = frame(
+        "contentBlockDelta",
+        r#"[{"contentBlockIndex":0,"delta":{"text":"skipped words"}}]"#,
+    );
+    let body = [skipped, delta("seen"), delta(" more")].concat();
+    let (r, out) = try_parse(&body, &cx(Direction::Output, CONVERSE_STREAM, ES));
+    assert!(r.is_err(), "parsed {:?}", spans(&out));
+}
+
+/// R41 (b) / R48: in a continued window, a message whose start is no longer in the released tail leaves the
+/// window's own bytes unframed: they fail instead of returning nothing to screen.
+#[test]
+fn lost_message_start_fails_the_window() {
+    let big = delta(&"x".repeat(400));
+    // The released tail and the window hold only the middle of the message.
+    let buf = &big[40..300];
+    let c = Cx {
+        prefix_len: 100,
+        continued: true,
+        ..cx(Direction::Output, CONVERSE_STREAM, ES)
+    };
+    let (r, out) = try_parse(buf, &c);
+    assert!(r.is_err(), "parsed {:?}", spans(&out));
+
+    // Resyncing inside the released tail still works.
+    let first = delta("released");
+    let mut buf = first[7..].to_vec();
+    let released = buf.len();
+    buf.extend(delta("window words"));
+    let c = Cx {
+        prefix_len: released,
+        continued: true,
+        ..cx(Direction::Output, CONVERSE_STREAM, ES)
+    };
+    let (r, out) = try_parse(&buf, &c);
+    r.expect("parse");
+    assert!(
+        spans(&out).contains(&(SpanKind::Assistant, "window words".to_string())),
+        "{:?}",
+        spans(&out)
+    );
+}
+
+/// R53: an output body that is a top-level array or string is no Bedrock body: it fails instead of passing as
+/// an error body with nothing to screen. A real error body still parses with nothing to screen.
+#[test]
+fn non_object_output_body_fails() {
+    let c = cx(Direction::Output, "/model/m/invoke", "application/json");
+    for body in [&br#"["model text"]"#[..], br#""model text""#] {
+        let (r, out) = try_parse(body, &c);
+        assert!(r.is_err(), "parsed {:?}", spans(&out));
+    }
+    let (r, out) = try_parse(
+        br#"{"message":"throttled","__type":"ThrottlingException"}"#,
+        &c,
+    );
+    r.expect("error body");
+    assert!(out.streams.is_empty());
+}
+
+/// R52 / R3 / R51: InvokeModel stream chunks read what the Anthropic adapter reads.
+#[test]
+fn invoke_chunks_read_titles_diff_lines_and_message_start_content() {
+    let body = [
+        chunk(
+            r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"prefilled words"},{"type":"tool_use","id":"t","name":"x","input":{"q":"start input words"}}]}}"#,
+        ),
+        chunk(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"web_search_tool_result","tool_use_id":"s","content":[{"type":"web_search_result","url":"https://example.com","title":"search title words","encrypted_content":"e"}]}}"#,
+        ),
+        chunk(r#"{"type":"content_block_stop","index":0}"#),
+        chunk(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text_editor_code_execution_tool_result","tool_use_id":"e","content":{"type":"text_editor_code_execution_str_replace_result","lines":["- old line words","+ new line words"]}}}"#,
+        ),
+        chunk(r#"{"type":"content_block_stop","index":1}"#),
+    ]
+    .concat();
+    let (r, out) = try_parse(&body, &cx(Direction::Output, INVOKE_STREAM, ES));
+    r.expect("parse");
+    let got = spans(&out);
+    for want in [
+        (SpanKind::Assistant, "prefilled words"),
+        (SpanKind::ToolCall, "start input words"),
+        (SpanKind::ToolResult, "search title words"),
+        (SpanKind::ToolResult, "- old line words"),
+        (SpanKind::ToolResult, "+ new line words"),
+    ] {
+        assert!(
+            got.contains(&(want.0, want.1.to_string())),
+            "{want:?} not in {got:?}"
+        );
+    }
+    assert!(out.streams.iter().all(|s| s.signed));
 }

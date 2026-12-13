@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    index_num, key, push_json, push_single, sse_events, tag_msg, value, walk_one, walk_sse_event,
-    Adapter, Cx, Joiner, ParseError, Parsed,
+    is_schema_desc, key, last_role, push_json, push_single, role_of, set_index, sse_events,
+    tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -67,9 +67,8 @@ impl<'a> Visitor<'a> for Req<'a> {
         if path_is(p, &["tools", "*", "function", "description"])
             || path_is(p, &["tools", "*", "custom", "description"])
             || path_is(p, &["functions", "*", "description"])
-            || ((path_starts(p, &["tools", "*", "function", "parameters"])
-                || path_starts(p, &["functions", "*", "parameters"]))
-                && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+            || is_schema_desc(p, &["tools", "*", "function", "parameters"])
+            || is_schema_desc(p, &["functions", "*", "parameters"])
         {
             self.tool_desc.push(s);
             return;
@@ -139,12 +138,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat request"))? {
         out.truncated = true;
     }
-    let last_assistant = v
-        .roles
-        .iter()
-        .map(|(m, _)| *m)
-        .filter(|&m| role_of(&v.roles, m) == b"assistant")
-        .max();
+    let last_assistant = last_role(&v.roles, |r| r == b"assistant");
     for &(i, which, s) in &v.pending {
         let kind = match which {
             Which::Content => role_kind(role_of(&v.roles, i)),
@@ -167,34 +161,52 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 }
 
 fn is_logprob_token(p: &[PathSeg<'_>]) -> bool {
-    path_is(p, &["choices", "*", "logprobs", "content", "*", "token"])
-        || path_is(
-            p,
-            &[
-                "choices",
-                "*",
-                "logprobs",
-                "content",
-                "*",
-                "top_logprobs",
-                "*",
-                "token",
-            ],
-        )
-        || path_is(p, &["choices", "*", "logprobs", "refusal", "*", "token"])
-        || path_is(
-            p,
-            &[
-                "choices",
-                "*",
-                "logprobs",
-                "refusal",
-                "*",
-                "top_logprobs",
-                "*",
-                "token",
-            ],
-        )
+    use PathSeg::Key;
+    matches!(
+        p,
+        [
+            Key(b"choices"),
+            _,
+            Key(b"logprobs"),
+            Key(b"content" | b"refusal"),
+            _,
+            Key(b"token")
+        ] | [
+            Key(b"choices"),
+            _,
+            Key(b"logprobs"),
+            Key(b"content" | b"refusal"),
+            _,
+            Key(b"top_logprobs"),
+            _,
+            Key(b"token")
+        ]
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ChoiceField {
+    AudioData,
+    Refusal,
+    Transcript,
+    Reasoning,
+    ToolCall,
+    FunctionCall,
+}
+
+fn choice_field(rest: &[PathSeg<'_>]) -> Option<ChoiceField> {
+    use PathSeg::Key;
+    Some(match rest {
+        [Key(b"audio"), Key(b"data")] => ChoiceField::AudioData,
+        [Key(b"refusal")] => ChoiceField::Refusal,
+        [Key(b"audio"), Key(b"transcript")] => ChoiceField::Transcript,
+        [Key(b"reasoning_content" | b"reasoning")]
+        | [Key(b"content"), _, Key(b"thinking"), _, Key(b"text")] => ChoiceField::Reasoning,
+        [Key(b"tool_calls"), _, Key(b"function"), Key(b"arguments")]
+        | [Key(b"tool_calls"), _, Key(b"custom"), Key(b"input")] => ChoiceField::ToolCall,
+        [Key(b"function_call"), Key(b"arguments")] => ChoiceField::FunctionCall,
+        _ => return None,
+    })
 }
 
 fn push_logprob_token(out: &mut Parsed, buf: &[u8], s: JStr) {
@@ -245,16 +257,19 @@ impl Resp {
         }
         Some(c)
     }
-}
-
-impl<'a> Visitor<'a> for Resp {
-    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+    fn clear_empty_content(&mut self, p: &[PathSeg<'_>]) {
         if self.empty_content_arr.is_some()
             && p.len() > 4
             && path_starts(p, &["choices", "*", "message", "content"])
         {
             self.empty_content_arr = None;
         }
+    }
+}
+
+impl<'a> Visitor<'a> for Resp {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.clear_empty_content(p);
         if let Some(c) = self.note_content(p) {
             if !is_obj {
                 self.in_content_arr = Some(c);
@@ -274,95 +289,55 @@ impl<'a> Visitor<'a> for Resp {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], _raw: &'a [u8]) {
-        if self.empty_content_arr.is_some()
-            && p.len() > 4
-            && path_starts(p, &["choices", "*", "message", "content"])
-        {
-            self.empty_content_arr = None;
-        }
+        self.clear_empty_content(p);
         self.note_content(p);
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
-        if self.empty_content_arr.is_some()
-            && p.len() > 4
-            && path_starts(p, &["choices", "*", "message", "content"])
-        {
-            self.empty_content_arr = None;
-        }
-        if path_is(p, &["choices", "*", "message", "audio", "data"]) {
-            self.opaque += 1;
-            return;
-        }
+        self.clear_empty_content(p);
         if is_logprob_token(p) {
             self.found.push(RespItem::LogprobToken(s));
             return;
         }
-        if path_is(p, &["choices", "*", "message", "content"]) {
-            if let Some(c) = self.note_content(p) {
-                self.found.push(RespItem::ChoiceContent(c, s));
-            }
+        let [PathSeg::Key(b"choices"), _, PathSeg::Key(b"message"), rest @ ..] = p else {
             return;
-        }
-        // OpenAI-compatible servers (Mistral) may send `content` as a list of parts, as requests do.
-        // Assemble parts only within a single `content` array and reject duplicate `text` keys.
-        if path_is(p, &["choices", "*", "message", "content", "*", "text"]) {
-            if let (Some(c), Some(part)) = (index_at(p, 1), index_at(p, 4)) {
-                if self.in_content_arr == Some(c) {
-                    if !self.seen_part_text.insert((c, part)) {
-                        self.duplicate_content = true;
-                    } else {
-                        self.found.push(RespItem::ChoiceContent(c, s));
+        };
+        match rest {
+            [PathSeg::Key(b"content")] => {
+                if let Some(c) = self.note_content(p) {
+                    self.found.push(RespItem::ChoiceContent(c, s));
+                }
+            }
+            // OpenAI-compatible servers (Mistral) may send `content` as a list of parts, as requests do.
+            // Assemble parts only within a single `content` array and reject duplicate `text` keys.
+            [PathSeg::Key(b"content"), _, PathSeg::Key(b"text")] => {
+                if let (Some(c), Some(part)) = (index_at(p, 1), index_at(p, 4)) {
+                    if self.in_content_arr == Some(c) {
+                        if !self.seen_part_text.insert((c, part)) {
+                            self.duplicate_content = true;
+                        } else {
+                            self.found.push(RespItem::ChoiceContent(c, s));
+                        }
                     }
                 }
             }
-            return;
+            _ => match choice_field(rest) {
+                Some(ChoiceField::AudioData) => self.opaque += 1,
+                Some(ChoiceField::Refusal) => {
+                    self.found.push(RespItem::Other(SpanKind::Assistant, s))
+                }
+                Some(ChoiceField::Transcript) => {
+                    self.found.push(RespItem::Other(SpanKind::Transcript, s))
+                }
+                Some(ChoiceField::Reasoning) => {
+                    self.found.push(RespItem::Other(SpanKind::Reasoning, s))
+                }
+                Some(ChoiceField::ToolCall | ChoiceField::FunctionCall) => {
+                    self.found.push(RespItem::Other(SpanKind::ToolCall, s))
+                }
+                None => {}
+            },
         }
-        let kind = if path_is(p, &["choices", "*", "message", "refusal"]) {
-            SpanKind::Assistant
-        } else if path_is(p, &["choices", "*", "message", "audio", "transcript"]) {
-            SpanKind::Transcript
-        } else if path_is(p, &["choices", "*", "message", "reasoning_content"])
-            || path_is(p, &["choices", "*", "message", "reasoning"])
-            || path_is(
-                p,
-                &[
-                    "choices", "*", "message", "content", "*", "thinking", "*", "text",
-                ],
-            )
-        {
-            SpanKind::Reasoning
-        } else if path_is(
-            p,
-            &[
-                "choices",
-                "*",
-                "message",
-                "tool_calls",
-                "*",
-                "function",
-                "arguments",
-            ],
-        ) || path_is(
-            p,
-            &[
-                "choices",
-                "*",
-                "message",
-                "tool_calls",
-                "*",
-                "custom",
-                "input",
-            ],
-        ) || path_is(
-            p,
-            &["choices", "*", "message", "function_call", "arguments"],
-        ) {
-            SpanKind::ToolCall
-        } else {
-            return;
-        };
-        self.found.push(RespItem::Other(kind, s));
     }
 }
 
@@ -469,18 +444,18 @@ impl Ev<'_> {
             if fam == K_TOOL {
                 self.tools.entry(c).or_default().insert(k);
             }
-            let i = self.joiner.get(self.out, k, kind, true, false);
-            let st: &mut Stream = &mut self.out.streams[i];
-            push_json(st, self.buf, s);
-            st.open = true;
+            self.joiner.push(self.out, self.buf, k, kind, false, s);
         }
         for s in self.logprob_tokens.drain(..) {
             push_logprob_token(self.out, self.buf, s);
         }
         if std::mem::take(&mut self.finish) {
-            for fam in [K_CONTENT, K_REFUSAL, K_REASONING, K_FUNCTION, K_AUDIO] {
-                self.joiner.close(self.out, key(fam, c, 0));
-            }
+            self.joiner.close_families(
+                self.out,
+                &[K_CONTENT, K_REFUSAL, K_REASONING, K_FUNCTION, K_AUDIO],
+                c,
+                0,
+            );
             if let Some(keys) = self.tools.remove(&c) {
                 for k in keys {
                     self.joiner.close(self.out, k);
@@ -535,89 +510,61 @@ impl<'a> Visitor<'a> for Ev<'_> {
             return;
         }
         if path_is(p, &["choices", "*", "index"]) {
-            match index_num(raw) {
-                Some(n) => self.choice = n,
-                None => self.bad_index |= raw != b"null",
-            }
+            set_index(raw, &mut self.choice, &mut self.bad_index);
         } else if path_is(p, &["choices", "*", "delta", "tool_calls", "*", "index"]) {
-            match index_num(raw) {
-                Some(n) => self.tool = n,
-                None => self.bad_index |= raw != b"null",
-            }
+            set_index(raw, &mut self.tool, &mut self.bad_index);
         }
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
-        if path_is(p, &["choices", "*", "delta", "content"]) {
-            if self.seen_delta_content {
-                self.duplicate_content = true;
-            } else {
-                self.seen_delta_content = true;
-                self.pending.push((K_CONTENT, 0, s));
-            }
-        } else if path_is(p, &["choices", "*", "delta", "content", "*", "text"]) {
-            // `delta.content` may be a list of parts on OpenAI-compatible servers (Mistral), as in a whole response.
-            if self.in_delta_content_arr {
-                if let Some(part) = index_at(p, 4) {
-                    if !self.seen_delta_part_text.insert(part) {
-                        self.duplicate_content = true;
-                    } else {
-                        self.pending.push((K_CONTENT, 0, s));
-                    }
-                }
-            }
-        } else if path_is(p, &["choices", "*", "delta", "refusal"]) {
-            self.pending.push((K_REFUSAL, 0, s));
-        } else if path_is(p, &["choices", "*", "delta", "reasoning_content"])
-            || path_is(p, &["choices", "*", "delta", "reasoning"])
-            || path_is(
-                p,
-                &[
-                    "choices", "*", "delta", "content", "*", "thinking", "*", "text",
-                ],
-            )
-        {
-            self.pending.push((K_REASONING, 0, s));
-        } else if path_is(p, &["choices", "*", "delta", "audio", "transcript"]) {
-            self.pending.push((K_AUDIO, 0, s));
-        } else if path_is(p, &["choices", "*", "delta", "audio", "data"]) {
-            // Streamed audio output: base64 audio that can't be screened.
-            self.out.opaque_parts += 1;
-        } else if path_is(
-            p,
-            &[
-                "choices",
-                "*",
-                "delta",
-                "tool_calls",
-                "*",
-                "function",
-                "arguments",
-            ],
-        ) || path_is(
-            p,
-            &[
-                "choices",
-                "*",
-                "delta",
-                "tool_calls",
-                "*",
-                "custom",
-                "input",
-            ],
-        ) {
-            self.tool_pending.push(s);
-        } else if path_is(p, &["choices", "*", "delta", "function_call", "arguments"]) {
-            self.pending.push((K_FUNCTION, 0, s));
-        } else if is_logprob_token(p) {
+        if is_logprob_token(p) {
             self.logprob_tokens.push(s);
-        } else if path_is(p, &["choices", "*", "finish_reason"]) {
+            return;
+        }
+        if path_is(p, &["choices", "*", "finish_reason"]) {
             self.finish = true;
-        } else if path_is(p, &["choices", "*", "index"])
+            return;
+        }
+        if path_is(p, &["choices", "*", "index"])
             || path_is(p, &["choices", "*", "delta", "tool_calls", "*", "index"])
         {
             // A string index is not a stream index either.
             self.bad_index = true;
+            return;
+        }
+        let [PathSeg::Key(b"choices"), _, PathSeg::Key(b"delta"), rest @ ..] = p else {
+            return;
+        };
+        match rest {
+            [PathSeg::Key(b"content")] => {
+                if self.seen_delta_content {
+                    self.duplicate_content = true;
+                } else {
+                    self.seen_delta_content = true;
+                    self.pending.push((K_CONTENT, 0, s));
+                }
+            }
+            // `delta.content` may be a list of parts on OpenAI-compatible servers (Mistral), as in a whole response.
+            [PathSeg::Key(b"content"), _, PathSeg::Key(b"text")] => {
+                if self.in_delta_content_arr {
+                    if let Some(part) = index_at(p, 4) {
+                        if !self.seen_delta_part_text.insert(part) {
+                            self.duplicate_content = true;
+                        } else {
+                            self.pending.push((K_CONTENT, 0, s));
+                        }
+                    }
+                }
+            }
+            _ => match choice_field(rest) {
+                Some(ChoiceField::AudioData) => self.out.opaque_parts += 1,
+                Some(ChoiceField::Refusal) => self.pending.push((K_REFUSAL, 0, s)),
+                Some(ChoiceField::Transcript) => self.pending.push((K_AUDIO, 0, s)),
+                Some(ChoiceField::Reasoning) => self.pending.push((K_REASONING, 0, s)),
+                Some(ChoiceField::ToolCall) => self.tool_pending.push(s),
+                Some(ChoiceField::FunctionCall) => self.pending.push((K_FUNCTION, 0, s)),
+                None => {}
+            },
         }
     }
 }
@@ -649,21 +596,17 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         };
         // Walk within the full buffer so offsets are absolute. An event that is not JSON (or carries several
         // `data:` lines, or a second document after the first) can't be screened: fail rather than pass it.
-        if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index || v.duplicate_content {
+        let Ok(truncated) = walk_sse_event_raw(buf, &ev, &mut v) else {
             return Err(ParseError::Malformed("openai_chat stream event"));
+        };
+        if v.bad_index || v.duplicate_content {
+            return Err(ParseError::Malformed("openai_chat stream event"));
+        }
+        if truncated {
+            v.out.truncated = true;
         }
         // A truncated event never closed its choice.
         v.flush_choice();
     }
     Ok(())
-}
-
-/// The role of message `i` (`user` when it has none). `roles` is in message order. A duplicate `role` key
-/// resolves to its last copy, as the receiver's JSON parser (Python, JavaScript, Go) reads it.
-fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
-    let k = roles.partition_point(|(m, _)| *m <= i);
-    match k.checked_sub(1).and_then(|k| roles.get(k)) {
-        Some((m, r)) if *m == i => &r[..],
-        _ => b"user".as_slice(),
-    }
 }

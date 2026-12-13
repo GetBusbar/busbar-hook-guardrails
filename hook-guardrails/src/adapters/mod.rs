@@ -12,9 +12,29 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::json::{self, JStr};
+use crate::json::{self, JStr, PathSeg};
 use crate::types::{Direction, SpanKind};
 use crate::view::{Enc, Stream};
+
+/// Define a test-only thread-local `WORK` counter and `work(n: u64)` helper (a no-op outside tests).
+macro_rules! work_counter {
+    () => {
+        #[cfg(test)]
+        thread_local! {
+            static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+
+        #[cfg(test)]
+        fn work(n: u64) {
+            WORK.with(|w| w.set(w.get() + n));
+        }
+
+        #[cfg(not(test))]
+        #[inline(always)]
+        fn work(_: u64) {}
+    };
+}
+pub(crate) use work_counter;
 
 pub mod a2a;
 pub mod anthropic;
@@ -148,6 +168,32 @@ impl Joiner {
             out.streams[i].open = false;
         }
     }
+
+    /// Append a JSON string token to the joined stream for `key`, marking it open.
+    /// Returns `(stream_index, was_open)`.
+    pub(crate) fn push(
+        &mut self,
+        out: &mut Parsed,
+        buf: &[u8],
+        key: u128,
+        kind: SpanKind,
+        signed: bool,
+        s: JStr,
+    ) -> (usize, bool) {
+        let i = self.get(out, key, kind, true, signed);
+        let st = &mut out.streams[i];
+        let was_open = st.open;
+        push_json(st, buf, s);
+        st.open = true;
+        (i, was_open)
+    }
+
+    /// Close every family stream for `(b, c)`.
+    pub(crate) fn close_families(&mut self, out: &mut Parsed, families: &[u32], b: u32, c: u32) {
+        for &f in families {
+            self.close(out, key(f, b, c));
+        }
+    }
 }
 
 /// Append a JSON string token to a stream.
@@ -194,6 +240,27 @@ pub fn push_single(out: &mut Parsed, buf: &[u8], s: JStr, kind: SpanKind, new: b
         return;
     }
     out.streams.push(st);
+}
+
+/// Decode a base64 JSON string as a single stream, or count it opaque on failure.
+/// When `skip_empty` is true, an empty decoded payload is dropped (not counted opaque).
+pub(crate) fn push_base64_single(
+    out: &mut Parsed,
+    buf: &[u8],
+    s: JStr,
+    kind: SpanKind,
+    new: bool,
+    signed: bool,
+    skip_empty: bool,
+) {
+    let mut st = Stream::new(kind, new, signed);
+    if push_base64(&mut st, buf, s) {
+        if !skip_empty || !st.text.is_empty() {
+            out.streams.push(st);
+        }
+    } else {
+        out.opaque_parts += 1;
+    }
 }
 
 /// A small JSON string value (`type`, `role`, `media_type`) with its escapes decoded, so a JSON-escaped spelling
@@ -328,18 +395,28 @@ pub(crate) fn walk_one<'a, V: json::Visitor<'a>>(
 }
 
 /// Walk one SSE event's JSON payload. A blank-line-terminated (`ev.complete`) event whose JSON is cut off
-/// is malformed even mid-stream; an unterminated trailing event marks `out.truncated` so a final window
-/// fails closed while a non-final window still screens what arrived.
+/// is malformed even mid-stream; an unterminated trailing event returns `Ok(true)` so a final window fails
+/// closed while a non-final window still screens what arrived.
+pub(crate) fn walk_sse_event_raw<'a, V: json::Visitor<'a>>(
+    b: &'a [u8],
+    ev: &SseEvent<'_>,
+    v: &mut V,
+) -> Result<bool, json::Malformed> {
+    let truncated = walk_one(&b[..ev.data_end], ev.data_start, v)?;
+    if truncated && ev.complete {
+        return Err(json::Malformed(ev.data_end));
+    }
+    Ok(truncated)
+}
+
+/// Walk one SSE event's JSON payload and record truncation in `out.truncated`.
 pub(crate) fn walk_sse_event<'a, V: json::Visitor<'a>>(
     b: &'a [u8],
     ev: &SseEvent<'_>,
     v: &mut V,
     out: &mut Parsed,
 ) -> Result<(), json::Malformed> {
-    if walk_one(&b[..ev.data_end], ev.data_start, v)? {
-        if ev.complete {
-            return Err(json::Malformed(ev.data_end));
-        }
+    if walk_sse_event_raw(b, ev, v)? {
         out.truncated = true;
     }
     Ok(())
@@ -361,4 +438,105 @@ pub(crate) fn index_num(raw: &[u8]) -> Option<u32> {
 #[inline]
 pub const fn key(a: u32, b: u32, c: u32) -> u128 {
     ((a as u128) << 64) | ((b as u128) << 32) | (c as u128)
+}
+
+/// Parse a stream index scalar into `dst`, flagging non-null invalid values in `bad`.
+/// Returns `true` when `dst` was updated.
+pub(crate) fn set_index(raw: &[u8], dst: &mut u32, bad: &mut bool) -> bool {
+    match index_num(raw) {
+        Some(n) => {
+            *dst = n;
+            true
+        }
+        None => {
+            *bad |= raw != b"null";
+            false
+        }
+    }
+}
+
+/// The last path segment when it is an object key.
+pub(crate) fn last_key<'a>(p: &[PathSeg<'a>]) -> Option<&'a [u8]> {
+    match p.last() {
+        Some(PathSeg::Key(k)) => Some(*k),
+        _ => None,
+    }
+}
+
+/// Whether `p` is a `description` key anywhere inside a schema object at `prefix`.
+pub(crate) fn is_schema_desc(p: &[PathSeg<'_>], prefix: &[&str]) -> bool {
+    json::path_starts(p, prefix) && last_key(p) == Some(b"description".as_slice())
+}
+
+/// The last value recorded for index `idx` in a non-decreasing `(index, value)` list,
+/// calling `step` on each binary-search comparison.
+pub(crate) fn last_at_by<'a, T>(
+    items: &'a [(u32, T)],
+    idx: u32,
+    mut step: impl FnMut(),
+) -> Option<&'a T> {
+    let k = items.partition_point(|(m, _)| {
+        step();
+        *m <= idx
+    });
+    k.checked_sub(1)
+        .and_then(|k| items.get(k))
+        .filter(|(m, _)| *m == idx)
+        .map(|(_, v)| v)
+}
+
+/// The last value recorded for index `idx` in a non-decreasing `(index, value)` list.
+pub(crate) fn last_at<'a, T>(items: &'a [(u32, T)], idx: u32) -> Option<&'a T> {
+    last_at_by(items, idx, || {})
+}
+
+/// The resolved role recorded for message `m` (last copy wins).
+pub(crate) fn role_at<'a>(roles: &'a [(u32, Cow<'_, [u8]>)], m: u32) -> Option<&'a [u8]> {
+    last_at(roles, m).map(|r| &r[..])
+}
+
+/// The resolved role of message `m`, defaulting to `b"user"`.
+pub(crate) fn role_of<'a>(roles: &'a [(u32, Cow<'_, [u8]>)], m: u32) -> &'a [u8] {
+    role_at(roles, m).unwrap_or(b"user")
+}
+
+/// The highest message index whose resolved (last-copy) role satisfies `pred`,
+/// for a non-decreasing `(msg_index, role)` table.
+pub(crate) fn last_role(
+    roles: &[(u32, Cow<'_, [u8]>)],
+    mut pred: impl FnMut(&[u8]) -> bool,
+) -> Option<u32> {
+    roles
+        .iter()
+        .enumerate()
+        .filter(|&(k, (m, r))| roles.get(k + 1).is_none_or(|(n, _)| n != m) && pred(&r[..]))
+        .map(|(_, (m, _))| *m)
+        .max()
+}
+
+#[cfg(test)]
+pub(crate) fn test_cx<'a>(direction: Direction, path: &'a str, content_type: &'a str) -> Cx<'a> {
+    Cx {
+        direction,
+        path,
+        content_type,
+        prefix_len: 0,
+        continued: false,
+        is_final: true,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_parse(
+    adapter: &dyn Adapter,
+    buf: &[u8],
+    direction: Direction,
+    path: &str,
+    content_type: &str,
+) -> Parsed {
+    let mut out = Parsed::default();
+    adapter
+        .parse(buf, &test_cx(direction, path, content_type), &mut out)
+        .expect("parse");
+    out
 }

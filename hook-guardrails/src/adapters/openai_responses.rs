@@ -39,12 +39,11 @@
 use std::collections::HashMap;
 
 use super::{
-    index_num, key, push_base64, push_json, push_single, sse_events, tag_msg, value, walk_one,
-    walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    is_schema_desc, key, push_base64_single, push_single, set_index, sse_events, tag_msg, value,
+    walk_one, walk_sse_event, work_counter, Adapter, Cx, Joiner, ParseError, Parsed,
 };
-use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
+use crate::json::{index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
-use crate::view::Stream;
 
 /// The adapter.
 pub struct OpenAiResponses;
@@ -362,8 +361,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     self.top.push((Top::InputString, s));
                 } else if path_is(p, &["tools", "*", "description"])
                     // Every `description` inside a function tool's parameter schema is read as instructions.
-                    || (path_starts(p, &["tools", "*", "parameters"])
-                        && matches!(p.last(), Some(PathSeg::Key(b"description"))))
+                    || is_schema_desc(p, &["tools", "*", "parameters"])
                 {
                     self.top.push((Top::ToolDesc, s));
                 } else if let [PathSeg::Key(b"prompt"), PathSeg::Key(b"variables"), PathSeg::Key(_), rest @ ..] =
@@ -440,10 +438,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     [PathSeg::Key(b"command_index")] => &mut self.command_index,
                     _ => return,
                 };
-                match index_num(raw) {
-                    Some(v) => *slot = v,
-                    None => self.bad_index |= raw != b"null",
-                }
+                set_index(raw, slot, &mut self.bad_index);
             }
         }
     }
@@ -544,14 +539,7 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
             }
             Field::FileData => {
                 let kind = text.map_or(SpanKind::User, |(k, _)| k);
-                let mut st = Stream::new(kind, text_new, false);
-                if push_base64(&mut st, buf, s) {
-                    if !st.text.is_empty() {
-                        out.streams.push(st);
-                    }
-                } else {
-                    out.opaque_parts += 1;
-                }
+                push_base64_single(out, buf, s, kind, text_new, false, true);
             }
             Field::Result => push_single(out, buf, s, SpanKind::ToolResult, new, false),
             Field::Desc => push_single(out, buf, s, SpanKind::ToolDescription, new, false),
@@ -633,16 +621,12 @@ struct Opened {
 }
 
 impl Opened {
-    /// Set delta stream `i` (key `k`, output index `oi`) open, remembering it when it opens.
-    fn open(&mut self, out: &mut Parsed, i: usize, k: u128, oi: u32) {
-        let st = &mut out.streams[i];
-        if !st.open {
-            if k != key(K_TRANSCRIPT, 0, 0) {
-                self.by_item.entry(oi).or_default().push(i);
-            }
-            self.all.push(i);
+    /// Record delta stream `i` (key `k`, output index `oi`) when it transitions from closed to open.
+    fn record(&mut self, i: usize, k: u128, oi: u32) {
+        if k != key(K_TRANSCRIPT, 0, 0) {
+            self.by_item.entry(oi).or_default().push(i);
         }
-        st.open = true;
+        self.all.push(i);
     }
 
     /// Close every delta stream of output item `oi` (`response.output_item.done`).
@@ -662,22 +646,7 @@ impl Opened {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Stream closes done so far on this thread (tests only), so a test can bound the work without a clock.
-    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Count `n` units of work (tests only).
-#[cfg(test)]
-fn work(n: u64) {
-    WORK.with(|w| w.set(w.get() + n));
-}
-
-/// Count `n` units of work: a no-op outside tests.
-#[cfg(not(test))]
-#[inline(always)]
-fn work(_: u64) {}
+work_counter!();
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
@@ -750,9 +719,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 _ => None,
             };
             if let Some((k, kind, signed)) = delta {
-                let i = joiner.get(out, k, kind, true, signed);
-                push_json(&mut out.streams[i], buf, s);
-                opened.open(out, i, k, oi);
+                let (i, was_open) = joiner.push(out, buf, k, kind, signed, s);
+                if !was_open {
+                    opened.record(i, k, oi);
+                }
                 continue;
             }
             // A delta event this adapter doesn't know: its text goes out unscreened, so it is counted.
@@ -798,8 +768,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             b"response.output_text.done" => joiner.close(out, key(K_TEXT, oi, ci)),
             b"response.refusal.done" => joiner.close(out, key(K_REFUSAL, oi, ci)),
             b"response.content_part.done" => {
-                joiner.close(out, key(K_TEXT, oi, ci));
-                joiner.close(out, key(K_REFUSAL, oi, ci));
+                joiner.close_families(out, &[K_TEXT, K_REFUSAL], oi, ci)
             }
             b"response.function_call_arguments.done"
             | b"response.custom_tool_call_input.done"
@@ -810,8 +779,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             }
             b"response.shell_call_command.done" => joiner.close(out, key(K_COMMAND, oi, cmd)),
             b"response.shell_call_output_content.done" => {
-                joiner.close(out, key(K_STDOUT, oi, cmd));
-                joiner.close(out, key(K_STDERR, oi, cmd));
+                joiner.close_families(out, &[K_STDOUT, K_STDERR], oi, cmd)
             }
             b"response.audio.transcript.done" => joiner.close(out, key(K_TRANSCRIPT, 0, 0)),
             b"response.reasoning_summary_text.done" | b"response.reasoning_summary_part.done" => {
@@ -835,17 +803,14 @@ mod tests {
 
     /// The parse's result and the stream closes it counted.
     fn measured(buf: &[u8]) -> (Parsed, u64) {
-        let cx = Cx {
-            direction: Direction::Output,
-            path: "/v1/responses",
-            content_type: "text/event-stream",
-            prefix_len: 0,
-            continued: false,
-            is_final: true,
-        };
         WORK.with(|w| w.set(0));
-        let mut out = Parsed::default();
-        ADAPTER.parse(buf, &cx, &mut out).expect("parse");
+        let out = super::super::test_parse(
+            &ADAPTER,
+            buf,
+            Direction::Output,
+            "/v1/responses",
+            "text/event-stream",
+        );
         (out, WORK.with(|w| w.get()))
     }
 
