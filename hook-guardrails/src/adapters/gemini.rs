@@ -59,9 +59,9 @@ impl Adapter for Gemini {
             Direction::Output => {
                 let i = skip_ws(buf, 0);
                 match buf.get(i) {
-                    Some(&b'[') => parse_array(buf, i + 1, cx, out),
+                    Some(&b'[') => parse_array(buf, i + 1, false, cx, out),
                     // A JSON-array stream resynced at an element boundary (GUARDRAILS §11a O22).
-                    Some(&b',') if cx.continued => parse_array(buf, i, cx, out),
+                    Some(&b',') if cx.continued => parse_array(buf, i, true, cx, out),
                     _ => parse_response(buf, out),
                 }
             }
@@ -833,13 +833,18 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
 /// read-only prefix, it is retried from the next element separator that is still inside the prefix: every
 /// window byte is still parsed, only less released context is joined. A failure in the window's own bytes, or
 /// no separator left in the prefix, fails the parse.
-fn parse_array(buf: &[u8], from: usize, cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
-    let resynced = buf.get(from) == Some(&b',');
+fn parse_array(
+    buf: &[u8],
+    from: usize,
+    resynced: bool,
+    cx: &Cx<'_>,
+    out: &mut Parsed,
+) -> Result<(), ParseError> {
     let (streams, opaque, truncated) = (out.streams.len(), out.opaque_parts, out.truncated);
     let mut start = from;
     for _ in 0..RESYNC_TRIES {
         let mut j = Joined::default();
-        match parse_elements(buf, start, cx.prefix_len, out, &mut j) {
+        match parse_elements(buf, start, resynced, cx.prefix_len, out, &mut j) {
             Ok(()) => {
                 j.settle(out, cx);
                 return Ok(());
@@ -893,6 +898,7 @@ impl Visitor<'_> for Check {}
 fn parse_elements(
     buf: &[u8],
     from: usize,
+    resynced: bool,
     prefix_len: usize,
     out: &mut Parsed,
     j: &mut Joined,
@@ -901,7 +907,7 @@ fn parse_elements(
     let mut saw_element = false;
     // A resynced stream starts on the `,` separating the prior element from the first element we parse:
     // consume that single separator and require an object after it (never `,` or `]`).
-    if buf.get(i) == Some(&b',') {
+    if resynced && buf.get(i) == Some(&b',') {
         i = skip_ws(buf, i + 1);
         if i >= buf.len() {
             out.truncated = true;
