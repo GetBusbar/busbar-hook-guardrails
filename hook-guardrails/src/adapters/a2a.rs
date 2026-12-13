@@ -37,8 +37,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{
-    is_text_media, push_base64_single, push_json, push_single, sse_events, tag_msg, value,
-    work_counter, Adapter, Cx, ParseError, Parsed,
+    is_text_media, push_base64_single, push_json, push_single, sse_events, tag_msg, value, Adapter,
+    Cx, ParseError, Parsed,
 };
 use crate::json::{JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};

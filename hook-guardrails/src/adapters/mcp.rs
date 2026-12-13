@@ -34,8 +34,8 @@
 use std::collections::HashSet;
 
 use super::{
-    is_text_media, last_key, push_base64_single, push_single, sse_events, value, work_counter,
-    Adapter, Cx, ParseError, Parsed,
+    is_text_media, last_key, push_base64_single, push_single, sse_events, value, Adapter, Cx,
+    ParseError, Parsed,
 };
 use crate::json::{path_is, path_starts, skip_ws, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};

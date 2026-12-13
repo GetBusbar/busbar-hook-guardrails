@@ -470,11 +470,7 @@ pub(crate) fn is_schema_desc(p: &[PathSeg<'_>], prefix: &[&str]) -> bool {
 
 /// The last value recorded for index `idx` in a non-decreasing `(index, value)` list,
 /// calling `step` on each binary-search comparison.
-pub(crate) fn last_at_by<'a, T>(
-    items: &'a [(u32, T)],
-    idx: u32,
-    mut step: impl FnMut(),
-) -> Option<&'a T> {
+pub(crate) fn last_at_by<T>(items: &[(u32, T)], idx: u32, mut step: impl FnMut()) -> Option<&T> {
     let k = items.partition_point(|(m, _)| {
         step();
         *m <= idx
@@ -486,7 +482,7 @@ pub(crate) fn last_at_by<'a, T>(
 }
 
 /// The last value recorded for index `idx` in a non-decreasing `(index, value)` list.
-pub(crate) fn last_at<'a, T>(items: &'a [(u32, T)], idx: u32) -> Option<&'a T> {
+pub(crate) fn last_at<T>(items: &[(u32, T)], idx: u32) -> Option<&T> {
     last_at_by(items, idx, || {})
 }
 

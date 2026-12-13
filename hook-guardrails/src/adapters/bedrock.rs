@@ -802,10 +802,10 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
         if w.is_some() {
             self.wrapper = w;
         }
-        if path_is(p, &["contentBlockIndex"]) {
-            if set_index(raw, &mut self.index, &mut self.bad_index) {
-                self.saw_index = true;
-            }
+        if path_is(p, &["contentBlockIndex"])
+            && set_index(raw, &mut self.index, &mut self.bad_index)
+        {
+            self.saw_index = true;
         }
     }
 

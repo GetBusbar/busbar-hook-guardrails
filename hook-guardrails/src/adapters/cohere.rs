@@ -29,7 +29,7 @@ use std::borrow::Cow;
 
 use super::{
     is_schema_desc, key, last_at_by, last_role, push_single, set_index, sse_events, tag_msg, value,
-    walk_one, walk_sse_event, work_counter, Adapter, Cx, Joiner, ParseError, Parsed,
+    walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
