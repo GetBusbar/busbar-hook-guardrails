@@ -128,7 +128,7 @@ pub fn scan_stream(
             let mut steps = 0u32;
             while at <= text.len() {
                 steps = steps.wrapping_add(1);
-                if steps & 0xFF == 0 && expired() {
+                if steps & 63 == 0 && expired() {
                     return false;
                 }
                 let input = Input::new(text).range(at..);

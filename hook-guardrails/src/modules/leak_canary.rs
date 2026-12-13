@@ -66,13 +66,14 @@ fn reduce(text: &[u8], mut map: Option<&mut Vec<(usize, usize)>>) -> Vec<u8> {
     for chunk in text.utf8_chunks() {
         for c in chunk.valid().chars() {
             let end = src + c.len_utf8();
-            if c.is_ascii() || c.is_whitespace() {
+            if c.is_whitespace() {
+                src = end;
+                continue;
+            } else if c.is_ascii() {
                 flush(&mut cluster, span, &mut out, map.as_deref_mut());
-                if !c.is_whitespace() {
-                    out.push(c.to_ascii_lowercase() as u8);
-                    if let Some(m) = map.as_deref_mut() {
-                        m.push((src, end));
-                    }
+                out.push(c.to_ascii_lowercase() as u8);
+                if let Some(m) = map.as_deref_mut() {
+                    m.push((src, end));
                 }
             } else {
                 // Per character, with the final sigma folded to `σ`, so a canary and its echo agree whatever

@@ -809,7 +809,7 @@ variants:
         regexes:
           - '(?i-u)(?:access(?:ibility|or)|access[_.-]?id|random[_.-]?access|api[_.-]?(?:id|name|version)|rapid|capital|[a-z0-9-]{0,64}?api[a-z0-9-]{0,64}?:jar:|author|X-MS-Exchange-Organization-Auth|Authentication-Results|(?:credentials?[_.-]?id|withCredentials)|(?:bucket|foreign|hot|idx|natural|primary|pub(?:lic)?|schema|sequence)[_.-]?key|(?:turkey)|key[_.-]?(?:alias|board|code|frame|id|length|mesh|name|pair|press(?:ed)?|ring|selector|signature|size|stone|storetype|word|up|down|left|right)|key[_.-]?vault[_.-]?(?:id|name)|keyVaultToStoreSecrets|key(?:store|tab)[_.-]?(?:file|path)|issuerkeyhash|(?-i:[DdMm]onkey|[DM]ONKEY)|keying|(?:secret)[_.-]?(?:length|name|size)|UserSecretsId|(?:csrf)[_.-]?token|(?:io\.jsonwebtoken[ \t]?:[ \t]?[\w-]{1,64})|(?:api|credentials|token)[_.-]?(?:endpoint|ur[il])|public[_.-]?token|(?:key|token)[_.-]?file|(?-i:(?:[A-Z_]{1,64}=\n[A-Z_]{1,64}=|[a-z_]{1,64}=\n[a-z_]{1,64}=)(?:\n|\z))|(?-i:(?:[A-Z.]{1,64}=\n[A-Z.]{1,64}=|[a-z.]{1,64}=\n[a-z.]{1,64}=)(?:\n|\z)))'
       - regexes:
-          - '(?i-u)^true|false|null$'
+          - '(?i-u)^(?:true|false|null)$'
           - '(?i-u)^(?:a{1,256}|b{1,256}|c{1,256}|d{1,256}|e{1,256}|f{1,256}|g{1,256}|h{1,256}|i{1,256}|j{1,256}|k{1,256}|l{1,256}|m{1,256}|n{1,256}|o{1,256}|p{1,256}|q{1,256}|r{1,256}|s{1,256}|t{1,256}|u{1,256}|v{1,256}|w{1,256}|x{1,256}|y{1,256}|z{1,256}|\*{1,256}|\.{1,256})$'
           - '(?-u)^\$(?:\d{1,20}|\{\d{1,20}\})$'
           - '(?-u)^\$(?:[A-Z_]{1,64}|[a-z_]{1,64})$'
