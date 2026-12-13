@@ -6,7 +6,7 @@
 
 mod common;
 
-use busbar_hook_guardrails::adapters::{bedrock, Cx, ParseError, Parsed};
+use busbar_hook_guardrails::adapters::{bedrock, Adapter, Cx, ParseError, Parsed};
 use busbar_hook_guardrails::{
     Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
 };

@@ -12,7 +12,7 @@ use busbar_hook_guardrails::{
     Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
     Unscreened, Verdict,
 };
-use common::{input, rewrite, JSON, SSE};
+use common::{input, JSON, SSE};
 
 const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
 const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
