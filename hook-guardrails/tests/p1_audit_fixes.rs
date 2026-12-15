@@ -370,7 +370,7 @@ fn monitor_finding_in_tool_args_schema_does_not_suppress_budget_exhaustion() {
             },
             "params": {
                 "content.tool-args-schema": {
-                    "unknown": "block",
+                    "unknown_tools": "block",
                     "tools": {
                         "bomb": {
                             "not": {
