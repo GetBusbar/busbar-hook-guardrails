@@ -112,6 +112,10 @@ pub trait ModuleInstance: Send + Sync {
     fn requires_whole(&self, _dir: Direction) -> bool {
         false
     }
+    /// Whether this module requires structured protocol parsing rather than degraded raw text at a gate.
+    fn requires_structured(&self, _dir: Direction) -> bool {
+        false
+    }
     /// Scan one stream's text.
     fn scan(&self, _text: &[u8], _cx: &ScanCx<'_>, _out: &mut Vec<ModFinding>) {}
     /// Scan one stream's text with an optional host SHA-256 digester and whether the span came from a

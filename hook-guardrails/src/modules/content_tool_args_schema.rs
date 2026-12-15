@@ -771,6 +771,10 @@ impl ModuleInstance for Instance {
         true
     }
 
+    fn requires_structured(&self, _dir: Direction) -> bool {
+        true
+    }
+
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
         let _ = self.check_call_checked(cx, out);
     }
@@ -826,11 +830,12 @@ impl Instance {
                     Err(_) => {}
                 }
                 if out.len() >= MAX_CALLS {
-                    return ModuleOutcome::Complete;
+                    exhausted = true;
+                    break;
                 }
             }
             asm.finish(self, out, &mut exhausted);
-            return if exhausted && out.is_empty() {
+            return if exhausted {
                 ModuleOutcome::BudgetExhausted
             } else {
                 ModuleOutcome::Complete
@@ -875,7 +880,7 @@ impl Instance {
                     None => break,
                 }
             }
-            return if exhausted && out.is_empty() {
+            return if exhausted {
                 ModuleOutcome::BudgetExhausted
             } else {
                 ModuleOutcome::Complete
@@ -891,7 +896,7 @@ impl Instance {
             match serde_json::from_slice::<Value>(body) {
                 Ok(v) => {
                     self.event(&v, cx.direction, out, &mut exhausted);
-                    return if exhausted && out.is_empty() {
+                    return if exhausted {
                         ModuleOutcome::BudgetExhausted
                     } else {
                         ModuleOutcome::Complete
@@ -913,7 +918,7 @@ impl Instance {
         let base = cx.bytes.len() - body.len();
         if cx.framing == Framing::Sse {
             self.check_sse(cx, body, base, strict, out, &mut exhausted);
-            return if exhausted && out.is_empty() {
+            return if exhausted {
                 ModuleOutcome::BudgetExhausted
             } else {
                 ModuleOutcome::Complete
@@ -946,7 +951,7 @@ impl Instance {
             }
         }
         asm.finish(self, out, &mut exhausted);
-        if exhausted && out.is_empty() {
+        if exhausted {
             ModuleOutcome::BudgetExhausted
         } else {
             ModuleOutcome::Complete
