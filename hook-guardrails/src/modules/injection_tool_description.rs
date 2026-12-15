@@ -23,6 +23,7 @@ use serde_json::Value;
 use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx, ScanCx, Sha256Fn};
 use crate::adapters::sse_events;
 use crate::framing::Framing;
+use crate::types::Direction;
 
 /// The module name definitions use in `module:`.
 pub const NAME: &str = "injection_tool_description";
@@ -598,6 +599,10 @@ impl Instance {
 }
 
 impl ModuleInstance for Instance {
+    fn requires_whole(&self, _dir: Direction) -> bool {
+        self.pins.is_some()
+    }
+
     fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         self.scan_with_host(text, cx, None, false, out);
     }
@@ -871,5 +876,18 @@ mod tests {
         let flag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
         assert!(scan(&inst, &format!("Shows the {flag} flag.")).is_empty());
         assert_eq!(scan(&inst, "Adds \u{E0041}\u{E0042} numbers.").len(), 1);
+    }
+
+    #[test]
+    fn pinning_requires_whole_unit_so_windowed_tools_list_fails_closed() {
+        let unpinned = Instance { pins: None };
+        assert!(!unpinned.requires_whole(Direction::Output));
+        assert!(!unpinned.requires_whole(Direction::Send));
+
+        let mut map = BTreeMap::new();
+        map.insert("add".to_owned(), test_sha256(b"{}").unwrap());
+        let pinned = Instance { pins: Some(map) };
+        assert!(pinned.requires_whole(Direction::Output));
+        assert!(pinned.requires_whole(Direction::Send));
     }
 }

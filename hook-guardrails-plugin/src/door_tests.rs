@@ -318,3 +318,12 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         other => panic!("expected Fail(NeedsWhole), got {other:?}"),
     }
 }
+
+#[test]
+fn extreme_deadline_ms_does_not_panic_across_ffi() {
+    let g = open(PACK_PAYMENT_ENFORCE);
+    let mut call = send_call("openai", OPENAI_CHAT_CLEAN);
+    call.deadline_ms = Some(u64::MAX);
+    let ans = decide(&g, Point::ROUTE, &call, None, &mut Scratch::default());
+    assert!(matches!(ans, Answer::Abstain(c) if c.is_empty()));
+}

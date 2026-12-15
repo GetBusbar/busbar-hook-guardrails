@@ -130,10 +130,19 @@ pub fn for_format(wire_format: &str) -> Option<&'static dyn Adapter> {
     })
 }
 
-/// The adapter for a wire format (`S_WIRE_FORMAT`) with request path disambiguation (e.g. `"openai"` on
-/// `/v1/responses` routes to the Responses adapter).
+/// The adapter for a wire format (`S_WIRE_FORMAT`) with request path disambiguation (e.g. OpenAI
+/// chat/compatible aliases on `/v1/responses` route to the Responses adapter).
 pub(crate) fn for_format_with_path(wire_format: &str, path: &str) -> Option<&'static dyn Adapter> {
-    if wire_format == "openai" && (path.ends_with("/responses") || path.contains("/responses/")) {
+    if matches!(
+        wire_format,
+        "openai"
+            | "openai-chat"
+            | "openai_chat"
+            | "openai.chat"
+            | "openai_compatible"
+            | "openai-compatible"
+    ) && (path.ends_with("/responses") || path.contains("/responses/"))
+    {
         return Some(&openai_responses::ADAPTER);
     }
     for_format(wire_format)
@@ -534,4 +543,37 @@ pub(crate) fn test_parse(
         .parse(buf, &test_cx(direction, path, content_type), &mut out)
         .expect("parse");
     out
+}
+
+#[cfg(test)]
+mod format_path_tests {
+    use super::*;
+
+    #[test]
+    fn openai_chat_aliases_route_to_responses_on_responses_path() {
+        for alias in [
+            "openai",
+            "openai_compatible",
+            "openai-compatible",
+            "openai-chat",
+            "openai_chat",
+            "openai.chat",
+        ] {
+            assert_eq!(
+                for_format_with_path(alias, "/v1/responses").map(Adapter::name),
+                Some("openai_responses"),
+                "alias {alias} on /v1/responses"
+            );
+            assert_eq!(
+                for_format_with_path(alias, "/v1/responses/resp_123").map(Adapter::name),
+                Some("openai_responses"),
+                "alias {alias} on /v1/responses/resp_123"
+            );
+            assert_eq!(
+                for_format_with_path(alias, "/v1/chat/completions").map(Adapter::name),
+                Some("openai_chat"),
+                "alias {alias} on /v1/chat/completions"
+            );
+        }
+    }
 }
