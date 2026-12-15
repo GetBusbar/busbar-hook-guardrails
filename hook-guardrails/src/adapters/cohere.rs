@@ -198,9 +198,16 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 struct Resp {
     found: Vec<(SpanKind, JStr)>,
+    has_logprobs: bool,
 }
 
 impl<'a> Visitor<'a> for Resp {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if is_obj && path_is(p, &["logprobs", "*"]) {
+            self.has_logprobs = true;
+        }
+    }
+
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         let kind = if path_is(p, &["message", "content"])
             || path_is(p, &["message", "content", "*", "text"])
@@ -220,13 +227,17 @@ impl<'a> Visitor<'a> for Resp {
 }
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut v = Resp { found: Vec::new() };
+    let mut v = Resp {
+        found: Vec::new(),
+        has_logprobs: false,
+    };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere response"))? {
         out.truncated = true;
     }
     for &(kind, s) in &v.found {
         push_single(out, buf, s, kind, true, false);
     }
+    out.has_logprobs |= v.has_logprobs;
     Ok(())
 }
 
@@ -248,9 +259,20 @@ struct Ev<'b> {
     /// tool call 0, so the event fails instead.
     bad_index: bool,
     found: Vec<(Delta, JStr)>,
+    has_logprobs: bool,
 }
 
 impl<'a> Visitor<'a> for Ev<'a> {
+    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if is_obj
+            && (path_is(p, &["logprobs", "*"])
+                || path_is(p, &["delta", "logprobs", "*"])
+                || path_is(p, &["delta", "logprobs"]))
+        {
+            self.has_logprobs = true;
+        }
+    }
+
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) {
             set_index(raw, &mut self.index, &mut self.bad_index);
@@ -321,7 +343,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut opened: Vec<usize> = Vec::new();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
-        if data.starts_with(b"[DONE]") {
+        if data.trim_ascii() == b"[DONE]" {
             continue;
         }
         let mut v = Ev {
@@ -330,12 +352,14 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             index: 0,
             bad_index: false,
             found: Vec::new(),
+            has_logprobs: false,
         };
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
         if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index {
             return Err(ParseError::Malformed("cohere stream event"));
         }
+        out.has_logprobs |= v.has_logprobs;
         let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
         let idx = v.index;
         if matches!(ty, b"content-start" | b"tool-call-start") {

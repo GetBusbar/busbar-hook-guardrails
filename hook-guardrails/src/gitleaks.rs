@@ -40,7 +40,7 @@ include!(concat!(env!("OUT_DIR"), "/gitleaks_gen.rs"));
 /// The global allowlist regexes Gitleaks applies to every rule's secret (13 in v8.30.1), translated by W0g
 /// (ASCII `\d`/`\w`, literal braces escaped; repeats left unbounded: they only run on a candidate's secret).
 static GLOBAL_ALLOW: &[&str] = &[
-    r"(?i)^true|false|null$",
+    r"(?i)^(?:true|false|null)$",
     r"^(?i:a+|b+|c+|d+|e+|f+|g+|h+|i+|j+|k+|l+|m+|n+|o+|p+|q+|r+|s+|t+|u+|v+|w+|x+|y+|z+|\*+|\.+)$",
     r"^\$(?:(?-u:\d)+|\{(?-u:\d)+\})$",
     r"^\$(?:[A-Z_]+|[a-z_]+)$",
@@ -100,4 +100,31 @@ pub fn variants() -> Vec<VariantDef> {
             protected: false,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex_automata::meta::Regex;
+
+    #[test]
+    fn global_allowlist_boolean_null_anchors_entire_secret() {
+        let re = Regex::new(GLOBAL_ALLOW[0]).expect("valid regex");
+        for exact in ["true", "TRUE", "false", "False", "null", "NULL"] {
+            assert!(re.is_match(exact), "exact literal {exact:?} should match");
+        }
+        for secret in [
+            "true_sk_live_123",
+            "sk_false_123",
+            "sk_FALSE_123",
+            "sk_123_null",
+            "ghp_1234567890false1234567890abcdef12",
+            "AKIA1234567890NULL",
+        ] {
+            assert!(
+                !re.is_match(secret),
+                "secret {secret:?} must not be allowlisted"
+            );
+        }
+    }
 }

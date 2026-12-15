@@ -83,6 +83,8 @@ pub struct Parsed {
     pub streams: Vec<Stream>,
     /// The request asks for logprobs (GUARDRAILS §2).
     pub wants_logprobs: bool,
+    /// The response carries logprobs data (OpenAI Chat/Responses, Gemini `logprobsResult`, Cohere `logprobs`).
+    pub has_logprobs: bool,
     /// Parts no detector can read (images, PDFs, audio).
     pub opaque_parts: u32,
     /// The structure couldn't be followed (a window starting mid-document); streams are raw text.

@@ -238,6 +238,7 @@ struct Walk<'b> {
     extra: Vec<JStr>,
     usage_seen: bool,
     thoughts: bool,
+    has_logprobs: bool,
 }
 
 impl<'b> Walk<'b> {
@@ -257,6 +258,7 @@ impl<'b> Walk<'b> {
             extra: Vec::new(),
             usage_seen: false,
             thoughts: false,
+            has_logprobs: false,
         }
     }
 
@@ -330,6 +332,17 @@ impl<'a> Visitor<'a> for Walk<'a> {
         }
         if self.mode == Mode::Chunk && at(p, &["usageMetadata"]) {
             self.usage_seen = true;
+        }
+        if self.mode == Mode::Chunk
+            && (at(
+                p,
+                &["candidates", "*", "logprobsResult", "chosenCandidates", "*"],
+            ) || at(
+                p,
+                &["candidates", "*", "logprobsResult", "topCandidates", "*"],
+            ))
+        {
+            self.has_logprobs = true;
         }
     }
 
@@ -660,6 +673,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     for &s in &w.extra {
         push_single(out, buf, s, SpanKind::Assistant, true, false);
     }
+    out.has_logprobs |= w.has_logprobs;
     Ok(())
 }
 
@@ -704,6 +718,7 @@ impl Joined {
 
     /// Fold one walked chunk into the output.
     fn chunk(&mut self, out: &mut Parsed, buf: &[u8], w: &Walk<'_>) {
+        out.has_logprobs |= w.has_logprobs;
         for part in &w.parts {
             let Owner::Cand(pos) = part.owner else {
                 continue;
@@ -806,7 +821,7 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
     let mut j = Joined::default();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
-        if data.starts_with(b"[DONE]") {
+        if data.trim_ascii() == b"[DONE]" {
             continue;
         }
         let mut w = Walk::new(buf, Mode::Chunk);

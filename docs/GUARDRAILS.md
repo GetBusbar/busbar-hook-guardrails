@@ -459,7 +459,7 @@ Columns:
 | injection.hidden-text | send, output | M | **Strips** U+202A–202E and the tag block, except valid emoji tag sequences. **Logs** isolates, directional-mark runs, zero-width runs and variation-selector runs; a single ZWJ and homoglyphs are not reported. |
 | injection.encoded-payload | send | M | log |
 | injection.tool-result | send (tool_result) / output (tool_result) / output (agent_message) | M | log |
-| injection.tool-description | — / output (tool_description) / — | M | **Heuristics:** log, windowed. **Pinning:** compares a host-digest SHA-256 of each description with **operator-configured** hashes. Pinning **requires enforce and `whole`** on that MCP scope (§5). |
+| injection.tool-description | — / output (tool_description) / — | M | **Heuristics:** log, windowed. **Pinning:** compares a host-digest SHA-256 of each canonical tool definition JSON (`name`, `description`, `inputSchema`, etc.) keyed by tool name with **operator-configured** hashes. Pinning **requires enforce and `whole`** on that MCP scope (§5). |
 | leak.canary | output | L | block. The operator puts canary tokens (secret references) in their system prompt. |
 | exfil.markdown | output (assistant) | M | log |
 | agent.tool-acl | output (tool_call) / send (tool_args) / — | L | block. Checked when a tool is called. `tools/list` isn't filtered, because that would be a structural edit. |

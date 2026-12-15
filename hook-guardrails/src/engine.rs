@@ -206,7 +206,7 @@ impl Guardrails {
                 direction: dir,
             })
         };
-        let refuse_logprobs = gate && dir == Direction::Send && self.scope.refuse_logprobs;
+        let refuse_logprobs = gate && self.scope.refuse_logprobs;
         if c.is_empty() && !refuse_logprobs {
             return Decision::Abstain;
         }
@@ -342,7 +342,11 @@ impl Guardrails {
             };
         }
 
-        if refuse_logprobs && parsed.wants_logprobs {
+        if refuse_logprobs
+            && ((dir == Direction::Send && parsed.wants_logprobs)
+                || (dir == Direction::Output
+                    && (parsed.has_logprobs || parsed.streams.iter().any(|st| st.tap_only))))
+        {
             return Decision::Reject(RejectReason::Logprobs);
         }
         for _ in 0..parsed.opaque_parts {
@@ -356,9 +360,6 @@ impl Guardrails {
         scratch.findings.clear();
         scratch.errors.clear();
         for (si, st) in parsed.streams.iter_mut().enumerate() {
-            if gate && st.tap_only {
-                continue;
-            }
             // Checked before each stream (its normalisation included) and, inside it, before each variant's
             // regex and each module.
             let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {

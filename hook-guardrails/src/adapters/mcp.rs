@@ -66,6 +66,7 @@ impl Adapter for Mcp {
                     Some(e) => &data[..e],
                     None => data,
                 };
+                let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
                 let first: Option<u8> = line.iter().copied().find(|&c| !matches!(c, b' ' | b'\t'));
                 if !matches!(first, None | Some(b'{') | Some(b'[')) {
                     continue;
@@ -88,6 +89,11 @@ fn parse_body(
     out: &mut Parsed,
 ) -> Result<(), ParseError> {
     let b = &buf[..end];
+    let start = if b.get(start..start + 3) == Some(b"\xEF\xBB\xBF") {
+        start + 3
+    } else {
+        start
+    };
     let i = skip_ws(b, start);
     let base = match b.get(i) {
         // An empty body (a `202 Accepted`, a notification's answer) carries nothing.
