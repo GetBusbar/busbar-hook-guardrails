@@ -119,6 +119,10 @@ fn strip_fence(s: &str) -> &str {
 }
 
 impl ModuleInstance for Instance {
+    fn requires_structured(&self, _dir: crate::types::Direction) -> bool {
+        true
+    }
+
     fn scan(&self, _text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         let _ = self.scan_checked(cx, out);
     }

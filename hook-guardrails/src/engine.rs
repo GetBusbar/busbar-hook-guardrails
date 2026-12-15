@@ -273,7 +273,10 @@ impl Guardrails {
             }
             f => f,
         };
-        let continued_doc = !framing.resyncs() && !input.prior_tail.is_empty();
+        let doc_with_tail = !framing.resyncs() && !input.prior_tail.is_empty();
+        // When `tail_at_start` is true, `prior_tail + bytes` begins at byte 0 of the document and can be
+        // parsed structurally; only a mid-document continuation (`!tail_at_start`) degrades to raw text.
+        let continued_doc = doc_with_tail && !input.tail_at_start;
         // Parse buffer: PRIOR_TAIL is prepended as read-only context: for SSE and JSON-array streams from the start
         // of the event (element) this window continues, for an AWS event stream and a document the whole tail.
         let (buf, prefix_len): (&[u8], usize) = if framing.resyncs() && !input.prior_tail.is_empty()
@@ -295,8 +298,9 @@ impl Guardrails {
             scratch.buf.extend_from_slice(pre);
             scratch.buf.extend_from_slice(input.bytes);
             (&scratch.buf, pre.len())
-        } else if continued_doc {
-            // A document can't be resynced structurally, but its tail is still read-only raw context: a value
+        } else if doc_with_tail {
+            // A document's tail is prepended as read-only context: when `tail_at_start` is true the adapter
+            // reparses the document structurally from byte 0; otherwise it is scanned as raw text so a value
             // split across the window boundary is seen whole through PRIOR_TAIL (GUARDRAILS §2, §5).
             scratch.buf.clear();
             scratch.buf.extend_from_slice(input.prior_tail);
@@ -323,6 +327,9 @@ impl Guardrails {
             if adapter.name() != "text" {
                 parsed.degraded = true;
                 count(counts, Metric::Unscreened(Unscreened::Degraded), None);
+                if gate && degraded_blocks_enforcing(c, dir, kind) {
+                    return Decision::Fail(FailReason::Malformed);
+                }
             }
         } else if adapter.parse(buf, &cx, &mut parsed).is_err()
             || (input.is_final && parsed.truncated)
@@ -384,11 +391,12 @@ impl Guardrails {
         {
             // A resyncing stream gives modules its resynced buffer, so an event or element straddling the window
             // start is whole; a document gives the window alone (its tail can't be followed structurally).
-            let (call_bytes, call_prefix) = if framing.resyncs() {
-                (buf, prefix_len)
-            } else {
-                (input.bytes, 0)
-            };
+            let (call_bytes, call_prefix) =
+                if framing.resyncs() || (doc_with_tail && input.tail_at_start) {
+                    (buf, prefix_len)
+                } else {
+                    (input.bytes, 0)
+                };
             let ccx = CallCx {
                 bytes: call_bytes,
                 prefix_len: call_prefix,
@@ -726,6 +734,37 @@ struct Group {
     start: usize,
     end: usize,
     members: Vec<Finding>,
+}
+
+fn degraded_blocks_enforcing(c: &Compiled, dir: Direction, fallback_kind: SpanKind) -> bool {
+    // Any active enforcing module that requires structured JSON parsing cannot safely enforce on a
+    // degraded raw-text fragment.
+    let structured_module_enforcing = c.modules.iter().any(|cm| {
+        cm.instance.requires_structured(dir)
+            && cm.variants.iter().any(|&(_, vi)| {
+                c.variants[vi as usize]
+                    .resolved
+                    .per_kind
+                    .iter()
+                    .any(|&(mode, act)| mode == Mode::Enforce && act.enforcing())
+            })
+    });
+    if structured_module_enforcing {
+        return true;
+    }
+    // Any active enforcing variant that targets structured span kinds (e.g. `ToolCall`, `ToolArgs`,
+    // `ToolDescription`, `ToolResult`) and does not enforce on the degraded fallback kind would be
+    // silently skipped when `parsed.streams` degrades to raw `User`/`Assistant` text.
+    c.variants.iter().any(|v| {
+        let enforces_any = v
+            .resolved
+            .per_kind
+            .iter()
+            .any(|&(mode, act)| mode == Mode::Enforce && act.enforcing());
+        let (fb_mode, fb_act) = v.resolved.per_kind[fallback_kind.idx()];
+        let enforces_fallback = fb_mode == Mode::Enforce && fb_act.enforcing();
+        enforces_any && !enforces_fallback
+    })
 }
 
 fn would(a: Action) -> Metric {

@@ -356,3 +356,151 @@ fn gemini_outer_array_rejects_leading_duplicate_and_trailing_commas() {
     );
     assert_eq!(v.decision, Decision::Abstain);
 }
+
+#[test]
+fn monitor_finding_in_tool_args_schema_does_not_suppress_budget_exhaustion() {
+    // `unknown-tool` is monitor-only while `args-invalid` is enforced. A payload carrying an unknown
+    // tool call alongside a schema-validation bomb must NOT let the monitor-mode finding hide
+    // `BudgetExhausted` at the gate.
+    let g = Guardrails::open(
+        br##"{
+            "rules": {
+                "content.tool-args-schema/unknown-tool": {"mode": "monitor", "action": "block"},
+                "content.tool-args-schema/args-invalid": {"mode": "enforce", "action": "block"}
+            },
+            "params": {
+                "content.tool-args-schema": {
+                    "unknown": "block",
+                    "tools": {
+                        "bomb": {
+                            "not": {
+                                "anyOf": [{"$ref": "#"}, {"$ref": "#"}]
+                            }
+                        }
+                    }
+                }
+            }
+        }"##,
+    )
+    .expect("open");
+    let body = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"unlisted_tool","arguments":"{}"}},{"id":"2","type":"function","function":{"name":"bomb","arguments":"{\"x\":1}"}}]}}]}"#;
+    let v = g.screen(
+        &Input {
+            bytes: body,
+            direction: Direction::Output,
+            role: Role::Gate,
+            grant: Grant::Ro,
+            wire_format: "openai_chat",
+            content_type: "application/json",
+            path: "/v1/chat/completions",
+            prior_tail: b"",
+            tail_at_start: false,
+            release_len: None,
+            is_final: true,
+            deadline: None,
+        },
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v.decision, Decision::Fail(FailReason::BudgetExhausted(ref id)) if id.as_ref() == "content.tool-args-schema"),
+        "expected BudgetExhausted despite monitor-mode unknown-tool finding, got {v:?}"
+    );
+    assert!(has(&v, Metric::Unscreened(Unscreened::BudgetExhausted)));
+}
+
+#[test]
+fn document_tail_at_start_parses_structurally_and_degraded_structured_gate_fails_closed() {
+    let g_shell =
+        Guardrails::open(br#"{"rules": {"agent.shell": {"mode": "enforce", "action": "block"}}}"#)
+            .expect("open");
+    let head = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"cmd\":\"rm "#;
+    let tail = br#"-rf /\"}"}}]}}]}"#;
+
+    // When `tail_at_start` is true, `prior_tail + bytes` begins at byte 0 of the JSON document:
+    // the adapter reparses it structurally (not degraded) and `agent.shell` blocks the tool call.
+    let v_structured = g_shell.screen(
+        &Input {
+            bytes: tail,
+            direction: Direction::Output,
+            role: Role::Gate,
+            grant: Grant::Ro,
+            wire_format: "openai_chat",
+            content_type: "application/json",
+            path: "/v1/chat/completions",
+            prior_tail: head,
+            tail_at_start: true,
+            release_len: None,
+            is_final: true,
+            deadline: None,
+        },
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v_structured.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "agent.shell"),
+        "expected structured agent.shell block with tail_at_start=true, got {v_structured:?}"
+    );
+    assert!(
+        !has(&v_structured, Metric::Unscreened(Unscreened::Degraded)),
+        "tail_at_start=true should not degrade: {:?}",
+        v_structured.counts
+    );
+
+    // When `tail_at_start` is false, a continued JSON document degrades to raw text; an enforcing
+    // structured guardrail (`agent.shell` or `agent.tool-acl`) MUST fail closed at a gate instead of
+    // silently abstaining.
+    let v_degraded = g_shell.screen(
+        &Input {
+            bytes: tail,
+            direction: Direction::Output,
+            role: Role::Gate,
+            grant: Grant::Ro,
+            wire_format: "openai_chat",
+            content_type: "application/json",
+            path: "/v1/chat/completions",
+            prior_tail: head,
+            tail_at_start: false,
+            release_len: None,
+            is_final: true,
+            deadline: None,
+        },
+        &mut Scratch::default(),
+    );
+    assert_eq!(
+        v_degraded.decision,
+        Decision::Fail(FailReason::Malformed),
+        "expected fail-closed Malformed on degraded JSON gate with enforcing agent.shell, got {v_degraded:?}"
+    );
+    assert!(has(&v_degraded, Metric::Unscreened(Unscreened::Degraded)));
+
+    // Whole-call structured JSON module (`agent.tool-acl`) also fails closed on degraded JSON gate.
+    let g_acl = Guardrails::open(
+        br#"{
+            "rules": {"agent.tool-acl": {"mode": "enforce", "action": "block"}},
+            "params": {"agent.tool-acl": {"allow": ["safe_tool"]}}
+        }"#,
+    )
+    .expect("open");
+    let v_acl = g_acl.screen(
+        &Input {
+            bytes: tail,
+            direction: Direction::Output,
+            role: Role::Gate,
+            grant: Grant::Ro,
+            wire_format: "openai_chat",
+            content_type: "application/json",
+            path: "/v1/chat/completions",
+            prior_tail: head,
+            tail_at_start: false,
+            release_len: None,
+            is_final: true,
+            deadline: None,
+        },
+        &mut Scratch::default(),
+    );
+    assert_eq!(
+        v_acl.decision,
+        Decision::Fail(FailReason::Malformed),
+        "expected fail-closed Malformed on degraded JSON gate with enforcing agent.tool-acl, got {v_acl:?}"
+    );
+    assert!(has(&v_acl, Metric::Unscreened(Unscreened::Degraded)));
+}

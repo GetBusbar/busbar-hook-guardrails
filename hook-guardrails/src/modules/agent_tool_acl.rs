@@ -468,6 +468,10 @@ fn collect_mcp<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 impl ModuleInstance for ToolAcl {
+    fn requires_structured(&self, _dir: Direction) -> bool {
+        !matches!(self.policy, Policy::None)
+    }
+
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
         if matches!(self.policy, Policy::None) {
             return;

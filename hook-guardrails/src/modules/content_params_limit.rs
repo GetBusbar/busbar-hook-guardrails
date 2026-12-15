@@ -283,6 +283,10 @@ impl ParamsLimit {
 }
 
 impl ModuleInstance for ParamsLimit {
+    fn requires_structured(&self, _dir: crate::types::Direction) -> bool {
+        !self.max.is_empty() || !self.deny.is_empty()
+    }
+
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
         if self.max.is_empty() && self.deny.is_empty() {
             return;
