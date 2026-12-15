@@ -210,7 +210,8 @@ fn choice_field(rest: &[PathSeg<'_>]) -> Option<ChoiceField> {
 }
 
 fn push_logprob_token(out: &mut Parsed, buf: &[u8], s: JStr) {
-    let mut st = Stream::new(SpanKind::Assistant, true, true);
+    out.has_logprobs = true;
+    let mut st = Stream::new(SpanKind::Assistant, true, false);
     st.tap_only = true;
     push_json(&mut st, buf, s);
     if !st.text.is_empty() {
@@ -243,6 +244,8 @@ struct Resp {
     duplicate_content: bool,
     /// Audio output (`message.audio.data`): base64 audio that can't be screened.
     opaque: u32,
+    /// Non-empty `choices[].logprobs.(content|refusal)` entry seen on this response.
+    has_logprobs: bool,
 }
 
 impl Resp {
@@ -270,6 +273,12 @@ impl Resp {
 impl<'a> Visitor<'a> for Resp {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
         self.clear_empty_content(p);
+        if is_obj
+            && (path_is(p, &["choices", "*", "logprobs", "content", "*"])
+                || path_is(p, &["choices", "*", "logprobs", "refusal", "*"]))
+        {
+            self.has_logprobs = true;
+        }
         if let Some(c) = self.note_content(p) {
             if !is_obj {
                 self.in_content_arr = Some(c);
@@ -350,6 +359,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         seen_part_text: HashSet::new(),
         duplicate_content: false,
         opaque: 0,
+        has_logprobs: false,
     };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))? {
         out.truncated = true;
@@ -379,6 +389,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             RespItem::LogprobToken(s) => push_logprob_token(out, buf, s),
         }
     }
+    out.has_logprobs |= v.has_logprobs;
     out.opaque_parts += v.opaque;
     Ok(())
 }
@@ -467,6 +478,12 @@ impl Ev<'_> {
 
 impl<'a> Visitor<'a> for Ev<'_> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if is_obj
+            && (path_is(p, &["choices", "*", "logprobs", "content", "*"])
+                || path_is(p, &["choices", "*", "logprobs", "refusal", "*"]))
+        {
+            self.out.has_logprobs = true;
+        }
         if is_obj && path_is(p, &["choices", "*"]) {
             self.choice = index_at(p, 1).unwrap_or(0);
             self.tool = 0;
@@ -574,7 +591,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut tools: HashMap<u32, HashSet<u128>> = HashMap::new();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
-        if data.starts_with(b"[DONE]") {
+        if data.trim_ascii() == b"[DONE]" {
             continue;
         }
         let mut v = Ev {

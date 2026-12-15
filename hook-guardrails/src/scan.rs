@@ -189,6 +189,9 @@ pub fn scan_stream(
         if cm.kinds & kbit == 0 {
             continue;
         }
+        if st.tap_only && cm.instance.requires_structured(direction) {
+            continue;
+        }
         if expired() {
             return false;
         }

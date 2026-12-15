@@ -148,6 +148,7 @@ struct Walker<'b> {
     opaque: u32,
     top: Vec<(Top, JStr)>,
     logprobs: bool,
+    has_logprobs: bool,
     ty: Option<JStr>,
     part_ty: Option<JStr>,
     output_index: u32,
@@ -170,6 +171,7 @@ impl<'b> Walker<'b> {
             opaque: 0,
             top: Vec::new(),
             logprobs: false,
+            has_logprobs: false,
             ty: None,
             part_ty: None,
             output_index: 0,
@@ -237,6 +239,18 @@ impl<'a> Visitor<'a> for Walker<'_> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
         if !is_obj {
             return;
+        }
+        if self.mode != Mode::Request
+            && (path_is(p, &["output", "*", "content", "*", "logprobs", "*"])
+                || path_is(
+                    p,
+                    &["response", "output", "*", "content", "*", "logprobs", "*"],
+                )
+                || path_is(p, &["item", "content", "*", "logprobs", "*"])
+                || path_is(p, &["part", "logprobs", "*"])
+                || path_is(p, &["logprobs", "*"]))
+        {
+            self.has_logprobs = true;
         }
         let Some(d) = self.item_depth(p) else { return };
         if p.len() == d {
@@ -594,6 +608,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     for it in &w.items {
         emit_item(out, buf, it, Side::Response, true);
     }
+    out.has_logprobs |= w.has_logprobs;
     out.opaque_parts += w.opaque;
     Ok(())
 }
@@ -653,7 +668,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut opened = Opened::default();
     for ev in sse_events(buf, 0) {
         let data = &buf[ev.data_start..ev.data_end];
-        if data.starts_with(b"[DONE]") {
+        if data.trim_ascii() == b"[DONE]" {
             continue;
         }
         let mut w = Walker::new(buf, Mode::Event);
@@ -683,6 +698,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         for it in &w.items {
             emit_item(out, buf, it, Side::Stream, true);
         }
+        out.has_logprobs |= w.has_logprobs;
         out.opaque_parts += w.opaque;
 
         for &(top, s) in &w.top {

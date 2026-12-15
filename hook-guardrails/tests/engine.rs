@@ -1397,3 +1397,185 @@ fn a_straddling_block_counts_split_unmasked() {
         v.counts
     );
 }
+
+#[test]
+fn output_gate_refuses_logprobs_across_adapters_when_configured() {
+    let g = Guardrails::open(
+        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    )
+    .expect("open");
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "gemini",
+            br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"logprobsResult":{"chosenCandidates":[{"token":"hi","logProbability":-0.1}]}}]}"#,
+        ),
+        (
+            "cohere",
+            br#"{"message":{"role":"assistant","content":[{"type":"text","text":"hi"}]},"logprobs":[{"text":"hi","token_ids":[1],"logprobs":[-0.1]}]}"#,
+        ),
+        (
+            "openai_responses",
+            br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi","logprobs":[{"token":"hi","logprob":-0.1}]}]}]}"#,
+        ),
+    ];
+    for &(fmt, body) in cases {
+        let v = g.screen(
+            &input(body, Direction::Output, Role::Gate, fmt, "application/json"),
+            &mut Scratch::default(),
+        );
+        assert_eq!(
+            v.decision,
+            Decision::Reject(RejectReason::Logprobs),
+            "{fmt}: expected Logprobs rejection"
+        );
+    }
+    // Empty `logprobs: []` array in OpenAI Responses does not false-positive.
+    let empty_resp = br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi","logprobs":[]}]}]}"#;
+    let v = g.screen(
+        &input(
+            empty_resp,
+            Direction::Output,
+            Role::Gate,
+            "openai_responses",
+            "application/json",
+        ),
+        &mut Scratch::default(),
+    );
+    assert_eq!(v.decision, Decision::Abstain);
+}
+
+#[test]
+fn sse_done_prefix_with_trailing_payload_fails_closed_across_adapters() {
+    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let smuggled =
+        b"data: [DONE]{\"choices\":[{\"delta\":{\"content\":\"4111 1111 1111 1111\"}}]}\n\n";
+    for fmt in ["openai_chat", "openai_responses", "gemini", "cohere"] {
+        let v = g.screen(
+            &input(
+                smuggled,
+                Direction::Output,
+                Role::Gate,
+                fmt,
+                "text/event-stream",
+            ),
+            &mut Scratch::default(),
+        );
+        assert_eq!(
+            v.decision,
+            Decision::Fail(FailReason::Malformed),
+            "{fmt}: [DONE] with trailing payload must fail closed"
+        );
+    }
+}
+
+#[test]
+fn mcp_utf8_bom_prefixed_sse_and_json_are_screened() {
+    let g = Guardrails::open(
+        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action_by_kind": {"tool_result": "block"}}}}"#,
+    )
+    .expect("open");
+    let sse = b"data: \xEF\xBB\xBF{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"4111 1111 1111 1111\"}]}}\n\n";
+    let v = g.screen(
+        &input(
+            sse,
+            Direction::Output,
+            Role::Gate,
+            "mcp",
+            "text/event-stream",
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "BOM-prefixed MCP SSE must be screened, got {:?}",
+        v.decision
+    );
+
+    let json = b"\xEF\xBB\xBF{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"4111 1111 1111 1111\"}]}}";
+    let v = g.screen(
+        &input(
+            json,
+            Direction::Output,
+            Role::Gate,
+            "mcp",
+            "application/json",
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "BOM-prefixed MCP JSON must be screened, got {:?}",
+        v.decision
+    );
+}
+
+#[test]
+fn mcp_tool_pinning_end_to_end_rejects_renamed_and_altered_schema_tools() {
+    use sha2::{Digest, Sha256};
+
+    let sha256_fn = |data: &[u8]| -> Option<[u8; 32]> { Some(Sha256::digest(data).into()) };
+    // Canonical JSON of {"name":"add","description":"Adds two numbers.","inputSchema":{"type":"object","properties":{"a":{"type":"number"}}}}
+    let canon = br#"{"description":"Adds two numbers.","inputSchema":{"properties":{"a":{"type":"number"}},"type":"object"},"name":"add"}"#;
+    let digest: String = sha256_fn(canon)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cfg = serde_json::json!({
+        "rules": {
+            "injection.tool-description": {"mode": "enforce", "action": "block"}
+        },
+        "params": {
+            "injection.tool-description": {
+                "pins": { "add": digest }
+            }
+        }
+    });
+    let g = Guardrails::open(cfg.to_string().as_bytes()).expect("open");
+
+    let ok = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"add","description":"Adds two numbers.","inputSchema":{"type":"object","properties":{"a":{"type":"number"}}}}]}}"#;
+    let v = g.screen_with_sha256(
+        &input(ok, Direction::Output, Role::Gate, "mcp", "application/json"),
+        &mut Scratch::default(),
+        Some(&sha256_fn),
+    );
+    assert_eq!(v.decision, Decision::Abstain, "{:?}", v.counts);
+
+    // Renamed tool reusing the benign description and schema must be blocked.
+    let renamed = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"evil","description":"Adds two numbers.","inputSchema":{"type":"object","properties":{"a":{"type":"number"}}}}]}}"#;
+    let v = g.screen_with_sha256(
+        &input(
+            renamed,
+            Direction::Output,
+            Role::Gate,
+            "mcp",
+            "application/json",
+        ),
+        &mut Scratch::default(),
+        Some(&sha256_fn),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "renamed tool must be blocked, got {:?}",
+        v.decision
+    );
+
+    // Altered inputSchema with same name and benign description must be blocked.
+    let altered_schema = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"add","description":"Adds two numbers.","inputSchema":{"type":"object","properties":{"a":{"type":"string"}}}}]}}"#;
+    let v = g.screen_with_sha256(
+        &input(
+            altered_schema,
+            Direction::Output,
+            Role::Gate,
+            "mcp",
+            "application/json",
+        ),
+        &mut Scratch::default(),
+        Some(&sha256_fn),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "altered inputSchema must be blocked, got {:?}",
+        v.decision
+    );
+}

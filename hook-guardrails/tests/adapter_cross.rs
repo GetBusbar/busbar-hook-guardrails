@@ -998,11 +998,74 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
         v.counts
     );
 
-    // Gates treat logprob tokens as tap-only read-only spans: neither masking nor schema failure.
+    // Enforcing output gates screen logprob token streams (never silently skipping them), while
+    // structured full-reply schema validators still skip individual logprob token fragments.
     let gate_card =
         Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
     let v = gate_card.screen(
         &output_input(body, Role::Gate, "openai_chat", "application/json", true),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "expected output gate to block payment card in logprob token, got {:?}",
+        v.decision
+    );
+    let v = gate_card.screen(
+        &output_input(
+            sse.as_bytes(),
+            Role::Gate,
+            "openai_chat",
+            "text/event-stream",
+            true,
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "expected SSE output gate to block payment card in logprob token, got {:?}",
+        v.decision
+    );
+
+    // Under `refuse_logprobs: true`, output gates explicitly reject any response carrying logprobs.
+    let gate_refuse = Guardrails::open(
+        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    )
+    .expect("open");
+    let clean_with_logprobs = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":{"content":[{"token":"hello","logprob":-0.1}]}}]}"#;
+    let v = gate_refuse.screen(
+        &output_input(
+            clean_with_logprobs,
+            Role::Gate,
+            "openai_chat",
+            "application/json",
+            true,
+        ),
+        &mut Scratch::default(),
+    );
+    assert_eq!(v.decision, Decision::Reject(RejectReason::Logprobs));
+    let v = gate_refuse.screen(
+        &output_input(
+            sse.as_bytes(),
+            Role::Gate,
+            "openai_chat",
+            "text/event-stream",
+            true,
+        ),
+        &mut Scratch::default(),
+    );
+    assert_eq!(v.decision, Decision::Reject(RejectReason::Logprobs));
+
+    // Responses with `"logprobs": null` or empty `"logprobs": {"content": []}` are not rejected.
+    let null_logprobs = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":null}]}"#;
+    let v = gate_refuse.screen(
+        &output_input(
+            null_logprobs,
+            Role::Gate,
+            "openai_chat",
+            "application/json",
+            true,
+        ),
         &mut Scratch::default(),
     );
     assert_eq!(v.decision, Decision::Abstain);

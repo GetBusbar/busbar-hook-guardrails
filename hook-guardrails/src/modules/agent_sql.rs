@@ -164,6 +164,34 @@ fn word_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'@') || b >= 0x80
 }
 
+/// If `t[start..]` begins a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`), returns the end
+/// offset of the opening delimiter. Positional parameters (`$1`) return `None`.
+fn dollar_quote_delim(t: &[u8], start: usize) -> Option<usize> {
+    if t.get(start) != Some(&b'$') {
+        return None;
+    }
+    let next = *t.get(start + 1)?;
+    if next == b'$' {
+        return Some(start + 2);
+    }
+    if !(next.is_ascii_alphabetic() || next == b'_' || next >= 0x80) {
+        return None;
+    }
+    let lim = t.len().min(start + 130);
+    let mut j = start + 2;
+    while j < lim {
+        let c = t[j];
+        if c == b'$' {
+            return Some(j + 1);
+        }
+        if !(c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80) {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Tokens from `from`, one batch: up to the first `;` after `MAX_TOKENS` tokens.
 /// `standard`: a backslash is an ordinary byte in `'...'` (standard SQL, PostgreSQL, SQLite, SQL Server, Oracle)
 /// instead of an escape (MySQL), and `--` is always a line comment (MySQL needs whitespace or a control
@@ -202,10 +230,27 @@ fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
             }
             ambiguous = true;
         }
+        if b == b'#' {
+            // MySQL/MariaDB line comment; PostgreSQL uses `#` as a JSONB/bitwise operator, so mark
+            // ambiguous and scan under both dialect readings.
+            ambiguous = true;
+            if !standard {
+                i = memchr::memchr(b'\n', &t[i..]).map_or(n, |p| i + p + 1);
+                continue;
+            }
+        }
         if b == b'/' && t.get(i + 1) == Some(&b'*') {
             if t.get(i + 2) == Some(&b'!') {
                 // MySQL executable comment: its content is code.
                 i += 3;
+                while i < n && t[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+            if t.get(i + 2) == Some(&b'M') && t.get(i + 3) == Some(&b'!') {
+                // MariaDB executable comment (`/*M!100100 ... */`): its content is code.
+                i += 4;
                 while i < n && t[i].is_ascii_digit() {
                     i += 1;
                 }
@@ -217,6 +262,22 @@ fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
         if b == b'*' && t.get(i + 1) == Some(&b'/') {
             i += 2;
             continue;
+        }
+        if b == b'$' {
+            if let Some(delim_end) = dollar_quote_delim(t, i) {
+                let delim = &t[i..delim_end];
+                let (ce, e, closed) = match memchr::memmem::find(&t[delim_end..], delim) {
+                    Some(rel) => (delim_end + rel, delim_end + rel + delim.len(), true),
+                    None => (n, n, false),
+                };
+                let mut tok = blank(Tk::Str, i, e, b'$');
+                tok.cs = delim_end;
+                tok.ce = ce;
+                tok.closed = closed;
+                v.push(tok);
+                i = e;
+                continue;
+            }
         }
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
@@ -401,6 +462,14 @@ fn analyse_toks(
             content
                 .iter()
                 .any(|&c| c <= b' ' || matches!(c, b'\'' | b';' | b'(' | b'\\' | b'/'))
+        } else if k.q == b'$' {
+            toks[i.saturating_sub(5)..i].iter().any(|p| {
+                p.is("do")
+                    || p.is("as")
+                    || p.is("exec")
+                    || p.is("execute")
+                    || p.is_name(t, "sp_executesql")
+            })
         } else {
             toks[i.saturating_sub(3)..i]
                 .iter()
@@ -612,6 +681,14 @@ fn classify(t: &[u8], st: &[Tok], base: usize, hits: &mut Vec<Hit>) -> Option<us
             conf,
         });
     };
+    if v.is("begin") {
+        if let Some(n) = nx {
+            if !n.is("transaction") && !n.is("work") {
+                return classify(t, &st[fi + 1..], base, hits).map(|rel| fi + 1 + rel);
+            }
+        }
+        return None;
+    }
     if v.is("drop") {
         let n = nx?;
         if is_objtype(n) {
@@ -776,11 +853,29 @@ fn classify(t: &[u8], st: &[Tok], base: usize, hits: &mut Vec<Hit>) -> Option<us
             return None;
         }
         let mut depth = 0usize;
+        let mut cte_body_start: Option<usize> = None;
         for j in fi + 1..st.len() {
             if st[j].is_p(b'(') {
+                if depth == 0 {
+                    let after_as = j > fi + 1
+                        && (st[j - 1].is("as")
+                            || (st[j - 1].is("materialized")
+                                && ((j > fi + 2 && st[j - 2].is("as"))
+                                    || (j > fi + 3 && st[j - 2].is("not") && st[j - 3].is("as")))));
+                    if after_as {
+                        cte_body_start = Some(j + 1);
+                    }
+                }
                 depth += 1;
             } else if st[j].is_p(b')') {
                 depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(start) = cte_body_start.take() {
+                        if start < j {
+                            classify(t, &st[start..j], base, hits);
+                        }
+                    }
+                }
             } else if depth == 0
                 && j > fi + 1
                 && st[j - 1].is_p(b')')
@@ -1210,5 +1305,62 @@ mod tests {
         assert!(!has_variant(t, V_TAUT), "{t}");
         let t = "SELECT * FROM users WHERE name='x' OR 01.50=1.5";
         assert!(has_variant(t, V_TAUT), "{t}");
+    }
+
+    #[test]
+    fn mariadb_executable_comments_and_mysql_hash_comments_are_analysed() {
+        assert!(has("/*M!100100 DROP TABLE users */", V_DDL, "DROP TABLE"));
+        assert!(has("/*M! DROP TABLE users */", V_DDL, "DROP TABLE"));
+        assert!(has(
+            "DROP # hide keyword\n TABLE users",
+            V_DDL,
+            "DROP # hide keyword\n TABLE"
+        ));
+        assert!(has_variant("SELECT 1 # comment ; DROP TABLE users", V_DDL));
+        // Benign PostgreSQL JSONB `#>` operator stays clean.
+        assert!(found("SELECT doc #> '{a,b}' FROM items WHERE id = 1").is_empty());
+    }
+
+    #[test]
+    fn postgres_dollar_quoted_strings_and_blocks_are_analysed() {
+        // Paired single quotes inside dollar-quoted strings must not swallow a stacked DROP.
+        let bypass = "SELECT $x$'$x$; DROP TABLE users; SELECT $y$'$y$";
+        assert!(has(bypass, V_DDL, "DROP TABLE"));
+        assert!(has(bypass, V_STACK, "; DROP"));
+
+        // Anonymous DO blocks and EXECUTE with dollar quotes are recursed into.
+        assert!(has(
+            "DO $$ BEGIN DROP TABLE users; END $$;",
+            V_DDL,
+            "DROP TABLE"
+        ));
+        assert!(has(
+            "DO LANGUAGE plpgsql $body$ BEGIN DELETE FROM accounts; END $body$;",
+            V_DML,
+            "DELETE FROM accounts"
+        ));
+        assert!(has("EXECUTE $$DROP TABLE users$$", V_DDL, "DROP TABLE"));
+
+        // Positional parameters ($1) and benign dollar-quoted strings stay clean.
+        assert!(found("SELECT * FROM users WHERE id = $1 AND bio = $$hello world$$").is_empty());
+    }
+
+    #[test]
+    fn data_modifying_ctes_are_classified() {
+        assert!(has(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            V_DML,
+            "DELETE FROM users"
+        ));
+        assert!(has(
+            "WITH a AS (SELECT 1), u AS MATERIALIZED (UPDATE accounts SET balance = 0) SELECT * FROM a",
+            V_DML,
+            "UPDATE accounts"
+        ));
+        // Bounded CTE modification stays clean.
+        assert!(
+            found("WITH d AS (DELETE FROM users WHERE id = 7 RETURNING *) SELECT * FROM d")
+                .is_empty()
+        );
     }
 }
