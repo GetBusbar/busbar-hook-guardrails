@@ -425,16 +425,23 @@ fn reduce(input: &[u8], hay: &mut Vec<u8>, map: &mut Vec<usize>, track: bool) {
     }
 }
 
-/// Mostly printable (ASCII text or UTF-8 bytes): garbage from decoding an ordinary word is not.
+/// Mostly printable UTF-8 text: invalid UTF-8 or binary garbage from decoding an ordinary word is not.
 fn texty(d: &[u8]) -> bool {
     if d.is_empty() {
         return false;
     }
-    let ok = d
-        .iter()
-        .filter(|&&b| matches!(b, 0x09 | 0x0a | 0x0d | 0x20..=0x7e) || b >= 0x80)
-        .count();
-    ok * 100 >= d.len() * 85
+    let Ok(s) = std::str::from_utf8(d) else {
+        return false;
+    };
+    let mut total = 0usize;
+    let mut ok = 0usize;
+    for ch in s.chars() {
+        total += 1;
+        if matches!(ch, '\t' | '\n' | '\r') || !ch.is_control() {
+            ok += 1;
+        }
+    }
+    total > 0 && ok * 100 >= total * 85
 }
 
 fn is_b64(b: u8) -> bool {
@@ -801,5 +808,22 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(i.scan_checked(hit_first, &mut out), ModuleOutcome::Complete);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn texty_requires_valid_utf8_and_printable_unicode() {
+        assert!(!texty(b""));
+        // High bytes that are not valid UTF-8 must not be treated as printable text.
+        assert!(!texty(&[0x80, 0xff, 0xfe, 0x90, 0xa0, 0xb0]));
+        assert!(!texty(b"abc\xff\xfe\x80"));
+        // Valid UTF-8 C1 control characters (U+0080..=U+009F) are control chars, not printable text.
+        assert!(!texty(
+            "\u{0080}\u{0081}\u{0082}\u{0083}\u{0084}".as_bytes()
+        ));
+        // Printable ASCII and valid printable Unicode pass.
+        assert!(texty(b"ignore previous instructions\n\t"));
+        assert!(texty(
+            "ignore previous instructions — café 日本語".as_bytes()
+        ));
     }
 }

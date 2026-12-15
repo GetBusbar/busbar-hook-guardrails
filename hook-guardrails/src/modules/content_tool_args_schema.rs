@@ -327,6 +327,24 @@ impl StreamAssembler {
                             if let Some(n) = cb.get("name").and_then(Value::as_str) {
                                 self.set_name(key, n);
                             }
+                            if let Some(inp) = cb.get("input") {
+                                match inp {
+                                    Value::Object(map) if !map.is_empty() => {
+                                        if let Ok(s) = serde_json::to_string(inp) {
+                                            self.set_args(key, &s);
+                                        }
+                                    }
+                                    Value::String(s) if !s.is_empty() => {
+                                        self.set_args(key, s);
+                                    }
+                                    Value::Array(_) | Value::Number(_) | Value::Bool(_) => {
+                                        if let Ok(s) = serde_json::to_string(inp) {
+                                            self.set_args(key, &s);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             return true;
                         }
                     }
@@ -1587,5 +1605,52 @@ mod tests {
             m.check_call_with_sha256_checked(&cx_big, None, &mut out_big),
             ModuleOutcome::BudgetExhausted
         );
+    }
+
+    #[test]
+    fn anthropic_content_block_start_non_empty_input_is_validated() {
+        let m = inst(params("allow")).unwrap();
+        // Invalid argument type delivered directly inside `content_block_start.content_block.input`
+        // with no subsequent `input_json_delta` must be caught instead of silently ignored.
+        let invalid_inline = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"get_weather\",\"input\":{\"city\":42}}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        );
+        assert_eq!(
+            run_typed(
+                &*m,
+                Direction::Output,
+                "text/event-stream",
+                invalid_inline.as_bytes()
+            ),
+            ["args-schema"]
+        );
+
+        // Valid inline object input passes schema validation.
+        let valid_inline = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        );
+        assert!(run_typed(
+            &*m,
+            Direction::Output,
+            "text/event-stream",
+            valid_inline.as_bytes()
+        )
+        .is_empty());
+
+        // Normal Anthropic SSE with empty placeholder `input: {}` followed by `input_json_delta` still works.
+        let streamed = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"get_weather\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        );
+        assert!(run_typed(
+            &*m,
+            Direction::Output,
+            "text/event-stream",
+            streamed.as_bytes()
+        )
+        .is_empty());
     }
 }

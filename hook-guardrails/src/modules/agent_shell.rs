@@ -261,42 +261,61 @@ fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>) {
             return;
         }
         // `start..k` is the element's content; `after` is where its closing delimiter (if any) ends.
-        let (start, k, after, dec): (usize, usize, usize, std::borrow::Cow<'_, [u8]>) =
-            if text[j] == b'"' {
-                let start = j + 1;
-                let mut k = start;
-                let mut esc = false;
-                while k < n && text[k] != b'"' {
-                    if text[k] == b'\\' {
-                        esc = true;
-                        k += 1;
-                    }
+        let (start, k, after, dec): (usize, usize, usize, std::borrow::Cow<'_, [u8]>) = if text[j]
+            == b'"'
+        {
+            let start = j + 1;
+            let mut k = start;
+            let mut esc = false;
+            while k < n && text[k] != b'"' {
+                if text[k] == b'\\' {
+                    esc = true;
                     k += 1;
                 }
-                if k >= n {
-                    return;
-                }
-                let raw = &text[start..k];
-                let dec = if esc {
-                    std::borrow::Cow::Owned(json_unescape(raw))
-                } else {
-                    std::borrow::Cow::Borrowed(raw)
-                };
-                (start, k, k + 1, dec)
+                k += 1;
+            }
+            if k >= n {
+                return;
+            }
+            let raw = &text[start..k];
+            let dec = if esc {
+                std::borrow::Cow::Owned(json_unescape(raw))
             } else {
-                // A JSON scalar literal (a number, `true`, `false`, `null`) is one word too.
-                let mut k = j;
-                while k < n && !matches!(text[k], b',' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
-                    k += 1;
-                }
-                let lit = &text[j..k];
-                let ok = matches!(lit, b"true" | b"false" | b"null")
-                    || lit.first().is_some_and(|&b| b == b'-' || b.is_ascii_digit());
-                if !ok {
-                    return;
-                }
-                (j, k, k, std::borrow::Cow::Borrowed(lit))
+                std::borrow::Cow::Borrowed(raw)
             };
+            (start, k, k + 1, dec)
+        } else {
+            // A JSON scalar literal (a number, `true`, `false`, `null`) is one word too.
+            // Bound both the allowed bytes and length so nested `[` or garbage runs cannot
+            // trigger O(N^2) scanning across `scan_json`.
+            const MAX_SCALAR_LIT: usize = 32;
+            let first_b = text[j];
+            if !matches!(first_b, b't' | b'f' | b'n' | b'-' | b'0'..=b'9') {
+                return;
+            }
+            let limit = (j + MAX_SCALAR_LIT).min(n);
+            let mut k = j;
+            while k < limit
+                && (text[k].is_ascii_alphanumeric() || matches!(text[k], b'.' | b'+' | b'-' | b'_'))
+            {
+                k += 1;
+            }
+            if k < n && !matches!(text[k], b',' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                return;
+            }
+            let lit = &text[j..k];
+            let ok = matches!(lit, b"true" | b"false" | b"null")
+                || (lit
+                    .first()
+                    .is_some_and(|&b| b == b'-' || b.is_ascii_digit())
+                    && lit.iter().all(|&b| {
+                        b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')
+                    }));
+            if !ok {
+                return;
+            }
+            (j, k, k, std::borrow::Cow::Borrowed(lit))
+        };
         if count == 0 {
             first = start;
         } else {
@@ -2319,5 +2338,21 @@ mod tests {
                 found(t)
             );
         }
+    }
+
+    #[test]
+    fn repeated_open_brackets_and_long_literals_stay_linear() {
+        // 50,000 unclosed `[` bytes must not cause quadratic scalar scanning in `scan_argv`.
+        let mut payload = "[".repeat(50_000);
+        payload.push_str(r#"["rm","-rf","/"]"#);
+        let hits = found(&payload);
+        assert!(hits.iter().any(|(v, _)| v == DESTRUCTIVE), "{hits:?}");
+
+        // Overlong numeric/identifier runs also bail out cleanly within the 32-byte literal bound.
+        let mut long_num = String::from("[");
+        long_num.push_str(&"1".repeat(10_000));
+        long_num.push_str(r#",["rm","-rf","/"]]"#);
+        let hits = found(&long_num);
+        assert!(hits.iter().any(|(v, _)| v == DESTRUCTIVE), "{hits:?}");
     }
 }

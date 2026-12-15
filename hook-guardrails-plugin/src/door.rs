@@ -135,7 +135,7 @@ pub(crate) fn decide(
     let content_type = call.content_type.unwrap_or_default();
     let deadline = call
         .deadline_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+        .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let input = Input {
         bytes: content,
         direction,
