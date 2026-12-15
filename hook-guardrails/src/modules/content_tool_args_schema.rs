@@ -1623,7 +1623,7 @@ mod tests {
                 "text/event-stream",
                 invalid_inline.as_bytes()
             ),
-            ["args-schema"]
+            ["args-invalid"]
         );
 
         // Valid inline object input passes schema validation.
