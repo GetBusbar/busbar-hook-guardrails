@@ -8,7 +8,7 @@ mod common;
 
 use busbar_hook_guardrails::adapters::{bedrock, Adapter, Cx, ParseError, Parsed};
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
+    Decision, Direction, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
 };
 use common::{b64, cx, es_chunk as chunk, es_frame as frame, find, kind_texts as spans, texts, ES};
 
@@ -316,18 +316,14 @@ fn converse_request_card_is_masked_end_to_end() {
     let body = br#"{"messages":[{"role":"user","content":[{"text":"card 4111 1111 1111 1111"}]}]}"#;
     let v = g.screen(
         &Input {
-            bytes: body,
-            direction: Direction::Send,
-            role: Role::Gate,
-            grant: Grant::Rw,
-            wire_format: "bedrock_converse",
-            content_type: "application/json",
             path: "/model/m/converse",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
+            ..common::input(
+                body,
+                Direction::Send,
+                Role::Gate,
+                "bedrock_converse",
+                common::JSON,
+            )
         },
         &mut Scratch::default(),
     );

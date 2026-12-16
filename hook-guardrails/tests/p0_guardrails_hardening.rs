@@ -13,10 +13,7 @@ use busbar_hook_guardrails::adapters::{
 use busbar_hook_guardrails::{
     Decision, Direction, FailReason, Guardrails, Input, RejectReason, Role, Scratch, SpanKind,
 };
-use common::{find, has_new, input, JSON, SSE};
-
-/// `pii.payment-card` enforced: its default action masks.
-const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+use common::{find, has_new, input, ENFORCE_CARD, JSON, SSE};
 
 const PAN: &str = "card 4111 1111 1111 1111";
 
