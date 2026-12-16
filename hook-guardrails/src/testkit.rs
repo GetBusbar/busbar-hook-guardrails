@@ -25,7 +25,7 @@ use serde::Deserialize;
 use crate::compile::{compile, Compiled};
 use crate::modules::Sha256Fn;
 use crate::registry;
-use crate::scan::{scan_stream, ModuleErrorKind, Scratch};
+use crate::scan::{scan_stream, ModuleErrorKind, Scratch, StreamJob};
 use crate::settings::{RuleSettings, Scope, Settings};
 use crate::types::{Action, Direction, Mode, Role, SpanKind};
 use crate::view::{Enc, Stream};
@@ -111,19 +111,16 @@ fn scan_compiled(
     let mut scratch = Scratch::default();
     let mut found = Vec::new();
     let mut errors = Vec::new();
-    scan_stream(
-        c,
-        &st,
-        0,
-        dir,
-        "/",
-        None,
-        false,
+    let job = StreamJob {
+        st: &st,
+        si: 0,
+        direction: dir,
+        path: "/",
+        deadline: None,
+        continued: false,
         sha256,
-        &mut scratch,
-        &mut found,
-        &mut errors,
-    );
+    };
+    scan_stream(c, job, &mut scratch, &mut found, &mut errors);
     if let Some(e) = errors.iter().find(|e| e.kind == ModuleErrorKind::Panic) {
         return Err(format!("module panicked in {}", e.gid));
     }
@@ -236,19 +233,16 @@ impl CorpusScanner {
         let mut scratch = Scratch::default();
         let mut found = Vec::new();
         let mut errors = Vec::new();
-        scan_stream(
-            &self.compiled,
-            &st,
-            0,
-            self.dir,
-            "/",
-            None,
-            false,
-            None,
-            &mut scratch,
-            &mut found,
-            &mut errors,
-        );
+        let job = StreamJob {
+            st: &st,
+            si: 0,
+            direction: self.dir,
+            path: "/",
+            deadline: None,
+            continued: false,
+            sha256: None,
+        };
+        scan_stream(&self.compiled, job, &mut scratch, &mut found, &mut errors);
         // A module that panicked found nothing on this text: that must fail the corpus run, not pass it.
         if let Some(e) = errors.iter().find(|e| e.kind == ModuleErrorKind::Panic) {
             panic!("module panicked in {}", e.gid);

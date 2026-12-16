@@ -712,7 +712,7 @@ impl UrlDomains {
                 }
                 _ => {
                     if let Some(a) = tok_start.take() {
-                        self.bare(s, base, a, i, &covered, &mut cursor, out);
+                        self.bare(s, base, (a, i), &covered, &mut cursor, out);
                     }
                 }
             }
@@ -722,19 +722,18 @@ impl UrlDomains {
         }
     }
 
-    /// One bare-domain token `s[a..z]`. `cursor` walks `covered` (sorted by start) as tokens move right:
-    /// (next range to take in, furthest end of the ranges taken in so far).
-    #[allow(clippy::too_many_arguments)]
+    /// One bare-domain token `s[a..z]`, `span` being `(a, z)`. `cursor` walks `covered` (sorted by start) as
+    /// tokens move right: (next range to take in, furthest end of the ranges taken in so far).
     fn bare(
         &self,
         s: &str,
         base: usize,
-        a: usize,
-        z: usize,
+        span: (usize, usize),
         covered: &[(usize, usize)],
         cursor: &mut (usize, usize),
         out: &mut Vec<ModFinding>,
     ) {
+        let (a, z) = span;
         let tok = &s[a..z];
         let trimmed = tok.trim_matches(|c: char| is_dot(c) || c == '-');
         if trimmed.is_empty() {

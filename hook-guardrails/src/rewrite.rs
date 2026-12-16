@@ -12,6 +12,7 @@
 //! pieces emptied, so each event stays valid JSON and the joined text reads `…[CARD]…`.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use base64::Engine;
 
@@ -65,21 +66,20 @@ pub enum Op<'a> {
     Strip,
 }
 
-/// Add the edits for decoded range `[ds, de)` of stream `si`. Pieces before `editable_from` (released context)
-/// or ending after `editable_to` (an AWS event-stream frame cut off by the end of the window) are left alone.
+/// Add the edits for decoded range `decoded` of stream `si`. Pieces before `editable.start` (released context)
+/// or ending after `editable.end` (an AWS event-stream frame cut off by the end of the window) are left alone.
 /// Returns whether any piece was edited (`false`: nothing in the range was editable).
-#[allow(clippy::too_many_arguments)]
 pub fn add(
     edits: &mut Edits,
     buf: &[u8],
     st: &Stream,
     si: u32,
-    ds: usize,
-    de: usize,
+    decoded: Range<usize>,
     op: Op<'_>,
-    editable_from: usize,
-    editable_to: usize,
+    editable: Range<usize>,
 ) -> bool {
+    let (ds, de) = (decoded.start, decoded.end);
+    let (editable_from, editable_to) = (editable.start, editable.end);
     let pieces = st.raw_pieces(ds, de);
     // Partial masks: which decoded characters are kept.
     let keep = match op {
@@ -261,11 +261,9 @@ mod tests {
             buf,
             &st,
             0,
-            0,
-            7,
+            0..7,
             Op::Mask(&m),
-            0,
-            buf.len()
+            0..buf.len()
         ));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"**\xEF\xBC\x9134".to_vec());
@@ -283,11 +281,9 @@ mod tests {
             buf,
             &st,
             0,
-            0,
-            5,
+            0..5,
             Op::Mask(&m),
-            0,
-            buf.len()
+            0..buf.len()
         ));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"***12".to_vec());
@@ -309,23 +305,19 @@ mod tests {
             buf,
             &st,
             0,
-            6,
-            11,
+            6..11,
             Op::Mask(&m),
-            0,
-            buf.len()
+            0..buf.len()
         ));
-        assert!(add(&mut edits, buf, &st, 0, 0, 1, Op::Strip, 0, buf.len()));
+        assert!(add(&mut edits, buf, &st, 0, 0..1, Op::Strip, 0..buf.len()));
         assert!(add(
             &mut edits,
             buf,
             &st,
             0,
-            2,
-            4,
+            2..4,
             Op::Mask(&m),
-            0,
-            buf.len()
+            0..buf.len()
         ));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         let want = base64::engine::general_purpose::STANDARD.encode(b"e[X]o [X]");
@@ -339,17 +331,15 @@ mod tests {
         st.push(10, 16, Enc::Base64, b"hello world", None);
         let m = MaskDef::default();
         let mut edits = Edits::default();
-        // The finding is after the segment's first byte; the segment starts before `editable_from`.
+        // The finding is after the segment's first byte; the segment starts before `editable.start`.
         assert!(!add(
             &mut edits,
             buf,
             &st,
             0,
-            6,
-            11,
+            6..11,
             Op::Mask(&m),
-            12,
-            buf.len()
+            12..buf.len()
         ));
         assert!(edits.is_empty());
     }
@@ -366,9 +356,9 @@ mod tests {
             partial: None,
         };
         let mut edits = Edits::default();
-        assert!(!add(&mut edits, buf, &st, 0, 9, 12, Op::Mask(&m), 0, 6));
+        assert!(!add(&mut edits, buf, &st, 0, 9..12, Op::Mask(&m), 0..6));
         assert!(edits.is_empty());
-        assert!(add(&mut edits, buf, &st, 0, 3, 12, Op::Mask(&m), 0, 6));
+        assert!(add(&mut edits, buf, &st, 0, 3..12, Op::Mask(&m), 0..6));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"abc[X]def456".to_vec());
     }

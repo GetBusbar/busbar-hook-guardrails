@@ -11,19 +11,21 @@
 //! - Tool-description pinning (`injection.tool-description`) delegates SHA-256 directly to the Engine's host
 //!   FIPS crypto service (`HostExt::digest_into(Hash::Sha256, ...)`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 use busbar_hook_guardrails::modules::Sha256Fn;
 use busbar_hook_guardrails::{
-    Count, Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role,
-    Scratch, Unscreened,
+    Count, Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, Role, Scratch,
+    Unscreened,
 };
 use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
 use busbar_plugin_sdk::typed::hook::{
     stage, Hook, HookDescribe, Item, Malformed, Opinion, Point, Signal, View,
 };
 use busbar_plugin_sdk::typed::{failed, metric_kind, refused, Ctx, Describe, Fail, Plugin};
+
+use crate::cold;
 
 /// Metric declaration IDs (positions in `D_METRIC`).
 const M_DETECTED: u32 = 0;
@@ -35,7 +37,6 @@ const M_WOULD_ALERT: u32 = 5;
 const M_UNSCREENED: u32 = 6;
 
 const NO_CONTENT: &str = "guardrails: the call was lent no content (bind it with grant: ro)";
-const REDACT_DISABLED: &str = "guardrails: blocked by policy (redaction is disabled in 1.6.0)";
 
 /// What one Hook revision-2 call was lent in its view.
 #[derive(Clone, Copy, Debug, Default)]
@@ -133,9 +134,7 @@ pub(crate) fn decide(
     };
     let wire_format = call.wire_format.or(call.content_type).unwrap_or_default();
     let content_type = call.content_type.unwrap_or_default();
-    let deadline = call
-        .deadline_ms
-        .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+    let deadline = call.deadline_ms.and_then(Input::deadline_in_ms);
     let input = Input {
         bytes: content,
         direction,
@@ -165,10 +164,10 @@ pub(crate) fn decide(
     }
     match verdict.decision {
         Decision::Abstain => Answer::Abstain(counts),
-        Decision::Reject(reason) => Answer::Reject(rejected(&reason), counts),
+        Decision::Reject(reason) => Answer::Reject(cold::rejected(&reason), counts),
         // Safety belt: 1.6.0 never emits VERB_REWRITE; fail closed by blocking if redaction was requested.
         Decision::Fail(FailReason::Grant) | Decision::Rewrite(_) => {
-            Answer::Reject(REDACT_DISABLED.to_owned(), counts)
+            Answer::Reject(cold::redaction_disabled(), counts)
         }
         Decision::Fail(FailReason::Module(_)) => {
             Answer::Fail("guardrails: a module failed", counts)
@@ -185,20 +184,6 @@ pub(crate) fn decide(
         Decision::Fail(FailReason::Malformed) => {
             Answer::Fail("guardrails: the content is not the format stated", counts)
         }
-    }
-}
-
-/// The operator's reason for a refusal (never carries a `BUSBAR-` error code).
-fn rejected(reason: &RejectReason) -> String {
-    match reason {
-        RejectReason::Blocked(id) => format!("guardrails: blocked by {id}"),
-        RejectReason::Signed(id) => format!("guardrails: {id} found in a signed span"),
-        RejectReason::Split(id) => format!("guardrails: {id} split across windows"),
-        RejectReason::UnknownFormat => "guardrails: the content format is not screened".to_owned(),
-        RejectReason::Opaque => {
-            "guardrails: the content has a part no detector can read".to_owned()
-        }
-        RejectReason::Logprobs => "guardrails: logprobs are refused".to_owned(),
     }
 }
 
@@ -253,6 +238,11 @@ fn emit_counts(out: &mut Opinion<'_, '_>, counts: &[Count]) {
             break;
         }
     }
+}
+
+std::thread_local! {
+    /// The worker's screening buffers, reused across its calls.
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 
 /// The hook instance: one opened [`Guardrails`] compiled for 1.6.0 block / shadow-audit mode.
@@ -348,7 +338,12 @@ impl Hook for GuardrailsHook {
             host.digest_into(Hash::Sha256, data, &mut digest).ok()?;
             digest.as_slice().try_into().ok()
         };
-        match decide(&self.g, point, &call, Some(sha256), &mut Scratch::default()) {
+        let answer = SCRATCH.with(|s| match s.try_borrow_mut() {
+            Ok(mut scratch) => decide(&self.g, point, &call, Some(sha256), &mut scratch),
+            // Only on a re-entrant call: screen with fresh buffers rather than fail.
+            Err(_) => decide(&self.g, point, &call, Some(sha256), &mut Scratch::default()),
+        });
+        match answer {
             Answer::Abstain(counts) => {
                 out.abstain()?;
                 emit_counts(out, &counts);

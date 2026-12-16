@@ -60,23 +60,44 @@ pub struct ModuleError {
     pub kind: ModuleErrorKind,
 }
 
-/// Scan one stream. Module panics are reported, not propagated. Returns `false` when `deadline` passed before
-/// the scan finished (it is checked before each variant's regex, periodically inside match loops, and before
-/// each module). `continued`: the stream may start mid-response (see `ScanCx::continued`).
-#[allow(clippy::too_many_arguments)]
+/// One stream to scan and the call it belongs to.
+#[derive(Clone, Copy)]
+pub struct StreamJob<'a> {
+    /// The stream.
+    pub st: &'a Stream,
+    /// Its index in the call.
+    pub si: u32,
+    /// Which way the content flows.
+    pub direction: Direction,
+    /// The request path.
+    pub path: &'a str,
+    /// When the call's deadline passes, if it has one.
+    pub deadline: Option<Instant>,
+    /// The stream may start mid-response (see `ScanCx::continued`).
+    pub continued: bool,
+    /// The host's SHA-256, when lent.
+    pub sha256: Option<Sha256Fn<'a>>,
+}
+
+/// Scan one stream. Module panics are reported, not propagated. Returns `false` when the job's `deadline` passed
+/// before the scan finished (it is checked before each variant's regex, periodically inside match loops, and
+/// before each module).
 pub fn scan_stream(
     c: &Compiled,
-    st: &Stream,
-    si: u32,
-    direction: Direction,
-    path: &str,
-    deadline: Option<Instant>,
-    continued: bool,
-    sha256: Option<Sha256Fn<'_>>,
+    job: StreamJob<'_>,
     scratch: &mut Scratch,
     out: &mut Vec<Finding>,
     errors: &mut Vec<ModuleError>,
 ) -> bool {
+    let StreamJob {
+        st,
+        si,
+        direction,
+        path,
+        deadline,
+        continued,
+        sha256,
+    } = job;
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let (text, _) = st.scan_text();
     let kbit = st.kind.bit();
@@ -436,32 +457,21 @@ mod tests {
         st.normalise();
         let (mut s, mut out, mut errs) = (Scratch::default(), Vec::new(), Vec::new());
         let past = Some(Instant::now());
-        assert!(!scan_stream(
-            &c,
-            &st,
-            0,
-            Direction::Send,
-            "/",
-            past,
-            false,
-            None,
-            &mut s,
-            &mut out,
-            &mut errs
-        ));
-        assert!(scan_stream(
-            &c,
-            &st,
-            0,
-            Direction::Send,
-            "/",
-            None,
-            false,
-            None,
-            &mut s,
-            &mut out,
-            &mut errs
-        ));
+        let job = StreamJob {
+            st: &st,
+            si: 0,
+            direction: Direction::Send,
+            path: "/",
+            deadline: past,
+            continued: false,
+            sha256: None,
+        };
+        assert!(!scan_stream(&c, job, &mut s, &mut out, &mut errs));
+        let job = StreamJob {
+            deadline: None,
+            ..job
+        };
+        assert!(scan_stream(&c, job, &mut s, &mut out, &mut errs));
         assert!(!out.is_empty());
     }
 }
