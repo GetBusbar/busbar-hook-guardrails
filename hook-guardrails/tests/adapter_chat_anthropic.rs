@@ -294,6 +294,25 @@ fn chat_request_refusal_part_is_screened() {
     assert_eq!(p.opaque_parts, 0);
 }
 
+// Predicted Outputs: `prediction.content`, as a string or as text parts, is sent to the provider.
+#[test]
+fn chat_request_prediction_content_is_screened() {
+    let p = chat(
+        br#"{"messages":[{"role":"user","content":"refactor this"}],"prediction":{"type":"content","content":"card 4111 1111 1111 1111"}}"#,
+        Direction::Send,
+        JSON,
+    );
+    assert!(has_new(&p, SpanKind::User, "card 4111 1111 1111 1111"));
+
+    let p = chat(
+        br#"{"messages":[{"role":"user","content":"refactor this"}],"prediction":{"type":"content","content":[{"type":"text","text":"part one"},{"type":"text","text":"part two"}]}}"#,
+        Direction::Send,
+        JSON,
+    );
+    assert!(has_new(&p, SpanKind::User, "part one"));
+    assert!(has_new(&p, SpanKind::User, "part two"));
+}
+
 // R5/R170: descriptions inside a tool's parameter schema, and legacy `functions[]`, are tool descriptions.
 #[test]
 fn chat_tool_schema_descriptions_are_screened() {

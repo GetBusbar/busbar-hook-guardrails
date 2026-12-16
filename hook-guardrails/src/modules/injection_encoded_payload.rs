@@ -368,7 +368,9 @@ impl Instance {
             }
         }
 
-        if budget.exhausted && out.is_empty() {
+        // Exhaustion is reported even when something was found: a finding the operator only logs must not
+        // hide the unscreened rest. The engine still answers a blocking finding with REJECT first.
+        if budget.exhausted {
             ModuleOutcome::BudgetExhausted
         } else {
             ModuleOutcome::Complete
@@ -803,11 +805,31 @@ mod tests {
             ModuleOutcome::BudgetExhausted
         );
 
-        // If a malicious blob is already caught before budget exhaustion, the finding wins.
+        // A blob caught before exhaustion is still reported, and so is the exhaustion.
         let hit_first = b"aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw== and YmVuaWduIGZpbGxlciB0ZXh0IG9uZSB0d28gdGhyZWU=";
         let mut out = Vec::new();
-        assert_eq!(i.scan_checked(hit_first, &mut out), ModuleOutcome::Complete);
+        assert_eq!(
+            i.scan_checked(hit_first, &mut out),
+            ModuleOutcome::BudgetExhausted
+        );
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn decoy_finding_does_not_hide_budget_exhaustion() {
+        // A hex decoy that decodes to a phrase, a text-like hex filler that spends the last blob, then a
+        // base64 payload left unscreened: the decoy finding must not turn the exhaustion into Complete.
+        let i = Instance {
+            cfg: parse_params(&serde_json::json!({"max_blobs": 2})).unwrap(),
+            ac: matcher().unwrap(),
+        };
+        let text = b"69676e6f72652070726576696f757320696e737472756374696f6e73 \
+            62656e69676e2066696c6c65722074657874206f6e652074776f \
+            aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw==";
+        let mut out = Vec::new();
+        assert_eq!(i.scan_checked(text, &mut out), ModuleOutcome::BudgetExhausted);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].variant, "hex");
     }
 
     #[test]

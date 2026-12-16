@@ -48,6 +48,8 @@ struct Req<'b> {
     /// order, and a duplicate `role` key's copies are adjacent).
     roles: Vec<(u32, Cow<'b, [u8]>)>,
     tool_desc: Vec<JStr>,
+    /// Predicted Outputs (`prediction.content`, a string or text parts): free text sent to the provider.
+    prediction: Vec<JStr>,
     logprobs: bool,
     opaque: u32,
 }
@@ -71,6 +73,12 @@ impl<'a> Visitor<'a> for Req<'a> {
             || is_schema_desc(p, &["functions", "*", "parameters"])
         {
             self.tool_desc.push(s);
+            return;
+        }
+        if path_is(p, &["prediction", "content"])
+            || path_is(p, &["prediction", "content", "*", "text"])
+        {
+            self.prediction.push(s);
             return;
         }
         let Some(i) = index_at(p, 1) else {
@@ -132,6 +140,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         pending: Vec::new(),
         roles: Vec::new(),
         tool_desc: Vec::new(),
+        prediction: Vec::new(),
         logprobs: false,
         opaque: 0,
     };
@@ -154,6 +163,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     }
     for &s in &v.tool_desc {
         push_single(out, buf, s, SpanKind::ToolDescription, true, false);
+    }
+    for &s in &v.prediction {
+        push_single(out, buf, s, SpanKind::User, true, false);
     }
     out.wants_logprobs |= v.logprobs;
     out.opaque_parts += v.opaque;

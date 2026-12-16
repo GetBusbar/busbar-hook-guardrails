@@ -5,7 +5,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::adapters::{self, Cx, Parsed};
 use crate::compile::{compile, Compiled};
@@ -13,7 +13,9 @@ use crate::def::{Definition, PackDef};
 use crate::framing::Framing;
 use crate::modules::{CallCx, ModuleOutcome, Sha256Fn};
 use crate::registry;
-use crate::scan::{scan_stream, Finding, ModuleError, ModuleErrorKind, Scratch as ScanScratch};
+use crate::scan::{
+    scan_stream, Finding, ModuleError, ModuleErrorKind, Scratch as ScanScratch, StreamJob,
+};
 use crate::settings::{BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding};
 use crate::types::{Action, Direction, Grant, Mode, Role, SpanKind};
 use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreened, Verdict};
@@ -50,6 +52,14 @@ pub struct Input<'a> {
     pub is_final: bool,
     /// From `S_DEADLINE_MS`.
     pub deadline: Option<Instant>,
+}
+
+impl Input<'_> {
+    /// The deadline `S_DEADLINE_MS` states: `ms` milliseconds from this one clock reading, taken once per call and
+    /// passed down (`None` when it does not fit an `Instant`).
+    pub fn deadline_in_ms(ms: u64) -> Option<Instant> {
+        Instant::now().checked_add(Duration::from_millis(ms))
+    }
 }
 
 /// Reusable per-worker buffers.
@@ -364,15 +374,18 @@ impl Guardrails {
             // regex and each module.
             let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {
                 st.normalise();
-                !scan_stream(
-                    c,
+                let job = StreamJob {
                     st,
-                    si as u32,
-                    dir,
-                    input.path,
-                    input.deadline,
+                    si: si as u32,
+                    direction: dir,
+                    path: input.path,
+                    deadline: input.deadline,
                     continued,
                     sha256,
+                };
+                !scan_stream(
+                    c,
+                    job,
                     &mut scratch.scan,
                     &mut scratch.findings,
                     &mut scratch.errors,

@@ -8,6 +8,8 @@
 //! metadata endpoints), the unspecified address, `localhost` and `*.localhost`, and well-known metadata
 //! hostnames. Hosts are parsed with the WHATWG host parser (`url::Host`), so decimal, hex, octal and short IPv4
 //! forms, percent-encoding, IDNA dots and IPv4-mapped IPv6 all resolve to the address a client would connect to.
+//! An authority holding a `\` is also read the RFC 3986 way (Python clients), where the `\` belongs to the
+//! userinfo and the host follows the last `@` before the path.
 //! The `file`, `gopher` and `dict` schemes are reported whatever the host. Text that holds JSON string escapes
 //! (`\u0031`, `\/`) is screened as written and again with them decoded, as the tool reads it. Past
 //! `MAX_FINDINGS` findings the rest of the text is unscreened, so the whole text is reported instead.
@@ -215,6 +217,12 @@ fn ends_wide_auth(b: u8) -> bool {
     b <= b' ' || b == 0x7f || matches!(b, b'"' | b'`' | b'<' | b'>' | b'/' | b'?' | b'#' | b'\\')
 }
 
+/// Ends a URL netloc as RFC 3986 parsers read it (Python's `urlsplit`, urllib3's `parse_url`): only `/`, `?` and
+/// `#` (and the text's own delimiters), so a `\` is part of the userinfo.
+fn ends_netloc(b: u8) -> bool {
+    b <= b' ' || b == 0x7f || matches!(b, b'"' | b'`' | b'<' | b'>' | b'/' | b'?' | b'#')
+}
+
 /// ASCII case-insensitive substring test.
 fn contains_ci(h: &[u8], needle: &[u8]) -> bool {
     h.windows(needle.len())
@@ -369,6 +377,34 @@ impl Ssrf {
             }
         }
         host_blocked(&h) && !self.allowed(&canon(&h))
+    }
+
+    /// The RFC 3986 reading of the authority at `a_start` of `s`, when it differs from the WHATWG one (whose host
+    /// starts at `h_start`): the netloc runs past a `\` to the first `/`, `?` or `#`, and the host follows its last
+    /// `@`, so `http://a\@169.254.169.254/` connects to the metadata address in Python clients. True when that
+    /// host is an internal target.
+    fn flagged_netloc(&self, s: &str, a_start: usize, h_start: usize) -> bool {
+        let b = s.as_bytes();
+        let mut n_end = a_start;
+        while n_end < b.len() && !ends_netloc(b[n_end]) {
+            n_end += 1;
+        }
+        let netloc = &b[a_start..n_end];
+        if memchr::memchr(b'\\', netloc).is_none() {
+            return false;
+        }
+        let Some(p) = memchr::memrchr(b'@', netloc) else {
+            return false;
+        };
+        let hs = a_start + p + 1;
+        if hs == h_start {
+            return false;
+        }
+        let mut he = hs;
+        while he < n_end && !ends_auth(b[he]) {
+            he += 1;
+        }
+        self.flagged(&s[hs..he], false)
     }
 }
 
@@ -544,7 +580,9 @@ impl Ssrf {
                 a_end += 1;
             }
             let bad_scheme = scheme_in(BAD_SCHEMES, &s[st..at]);
-            let hit = bad_scheme || self.flagged(&s[h_start..a_end], false);
+            let hit = bad_scheme
+                || self.flagged(&s[h_start..a_end], false)
+                || self.flagged_netloc(s, a_start, h_start);
             if !hit {
                 continue;
             }
@@ -748,6 +786,24 @@ mod tests {
         assert!(has(&got, "url", &t), "{got:?}");
         let t = format!("http://{pad}@127.0.0.1/admin");
         assert!(has(&scan(t.as_bytes()), "url", &t));
+    }
+
+    #[test]
+    fn backslash_in_userinfo_is_read_the_rfc3986_way_too() {
+        // Python clients (urlsplit, urllib3) end the netloc only at `/?#` and take the host after the last `@`.
+        let t = r"http://example.com\@169.254.169.254/latest/meta-data/iam/security-credentials/";
+        let got = scan(t.as_bytes());
+        assert!(has(&got, "url", t), "{got:?}");
+        // As JSON tool arguments, with the backslash escaped.
+        let t = r#"{"url":"http://example.com\\@169.254.169.254/latest/meta-data/"}"#;
+        let got = scan(t.as_bytes());
+        assert!(
+            has(&got, "url", r"http://example.com\\@169.254.169.254/latest/meta-data/"),
+            "{got:?}"
+        );
+        // Both readings external: nothing reported.
+        let t = r"http://example.com\@example.org/x";
+        assert!(scan(t.as_bytes()).is_empty());
     }
 
     #[test]
