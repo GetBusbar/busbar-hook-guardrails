@@ -10,6 +10,9 @@
 //! `generationConfig.responseLogprobs` / `logprobs` (wants logprobs). Response: `candidates[].content.parts[]`
 //! and grounding snippets. Streams: `alt=sse` events and the JSON-array stream (`[{...},{...}`), each element a
 //! `GenerateContentResponse`; text is joined per candidate index and stays open until `finishReason`.
+//! embedContent `content.parts[]` / batchEmbedContents `requests[].content.parts[]` and their `title` are new
+//! `user` text. A complete body, stream event or array element with none of the top-level keys read here fails
+//! (it would otherwise pass with nothing screened).
 //!
 //! Part fields: `text` (by role; `thought: true` → `reasoning`), `functionCall.args` strings → `tool_call`,
 //! streamed arguments (Vertex AI `streamFunctionCallArguments`: `functionCall.partialArgs[].stringValue`) →
@@ -20,6 +23,9 @@
 //! case) → decoded; other `inlineData` and `fileData` → opaque. Keys are matched in camelCase or snake_case
 //! (the REST API takes both). `contents` and `parts` may each be a single object instead of an array (the API
 //! takes one where the schema repeats a field).
+//!
+//! `thought` and `thoughtSignature` are honoured on model-role contents and candidates only: on a caller's
+//! user, function or system part they are ignored, so the part is screened as that turn's text.
 //!
 //! Signed scope (GUARDRAILS §2, §11a O21): thought parts; any part carrying `thoughtSignature` (on a
 //! `functionCall` part this covers its arguments); and, conservatively, all model text of a turn (content or
@@ -35,7 +41,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
     index_num, is_text_media, last_at, last_role, push_base64_single, push_json, push_single,
-    role_of, sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, ParseError, Parsed,
+    role_of, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, ParseError,
+    Parsed,
 };
 use crate::json::{self, index_at, skip_ws, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -152,6 +159,8 @@ enum Owner {
     Msg(u32),
     /// `candidates[i].content.parts[]` (array position).
     Cand(u32),
+    /// embedContent `content.parts[]` and batchEmbedContents `requests[].content.parts[]`: the caller's text.
+    Embed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -219,6 +228,23 @@ enum Mode {
     Chunk,
 }
 
+/// Top-level request keys this adapter reads: generateContent / countTokens `contents` and
+/// `systemInstruction`, embedContent `content`, batchEmbedContents `requests`.
+const REQ_KEYS: &[&str] = &["contents", "systemInstruction", "content", "requests"];
+
+/// Top-level keys of a response or stream chunk: generateContent `candidates`, `promptFeedback` and
+/// `usageMetadata`, embedContent `embedding`, batchEmbedContents `embeddings`, countTokens `totalTokens`, and
+/// an `error` body.
+const CHUNK_KEYS: &[&str] = &[
+    "candidates",
+    "promptFeedback",
+    "usageMetadata",
+    "embedding",
+    "embeddings",
+    "totalTokens",
+    "error",
+];
+
 struct Walk<'b> {
     buf: &'b [u8],
     mode: Mode,
@@ -227,6 +253,8 @@ struct Walk<'b> {
     // Request.
     roles: Vec<(u32, Cow<'b, [u8]>)>,
     system_plain: Vec<JStr>,
+    /// embedContent / batchEmbedContents `title`: the caller's text.
+    user_plain: Vec<JStr>,
     tool_desc: Vec<JStr>,
     logprobs: bool,
     // Response chunk.
@@ -239,6 +267,8 @@ struct Walk<'b> {
     usage_seen: bool,
     thoughts: bool,
     has_logprobs: bool,
+    /// A top-level key this adapter reads was seen.
+    known: bool,
 }
 
 impl<'b> Walk<'b> {
@@ -250,6 +280,7 @@ impl<'b> Walk<'b> {
             cur: None,
             roles: Vec::new(),
             system_plain: Vec::new(),
+            user_plain: Vec::new(),
             tool_desc: Vec::new(),
             logprobs: false,
             cand_index: Vec::new(),
@@ -259,6 +290,18 @@ impl<'b> Walk<'b> {
             usage_seen: false,
             thoughts: false,
             has_logprobs: false,
+            known: false,
+        }
+    }
+
+    /// Note a top-level key this adapter reads (camelCase or snake_case).
+    fn note_top(&mut self, p: &[PathSeg<'_>]) {
+        if let [PathSeg::Key(k)] = p {
+            let keys = match self.mode {
+                Mode::Request => REQ_KEYS,
+                Mode::Chunk => CHUNK_KEYS,
+            };
+            self.known |= keys.iter().any(|c| key_eq(k, c.as_bytes()));
         }
     }
 
@@ -275,6 +318,10 @@ impl<'b> Walk<'b> {
                     Some((Owner::Msg(m), part_depth(p, parts)?))
                 } else if p.first().is_some_and(|s| seg_is(s, "systemInstruction")) {
                     Some((Owner::System, part_depth(p, 1)?))
+                } else if p.first().is_some_and(|s| seg_is(s, "content")) {
+                    Some((Owner::Embed, part_depth(p, 1)?))
+                } else if starts(p, &["requests", "*", "content"]) {
+                    Some((Owner::Embed, part_depth(p, 3)?))
                 } else {
                     None
                 }
@@ -308,6 +355,7 @@ impl<'b> Walk<'b> {
 
 impl<'a> Visitor<'a> for Walk<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.note_top(p);
         // A duplicate `contents` key: the receiver's JSON parser keeps the last one, so its roles are the ones
         // that count. (The earlier one's strings are still screened.)
         if self.mode == Mode::Request && at(p, &["contents"]) {
@@ -344,6 +392,12 @@ impl<'a> Visitor<'a> for Walk<'a> {
         {
             self.has_logprobs = true;
         }
+        if self.mode == Mode::Chunk
+            && (at(p, &["logprobsResult", "chosenCandidates", "*"])
+                || at(p, &["logprobsResult", "topCandidates", "*"]))
+        {
+            self.has_logprobs = true;
+        }
     }
 
     fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
@@ -360,6 +414,7 @@ impl<'a> Visitor<'a> for Walk<'a> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        self.note_top(p);
         if self.mode == Mode::Chunk && at(p, &["candidates", "*", "index"]) {
             // A string index is not a candidate index either.
             self.bad_index = true;
@@ -423,6 +478,9 @@ impl<'a> Visitor<'a> for Walk<'a> {
                     self.roles.push((0, value(self.buf, s)));
                 } else if at(p, &["systemInstruction"]) || at(p, &["systemInstruction", "text"]) {
                     self.system_plain.push(s);
+                } else if at(p, &["title"]) || at(p, &["requests", "*", "title"]) {
+                    // An embedding request's document title is embedded with its content.
+                    self.user_plain.push(s);
                 } else if at(
                     p,
                     &["tools", "*", "functionDeclarations", "*", "description"],
@@ -479,6 +537,7 @@ impl<'a> Visitor<'a> for Walk<'a> {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        self.note_top(p);
         if let Some((_, d)) = self.part_at(p) {
             if p.len() > d && at(&p[d..], &["thought"]) && raw == b"true" {
                 if let Some(cur) = self.cur.as_mut() {
@@ -597,8 +656,23 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Request);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))? {
         out.truncated = true;
+    } else if !w.known {
+        return Err(ParseError::Malformed("gemini: unknown request"));
     }
     w.finish();
+    // `thought` and `thoughtSignature` mark the model's own output: honoured on model turns only. On the
+    // caller's own (user, function, system or embedding) parts they would take text out of screening
+    // (reasoning) or make findings in it log-only (signed).
+    for part in &mut w.parts {
+        let model = match part.owner {
+            Owner::Msg(m) => matches!(role_of(&w.roles, m), b"model" | b"assistant"),
+            _ => false,
+        };
+        if !model {
+            part.thought = false;
+            part.sig = false;
+        }
+    }
     let is_model = |m: u32| matches!(role_of(&w.roles, m), b"model" | b"assistant");
     let last_model = last_role(&w.roles, |r| matches!(r, b"model" | b"assistant"));
     let mut signed_msgs: Vec<u32> = w
@@ -631,8 +705,12 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 );
                 tag_msg(out, from, Some(m));
             }
+            Owner::Embed => emit_part(out, buf, part, SpanKind::User, true, false),
             Owner::Cand(_) => {}
         }
+    }
+    for &s in &w.user_plain {
+        push_single(out, buf, s, SpanKind::User, true, false);
     }
     for &s in &w.tool_desc {
         push_single(out, buf, s, SpanKind::ToolDescription, true, false);
@@ -645,6 +723,8 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walk::new(buf, Mode::Chunk);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))? {
         out.truncated = true;
+    } else if !w.known {
+        return Err(ParseError::Malformed("gemini: unknown response"));
     }
     w.finish();
     let mut signed_cands: Vec<u32> = w
@@ -826,10 +906,14 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         }
         let mut w = Walk::new(buf, Mode::Chunk);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is read
-        // as far as it goes; a malformed one can't be screened, so the body fails.
-        walk_sse_event(buf, &ev, &mut w, out)
+        // as far as it goes; a malformed one can't be screened, so the body fails, and so does a complete one
+        // with none of the keys a chunk carries (a shape this adapter doesn't read).
+        let truncated = walk_sse_event_raw(buf, &ev, &mut w)
             .map_err(|_| ParseError::Malformed("gemini stream event"))?;
-        if w.bad_index {
+        if truncated {
+            out.truncated = true;
+        }
+        if w.bad_index || (!truncated && !w.known) {
             return Err(ParseError::Malformed("gemini stream event"));
         }
         w.finish();
@@ -967,6 +1051,11 @@ fn parse_elements(
             return Err(usize::MAX);
         }
         match walked {
+            // An element with none of the keys a chunk carries is a shape this adapter doesn't read (or a
+            // false resync point inside an element, when it starts in the prefix).
+            Ok(End::Complete(_)) if !w.known => {
+                return Err(if i < prefix_len { i } else { usize::MAX });
+            }
             Ok(End::Complete(end)) => {
                 w.finish();
                 j.chunk(out, buf, &w);

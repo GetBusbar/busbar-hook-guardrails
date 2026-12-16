@@ -3,8 +3,11 @@
 
 //! Anthropic Messages (also `count_tokens`, which has the same body): request, response and SSE stream.
 //!
-//! Signed scope: `thinking` blocks (text plus `signature`) are signed and never edited; `redacted_thinking` is
-//! opaque. `tool_use.input` is an object: each string inside it is a `tool_call` (history) or, at output, a
+//! Signed scope: `thinking` blocks (text plus `signature`) of an assistant turn or the response are signed and
+//! never edited; a `thinking` block in any other turn is screened as that turn's text. `redacted_thinking` is
+//! opaque. Legacy Text Completions `prompt` (new `user`) and `completion` (`assistant`) are read too. A complete
+//! body with none of the top-level keys read here fails (it would otherwise pass with nothing screened).
+//! `tool_use.input` is an object: each string inside it is a `tool_call` (history) or, at output, a
 //! `tool_call` stream. Base64 `text/*` documents are decoded and screened; a document by URL or file id is
 //! opaque. Citation `cited_text` is assistant text (GUARDRAILS §2); a block of a type not listed here has its
 //! text fields screened as its message's text.
@@ -12,8 +15,8 @@
 use std::borrow::Cow;
 
 use super::{
-    is_schema_desc, is_text_media, key, last_role, push_base64_single, push_single, role_at,
-    set_index, sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner,
+    is_schema_desc, is_text_media, is_top_key, key, last_role, push_base64_single, push_single,
+    role_at, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner,
     ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
@@ -109,7 +112,19 @@ struct Body<'b> {
     cur: Option<Block>,
     plain: Vec<(Option<u32>, SpanKind, JStr)>,
     tool_desc: Vec<JStr>,
+    /// Legacy Text Completions: request `prompt`, response `completion`.
+    legacy: Vec<JStr>,
+    /// A top-level key this adapter reads was seen.
+    known: bool,
 }
+
+/// Top-level request keys this adapter reads: Messages `messages` and `system`, legacy Text Completions
+/// `prompt`.
+const REQ_KEYS: &[&[u8]] = &[b"messages", b"system", b"prompt"];
+
+/// Top-level keys of a whole response: a message's `content`, a legacy `completion`, a `count_tokens`
+/// `input_tokens`, and an `error` body.
+const RESP_KEYS: &[&[u8]] = &[b"content", b"completion", b"input_tokens", b"error"];
 
 impl Body<'_> {
     /// The block a path is inside: request `messages[i].content[j]`; response `content[j]`. (`system[j]` text
@@ -126,10 +141,20 @@ impl Body<'_> {
             None
         }
     }
+
+    fn note_top(&mut self, p: &[PathSeg<'_>]) {
+        let keys = if self.request { REQ_KEYS } else { RESP_KEYS };
+        self.known |= is_top_key(p, keys);
+    }
 }
 
 impl<'a> Visitor<'a> for Body<'a> {
+    fn scalar(&mut self, p: &[PathSeg<'a>], _raw: &'a [u8]) {
+        self.note_top(p);
+    }
+
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.note_top(p);
         // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
         // ones that count. (The earlier array's strings are still screened.)
         if self.request && !is_obj && path_is(p, &["messages"]) {
@@ -153,6 +178,13 @@ impl<'a> Visitor<'a> for Body<'a> {
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         use PathSeg::{Index, Key};
+        self.note_top(p);
+        // Legacy Text Completions: request `prompt`, response `completion`.
+        let legacy = if self.request { "prompt" } else { "completion" };
+        if path_is(p, &[legacy]) {
+            self.legacy.push(s);
+            return;
+        }
         if let Some(d) = self.block_depth(p) {
             let rest = &p[d..];
             let Some(b) = self.cur.as_mut() else { return };
@@ -226,11 +258,14 @@ fn push_data(out: &mut Parsed, buf: &[u8], b: &Block, s: JStr, kind: SpanKind, n
 }
 
 /// A block whose `type` was never seen (a window cut before it, or keys written in another order, such as
-/// sorted): screen its strings as `kind` rather than drop them. Signed thinking stays signed.
+/// sorted): screen its strings as `kind` rather than drop them. The model's own thinking (an assistant block)
+/// stays signed; thinking text in any other block is screened as `kind`.
 fn push_untyped(out: &mut Parsed, buf: &[u8], b: &Block, kind: SpanKind, new: bool) {
     for &(f, s) in &b.texts {
         match f {
-            Field::Thinking => push_single(out, buf, s, SpanKind::Reasoning, new, true),
+            Field::Thinking if kind == SpanKind::Assistant => {
+                push_single(out, buf, s, SpanKind::Reasoning, new, true)
+            }
             Field::Data => push_data(out, buf, b, s, kind, new),
             _ => push_single(out, buf, s, kind, new, false),
         }
@@ -285,9 +320,13 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         cur: None,
         plain: Vec::new(),
         tool_desc: Vec::new(),
+        legacy: Vec::new(),
+        known: false,
     };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("anthropic body"))? {
         out.truncated = true;
+    } else if !v.known {
+        return Err(ParseError::Malformed("anthropic: unknown body"));
     }
     // A body cut off at the end of the window leaves its last block open: screen what it has.
     if let Some(b) = v.cur.take() {
@@ -334,9 +373,17 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                 }
             }
             b"thinking" => {
+                // The model's own thinking (an assistant turn, or the response) is signed reasoning. A thinking
+                // block in a caller's turn is screened as that turn's text: it would otherwise leave screening.
+                let kind = role(b.msg);
                 for &(f, s) in &b.texts {
-                    if f == Field::Thinking {
+                    if f != Field::Thinking {
+                        continue;
+                    }
+                    if kind == SpanKind::Assistant {
                         push_single(out, buf, s, SpanKind::Reasoning, new, true);
+                    } else {
+                        push_single(out, buf, s, kind, new, false);
                     }
                 }
             }
@@ -389,6 +436,15 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     }
     for &s in &v.tool_desc {
         push_single(out, buf, s, SpanKind::ToolDescription, true, false);
+    }
+    // Legacy Text Completions: the request's prompt is new user text, the response's completion the reply.
+    let legacy_kind = if request {
+        SpanKind::User
+    } else {
+        SpanKind::Assistant
+    };
+    for &s in &v.legacy {
+        push_single(out, buf, s, legacy_kind, true, false);
     }
     Ok(())
 }

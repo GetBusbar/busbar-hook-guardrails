@@ -39,8 +39,8 @@
 use std::collections::HashMap;
 
 use super::{
-    is_schema_desc, key, push_base64_single, push_single, set_index, sse_events, tag_msg, value,
-    walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    is_schema_desc, is_top_key, key, push_base64_single, push_single, set_index, sse_events,
+    tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -75,6 +75,13 @@ enum Mode {
     /// One SSE event: an item at `item`, or at `response.output[i]`.
     Event,
 }
+
+/// Top-level request keys this adapter reads: `input`, `instructions` and a stored `prompt`.
+const REQ_KEYS: &[&[u8]] = &[b"input", b"instructions", b"prompt"];
+
+/// Top-level keys of a whole response: a response's `output`, an `error` body, an input token count
+/// (`input_tokens`) and a deletion (`deleted`).
+const RESP_KEYS: &[&[u8]] = &[b"output", b"error", b"input_tokens", b"deleted"];
 
 /// A string inside an item, held until the item's `type` and `role` are known.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,6 +165,8 @@ struct Walker<'b> {
     /// A stream index that is not a whole `u32` (or `null`): keying it as 0 would join it with the real stream 0,
     /// so the event fails instead.
     bad_index: bool,
+    /// A top-level key this adapter reads was seen (request and response bodies).
+    known: bool,
 }
 
 impl<'b> Walker<'b> {
@@ -179,7 +188,18 @@ impl<'b> Walker<'b> {
             summary_index: 0,
             command_index: 0,
             bad_index: false,
+            known: false,
         }
+    }
+
+    /// Note a top-level key this adapter reads.
+    fn note_top(&mut self, p: &[PathSeg<'_>]) {
+        let keys = match self.mode {
+            Mode::Request => REQ_KEYS,
+            Mode::Response => RESP_KEYS,
+            Mode::Event => return,
+        };
+        self.known |= is_top_key(p, keys);
     }
 
     /// The path length of the item object a path is inside, if any.
@@ -237,6 +257,7 @@ fn is_part(rest: &[PathSeg<'_>]) -> bool {
 
 impl<'a> Visitor<'a> for Walker<'_> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.note_top(p);
         if !is_obj {
             return;
         }
@@ -278,6 +299,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        self.note_top(p);
         let buf = self.buf;
         if self.mode == Mode::Event && is_stream_index(p) {
             // A string index is not a stream index either.
@@ -437,6 +459,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        self.note_top(p);
         match self.mode {
             Mode::Request => {
                 if path_is(p, &["top_logprobs"]) && raw != b"null" && raw != b"0" {
@@ -570,6 +593,8 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walker::new(buf, Mode::Request);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))? {
         out.truncated = true;
+    } else if !w.known {
+        return Err(ParseError::Malformed("openai_responses: unknown body"));
     }
     w.finish_item();
     let last_out = w
@@ -603,6 +628,8 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut w = Walker::new(buf, Mode::Response);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))? {
         out.truncated = true;
+    } else if !w.known {
+        return Err(ParseError::Malformed("openai_responses: unknown body"));
     }
     w.finish_item();
     for it in &w.items {

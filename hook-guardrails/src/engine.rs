@@ -359,6 +359,17 @@ impl Guardrails {
         {
             return Decision::Reject(RejectReason::Logprobs);
         }
+        // Logprob token strings repeat the reply token by token. They are screened one token at a time (or, for
+        // Gemini and Cohere, not at all) and never edited, so a value a guardrail masks or strips in the reply
+        // would still go out, joinable, in them (GUARDRAILS §11a O18). An output gate where any variant masks
+        // or strips refuses a response carrying logprobs before scanning.
+        if gate
+            && dir == Direction::Output
+            && (parsed.has_logprobs || parsed.streams.iter().any(|st| st.tap_only))
+            && masks_or_strips(c)
+        {
+            return Decision::Reject(RejectReason::Logprobs);
+        }
         for _ in 0..parsed.opaque_parts {
             count(counts, Metric::Unscreened(Unscreened::Binary), None);
         }
@@ -748,6 +759,18 @@ struct Group {
     start: usize,
     end: usize,
     members: Vec<Finding>,
+}
+
+/// Whether any enforce-mode variant masks or strips for some kind.
+fn masks_or_strips(c: &Compiled) -> bool {
+    for v in &c.variants {
+        for &(mode, act) in &v.resolved.per_kind {
+            if mode == Mode::Enforce && matches!(act, Action::Mask | Action::Strip) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn degraded_blocks_enforcing(c: &Compiled, dir: Direction, fallback_kind: SpanKind) -> bool {

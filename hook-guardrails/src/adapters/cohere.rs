@@ -22,14 +22,25 @@
 //! `delta.message.tool_calls.function.arguments`, joined per index and closed by `tool-call-end`;
 //! `citation-start` carries a whole `delta.message.citations.text`; `message-end` closes everything.
 //!
+//! Chat v1 (`/v1/chat`): request `message` is new `user` text, `preamble` is `system`, `chat_history[]`
+//! `message` follows its `role` (`USER`, `CHATBOT`, `SYSTEM`, `TOOL`; new after the last `CHATBOT` turn), tool
+//! result `outputs` are `tool_result` and history tool call `parameters` are `tool_call`; `documents[]` fields
+//! are `tool_result`. Response `text`, `citations[].text` and `CHATBOT` history are `assistant`, other
+//! `chat_history[]` turns follow their role, `tool_calls[].parameters` are `tool_call`. Embed `texts[]` and
+//! Rerank `query` are new `user` text. A complete body or stream event with none of the top-level keys read
+//! here fails (it would otherwise pass with nothing screened).
+//!
+//! Thinking parts are `reasoning` on assistant turns only; on another turn they are that turn's text.
+//!
 //! Cohere has no signed scope: nothing is signed. Response `logprobs` token strings are not screened
 //! (GUARDRAILS §2: a request asking for them is refused when an enforcing windowed output gate exists).
 
 use std::borrow::Cow;
 
 use super::{
-    is_schema_desc, key, last_at_by, last_role, push_single, set_index, sse_events, tag_msg, value,
-    walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    is_schema_desc, is_top_key, key, last_at_by, last_key, last_role, push_single, set_index,
+    sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError,
+    Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -60,7 +71,29 @@ enum Which {
     Content,
     Reasoning,
     ToolArgs,
+    ToolResult,
 }
+
+/// Top-level request keys this adapter reads: Chat v2 `messages`; Chat v1 `message`, `preamble` and
+/// `chat_history`; Embed `texts`; Rerank `query`.
+const REQ_KEYS: &[&[u8]] = &[
+    b"messages",
+    b"message",
+    b"preamble",
+    b"chat_history",
+    b"texts",
+    b"query",
+];
+
+/// Top-level keys of a whole response: Chat v2 `message` (also an error body's), Chat v1 `text` and
+/// `chat_history`, Embed `embeddings`, Rerank `results`.
+const RESP_KEYS: &[&[u8]] = &[
+    b"message",
+    b"text",
+    b"chat_history",
+    b"embeddings",
+    b"results",
+];
 
 struct Req<'b> {
     buf: &'b [u8],
@@ -70,12 +103,20 @@ struct Req<'b> {
     roles: Vec<(u32, Cow<'b, [u8]>)>,
     documents: Vec<JStr>,
     tool_desc: Vec<JStr>,
+    /// Chat v1 `message` / `preamble` / `tool_results`, Embed `texts`, Rerank `query`: `(kind, string)`.
+    plain: Vec<(SpanKind, JStr)>,
+    /// Chat v1 `chat_history[]`: `(turn index, role)` and `(turn index, which, string)`.
+    v1_roles: Vec<(u32, Cow<'b, [u8]>)>,
+    history: Vec<(u32, Which, JStr)>,
     logprobs: bool,
     opaque: u32,
+    /// A top-level key this adapter reads was seen.
+    known: bool,
 }
 
 impl<'a> Visitor<'a> for Req<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.known |= is_top_key(p, REQ_KEYS);
         // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
         // ones that count. (The earlier array's strings are still screened.)
         if !is_obj && path_is(p, &["messages"]) {
@@ -84,12 +125,50 @@ impl<'a> Visitor<'a> for Req<'a> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        self.known |= is_top_key(p, REQ_KEYS);
         match p.first() {
             Some(PathSeg::Key(b"messages")) => {}
             Some(PathSeg::Key(b"documents")) => {
-                // `documents[i]` as a string, or any string inside `documents[i].data`.
-                if path_is(p, &["documents", "*"]) || path_starts(p, &["documents", "*", "data"]) {
+                // `documents[i]` as a string, any string inside `documents[i].data`, or (Chat v1) any field of
+                // `documents[i]` but its `id`.
+                if path_is(p, &["documents", "*"])
+                    || path_starts(p, &["documents", "*", "data"])
+                    || (p.len() == 3 && last_key(p).is_some_and(|k| k != b"id"))
+                {
                     self.documents.push(s);
+                }
+                return;
+            }
+            Some(PathSeg::Key(b"message" | b"texts" | b"query")) => {
+                // Chat v1 `message`, Embed `texts[]`, Rerank `query`: this call's text.
+                if path_is(p, &["message"]) || path_is(p, &["texts", "*"]) || path_is(p, &["query"])
+                {
+                    self.plain.push((SpanKind::User, s));
+                }
+                return;
+            }
+            Some(PathSeg::Key(b"preamble")) => {
+                if path_is(p, &["preamble"]) {
+                    self.plain.push((SpanKind::System, s));
+                }
+                return;
+            }
+            Some(PathSeg::Key(b"tool_results")) => {
+                if path_starts(p, &["tool_results", "*", "outputs"]) {
+                    self.plain.push((SpanKind::ToolResult, s));
+                }
+                return;
+            }
+            Some(PathSeg::Key(b"chat_history")) => {
+                let Some(i) = index_at(p, 1) else { return };
+                if path_is(p, &["chat_history", "*", "role"]) {
+                    self.v1_roles.push((i, value(self.buf, s)));
+                } else if path_is(p, &["chat_history", "*", "message"]) {
+                    self.history.push((i, Which::Content, s));
+                } else if path_starts(p, &["chat_history", "*", "tool_results", "*", "outputs"]) {
+                    self.history.push((i, Which::ToolResult, s));
+                } else if path_starts(p, &["chat_history", "*", "tool_calls", "*", "parameters"]) {
+                    self.history.push((i, Which::ToolArgs, s));
                 }
                 return;
             }
@@ -131,6 +210,7 @@ impl<'a> Visitor<'a> for Req<'a> {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        self.known |= is_top_key(p, REQ_KEYS);
         if path_is(p, &["logprobs"]) && raw == b"true" {
             self.logprobs = true;
         }
@@ -143,6 +223,19 @@ fn role_kind(role: &[u8]) -> SpanKind {
         b"assistant" => SpanKind::Assistant,
         b"tool" => SpanKind::ToolResult,
         _ => SpanKind::User,
+    }
+}
+
+/// A Chat v1 `chat_history[]` role (`USER`, `CHATBOT`, `SYSTEM`, `TOOL`; any case).
+fn v1_role_kind(role: &[u8]) -> SpanKind {
+    if role.eq_ignore_ascii_case(b"chatbot") {
+        SpanKind::Assistant
+    } else if role.eq_ignore_ascii_case(b"system") {
+        SpanKind::System
+    } else if role.eq_ignore_ascii_case(b"tool") {
+        SpanKind::ToolResult
+    } else {
+        SpanKind::User
     }
 }
 
@@ -161,11 +254,17 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         roles: Vec::new(),
         documents: Vec::new(),
         tool_desc: Vec::new(),
+        plain: Vec::new(),
+        v1_roles: Vec::new(),
+        history: Vec::new(),
         logprobs: false,
         opaque: 0,
+        known: false,
     };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere request"))? {
         out.truncated = true;
+    } else if !v.known {
+        return Err(ParseError::Malformed("cohere: unknown request"));
     }
     // A binary search per string, not a scan: the lookup stays O(log n) however many messages there are.
     // The sort is stable, so a message's last `role` copy is still its last entry.
@@ -175,14 +274,34 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     for &(i, which, s) in &v.pending {
         let kind = match which {
             Which::Content => role_kind(role_of(&v.roles, i)),
-            Which::Reasoning => SpanKind::Reasoning,
+            // Thinking is the model's own only on an assistant turn: on any other turn it is that turn's text.
+            Which::Reasoning => match role_kind(role_of(&v.roles, i)) {
+                SpanKind::Assistant => SpanKind::Reasoning,
+                role => role,
+            },
             Which::ToolArgs => SpanKind::ToolCall,
+            Which::ToolResult => SpanKind::ToolResult,
         };
         // The caller's system prompt is history wherever it sits (GUARDRAILS §11a O12).
         let new = kind != SpanKind::System && last_assistant.is_none_or(|a| i > a);
         let from = out.streams.len();
         push_single(out, buf, s, kind, new, false);
         tag_msg(out, from, Some(i));
+    }
+    // Chat v1: the history turns after the last `CHATBOT` turn are new, as in v2.
+    v.v1_roles.sort_by_key(|&(m, _)| m);
+    let last_chatbot = last_role(&v.v1_roles, |r| r.eq_ignore_ascii_case(b"chatbot"));
+    for &(i, which, s) in &v.history {
+        let kind = match which {
+            Which::Content | Which::Reasoning => v1_role_kind(role_of(&v.v1_roles, i)),
+            Which::ToolArgs => SpanKind::ToolCall,
+            Which::ToolResult => SpanKind::ToolResult,
+        };
+        let new = kind != SpanKind::System && last_chatbot.is_none_or(|a| i > a);
+        push_single(out, buf, s, kind, new, false);
+    }
+    for &(kind, s) in &v.plain {
+        push_single(out, buf, s, kind, kind != SpanKind::System, false);
     }
     // Top-level documents are grounding supplied with this request: new tool results.
     for &s in &v.documents {
@@ -198,26 +317,51 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 struct Resp {
     found: Vec<(SpanKind, JStr)>,
+    /// Chat v1 `chat_history[]`: `(turn index, role)` and `(turn index, message)`.
+    v1_roles: Vec<(u32, JStr)>,
+    history: Vec<(u32, JStr)>,
     has_logprobs: bool,
+    /// A top-level key this adapter reads was seen.
+    known: bool,
 }
 
 impl<'a> Visitor<'a> for Resp {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.known |= is_top_key(p, RESP_KEYS);
         if is_obj && path_is(p, &["logprobs", "*"]) {
             self.has_logprobs = true;
         }
     }
 
+    fn scalar(&mut self, p: &[PathSeg<'a>], _raw: &'a [u8]) {
+        self.known |= is_top_key(p, RESP_KEYS);
+    }
+
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        self.known |= is_top_key(p, RESP_KEYS);
+        if let Some(i) = index_at(p, 1).filter(|_| p.len() == 3) {
+            if path_is(p, &["chat_history", "*", "role"]) {
+                self.v1_roles.push((i, s));
+                return;
+            }
+            if path_is(p, &["chat_history", "*", "message"]) {
+                self.history.push((i, s));
+                return;
+            }
+        }
         let kind = if path_is(p, &["message", "content"])
             || path_is(p, &["message", "content", "*", "text"])
             || path_is(p, &["message", "tool_plan"])
             || path_is(p, &["message", "citations", "*", "text"])
+            || path_is(p, &["text"])
+            || path_is(p, &["citations", "*", "text"])
         {
             SpanKind::Assistant
         } else if path_is(p, &["message", "content", "*", "thinking"]) {
             SpanKind::Reasoning
-        } else if path_is(p, &["message", "tool_calls", "*", "function", "arguments"]) {
+        } else if path_is(p, &["message", "tool_calls", "*", "function", "arguments"])
+            || path_starts(p, &["tool_calls", "*", "parameters"])
+        {
             SpanKind::ToolCall
         } else {
             return;
@@ -229,12 +373,27 @@ impl<'a> Visitor<'a> for Resp {
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp {
         found: Vec::new(),
+        v1_roles: Vec::new(),
+        history: Vec::new(),
         has_logprobs: false,
+        known: false,
     };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("cohere response"))? {
         out.truncated = true;
+    } else if !v.known {
+        return Err(ParseError::Malformed("cohere: unknown response"));
     }
     for &(kind, s) in &v.found {
+        push_single(out, buf, s, kind, true, false);
+    }
+    // Chat v1 `chat_history[]` (the conversation including this reply): each turn by its role.
+    let mut roles: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(v.v1_roles.len());
+    for &(i, s) in &v.v1_roles {
+        roles.push((i, value(buf, s)));
+    }
+    roles.sort_by_key(|&(m, _)| m);
+    for &(i, s) in &v.history {
+        let kind = v1_role_kind(role_of(&roles, i));
         push_single(out, buf, s, kind, true, false);
     }
     out.has_logprobs |= v.has_logprobs;
@@ -355,9 +514,16 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             has_logprobs: false,
         };
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
-        // read as far as it goes; a malformed one can't be screened, so the body fails.
-        if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index {
+        // read as far as it goes; a malformed one can't be screened, so the body fails, and so does a complete
+        // one that names no event type (a shape this adapter doesn't read).
+        let Ok(truncated) = walk_sse_event_raw(buf, &ev, &mut v) else {
             return Err(ParseError::Malformed("cohere stream event"));
+        };
+        if v.bad_index || (!truncated && v.ty.is_none() && ev.event.is_none()) {
+            return Err(ParseError::Malformed("cohere stream event"));
+        }
+        if truncated {
+            out.truncated = true;
         }
         out.has_logprobs |= v.has_logprobs;
         let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
