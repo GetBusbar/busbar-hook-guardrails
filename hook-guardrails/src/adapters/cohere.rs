@@ -141,9 +141,7 @@ impl<'a> Visitor<'a> for Req<'a> {
             }
             Some(PathSeg::Key(b"message" | b"texts" | b"query")) => {
                 // Chat v1 `message`, Embed `texts[]`, Rerank `query`: this call's text.
-                if path_is(p, &["message"])
-                    || path_is(p, &["texts", "*"])
-                    || path_is(p, &["query"])
+                if path_is(p, &["message"]) || path_is(p, &["texts", "*"]) || path_is(p, &["query"])
                 {
                     self.plain.push((SpanKind::User, s));
                 }
