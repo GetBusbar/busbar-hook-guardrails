@@ -45,15 +45,19 @@ const DATA_KEYS: &[&str] = &[
 /// Open the module. Optional param: `allow_hosts`, an array of host names.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let g = cx.guardrail;
-    let allow =
-        super::parse_allow_hosts(g, cx.params, "a bare host name such as example.com", |s| {
+    let allow = crate::modules::parse_allow_hosts(
+        g,
+        cx.params,
+        "a bare host name such as example.com",
+        |s| {
             let h = s.trim_start_matches("*.").trim_end_matches('.');
             let ok = !h.is_empty()
                 && h.len() <= 253
                 && h.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
             ok.then(|| h.to_ascii_lowercase())
-        })?;
+        },
+    )?;
     if allow.len() > MAX_ALLOW {
         return Err(format!(
             "{g}: params.allow_hosts has {} entries, at most {MAX_ALLOW}",

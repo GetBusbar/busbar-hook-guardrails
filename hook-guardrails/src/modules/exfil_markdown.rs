@@ -51,7 +51,7 @@ struct Instance {
 /// The `allow_hosts` param, each entry IDNA-normalised (lowercase punycode, no trailing dot) the way the `url`
 /// crate spells the host it is compared with.
 fn parse_allow(g: &str, params: &serde_json::Value) -> Result<Vec<String>, String> {
-    super::parse_allow_hosts(g, params, "a bare host name", |s| {
+    crate::modules::parse_allow_hosts(g, params, "a bare host name", |s| {
         let h = s.trim_start_matches("*.").trim_end_matches('.');
         if h.is_empty()
             || h.bytes().any(|b| {

@@ -61,7 +61,7 @@ struct Ssrf {
 
 /// Open the module, validating `params`.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
-    let hosts = super::parse_allow_hosts(
+    let hosts = crate::modules::parse_allow_hosts(
         cx.guardrail,
         cx.params,
         "a host name or IP address",
