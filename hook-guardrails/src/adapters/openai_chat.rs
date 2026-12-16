@@ -7,8 +7,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    is_schema_desc, key, last_role, push_json, push_single, role_of, set_index, sse_events,
-    tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError, Parsed,
+    is_schema_desc, is_top_key, key, last_role, push_json, push_single, role_of, set_index,
+    sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError,
+    Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -34,6 +35,17 @@ impl Adapter for OpenAiChat {
     }
 }
 
+/// Top-level request keys this adapter reads: Chat Completions `messages`, legacy Completions `prompt`,
+/// Embeddings and Moderations `input`.
+const REQ_KEYS: &[&[u8]] = &[b"messages", b"prompt", b"input"];
+
+/// Top-level keys of a whole response: `choices` (Chat Completions, legacy Completions), `data` (Embeddings),
+/// `results` (Moderations), `text` (audio transcription) and an `error` body.
+const RESP_KEYS: &[&[u8]] = &[b"choices", b"data", b"results", b"text", b"error"];
+
+/// Top-level keys of a stream event: `choices`, a usage-only chunk, or an `error`.
+const EVENT_KEYS: &[&[u8]] = &[b"choices", b"usage", b"error"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     Content,
@@ -50,12 +62,17 @@ struct Req<'b> {
     tool_desc: Vec<JStr>,
     /// Predicted Outputs (`prediction.content`, a string or text parts): free text sent to the provider.
     prediction: Vec<JStr>,
+    /// Legacy Completions `prompt` / `suffix` and Embeddings / Moderations `input`: new user text.
+    input: Vec<JStr>,
     logprobs: bool,
     opaque: u32,
+    /// A top-level key this adapter reads was seen.
+    known: bool,
 }
 
 impl<'a> Visitor<'a> for Req<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.known |= is_top_key(p, REQ_KEYS);
         // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
         // ones that count. (The earlier array's strings are still screened.)
         if !is_obj && path_is(p, &["messages"]) {
@@ -64,6 +81,7 @@ impl<'a> Visitor<'a> for Req<'a> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        self.known |= is_top_key(p, REQ_KEYS);
         // A tool's description, the legacy `functions[]` one, and every `description` inside its parameter
         // schema: the model reads all of them as instructions.
         if path_is(p, &["tools", "*", "function", "description"])
@@ -79,6 +97,25 @@ impl<'a> Visitor<'a> for Req<'a> {
             || path_is(p, &["prediction", "content", "*", "text"])
         {
             self.prediction.push(s);
+            return;
+        }
+        // Legacy Completions `prompt` (a string or a list of strings) and `suffix`; Embeddings and Moderations
+        // `input` (a string, a list of strings, or Moderations `{type: text, text}` parts).
+        if path_is(p, &["prompt"])
+            || path_is(p, &["prompt", "*"])
+            || path_is(p, &["suffix"])
+            || path_is(p, &["input"])
+            || path_is(p, &["input", "*"])
+            || path_is(p, &["input", "*", "text"])
+        {
+            self.input.push(s);
+            return;
+        }
+        if path_is(p, &["input", "*", "type"]) {
+            // A Moderations part that is not text (`image_url`) is unscreened: count it.
+            if &value(self.buf, s)[..] != b"text" {
+                self.opaque += 1;
+            }
             return;
         }
         let Some(i) = index_at(p, 1) else {
@@ -117,6 +154,7 @@ impl<'a> Visitor<'a> for Req<'a> {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        self.known |= is_top_key(p, REQ_KEYS);
         if (path_is(p, &["logprobs"]) && raw == b"true")
             || (path_is(p, &["top_logprobs"]) && raw != b"null" && raw != b"0")
         {
@@ -141,17 +179,24 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         roles: Vec::new(),
         tool_desc: Vec::new(),
         prediction: Vec::new(),
+        input: Vec::new(),
         logprobs: false,
         opaque: 0,
+        known: false,
     };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat request"))? {
         out.truncated = true;
+    } else if !v.known {
+        return Err(ParseError::Malformed("openai_chat: unknown request"));
     }
     let last_assistant = last_role(&v.roles, |r| r == b"assistant");
     for &(i, which, s) in &v.pending {
+        let role = role_kind(role_of(&v.roles, i));
         let kind = match which {
-            Which::Content => role_kind(role_of(&v.roles, i)),
-            Which::Reasoning => SpanKind::Reasoning,
+            Which::Content => role,
+            // Reasoning is the model's own only on an assistant turn: on any other turn it is that turn's text.
+            Which::Reasoning if role == SpanKind::Assistant => SpanKind::Reasoning,
+            Which::Reasoning => role,
             Which::ToolArgs => SpanKind::ToolCall,
         };
         // The caller's system/developer prompt is history wherever it sits (GUARDRAILS §11a O12), as in the
@@ -167,6 +212,9 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     for &s in &v.prediction {
         push_single(out, buf, s, SpanKind::User, true, false);
     }
+    for &s in &v.input {
+        push_single(out, buf, s, SpanKind::User, true, false);
+    }
     out.wants_logprobs |= v.logprobs;
     out.opaque_parts += v.opaque;
     Ok(())
@@ -174,6 +222,10 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 fn is_logprob_token(p: &[PathSeg<'_>]) -> bool {
     use PathSeg::Key;
+    // Legacy Completions: `choices[].logprobs.tokens[]`.
+    if path_is(p, &["choices", "*", "logprobs", "tokens", "*"]) {
+        return true;
+    }
     matches!(
         p,
         [
@@ -258,6 +310,8 @@ struct Resp {
     opaque: u32,
     /// Non-empty `choices[].logprobs.(content|refusal)` entry seen on this response.
     has_logprobs: bool,
+    /// A top-level key this adapter reads was seen.
+    known: bool,
 }
 
 impl Resp {
@@ -284,6 +338,7 @@ impl Resp {
 
 impl<'a> Visitor<'a> for Resp {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.known |= is_top_key(p, RESP_KEYS);
         self.clear_empty_content(p);
         if is_obj
             && (path_is(p, &["choices", "*", "logprobs", "content", "*"])
@@ -310,14 +365,26 @@ impl<'a> Visitor<'a> for Resp {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], _raw: &'a [u8]) {
+        self.known |= is_top_key(p, RESP_KEYS);
         self.clear_empty_content(p);
         self.note_content(p);
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        self.known |= is_top_key(p, RESP_KEYS);
         self.clear_empty_content(p);
         if is_logprob_token(p) {
             self.found.push(RespItem::LogprobToken(s));
+            return;
+        }
+        if path_is(p, &["choices", "*", "text"]) {
+            // Legacy Completions: the choice's text.
+            self.found.push(RespItem::Other(SpanKind::Assistant, s));
+            return;
+        }
+        if path_is(p, &["text"]) {
+            // Audio transcription or translation (`response_format: json`).
+            self.found.push(RespItem::Other(SpanKind::Transcript, s));
             return;
         }
         let [PathSeg::Key(b"choices"), _, PathSeg::Key(b"message"), rest @ ..] = p else {
@@ -372,9 +439,12 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         duplicate_content: false,
         opaque: 0,
         has_logprobs: false,
+        known: false,
     };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat response"))? {
         out.truncated = true;
+    } else if !v.known {
+        return Err(ParseError::Malformed("openai_chat: unknown response"));
     }
     if v.duplicate_content {
         return Err(ParseError::Malformed("openai_chat duplicate content"));
@@ -443,6 +513,8 @@ struct Ev<'j> {
     tool_pending: Vec<JStr>,
     /// Logprob token strings on this choice (read-only tap spans).
     logprob_tokens: Vec<JStr>,
+    /// A top-level key this adapter reads was seen in this event.
+    known: bool,
 }
 
 impl Ev<'_> {
@@ -490,6 +562,7 @@ impl Ev<'_> {
 
 impl<'a> Visitor<'a> for Ev<'_> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        self.known |= is_top_key(p, EVENT_KEYS);
         if is_obj
             && (path_is(p, &["choices", "*", "logprobs", "content", "*"])
                 || path_is(p, &["choices", "*", "logprobs", "refusal", "*"]))
@@ -530,6 +603,7 @@ impl<'a> Visitor<'a> for Ev<'_> {
     }
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
+        self.known |= is_top_key(p, EVENT_KEYS);
         if path_is(p, &["choices", "*", "delta", "content"]) {
             if self.seen_delta_content {
                 self.duplicate_content = true;
@@ -546,6 +620,7 @@ impl<'a> Visitor<'a> for Ev<'_> {
     }
 
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
+        self.known |= is_top_key(p, EVENT_KEYS);
         if is_logprob_token(p) {
             self.logprob_tokens.push(s);
             return;
@@ -559,6 +634,11 @@ impl<'a> Visitor<'a> for Ev<'_> {
         {
             // A string index is not a stream index either.
             self.bad_index = true;
+            return;
+        }
+        if path_is(p, &["choices", "*", "text"]) {
+            // Legacy Completions: the choice's text delta.
+            self.pending.push((K_CONTENT, 0, s));
             return;
         }
         let [PathSeg::Key(b"choices"), _, PathSeg::Key(b"delta"), rest @ ..] = p else {
@@ -622,13 +702,16 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             pending: Vec::new(),
             tool_pending: Vec::new(),
             logprob_tokens: Vec::new(),
+            known: false,
         };
         // Walk within the full buffer so offsets are absolute. An event that is not JSON (or carries several
         // `data:` lines, or a second document after the first) can't be screened: fail rather than pass it.
         let Ok(truncated) = walk_sse_event_raw(buf, &ev, &mut v) else {
             return Err(ParseError::Malformed("openai_chat stream event"));
         };
-        if v.bad_index || v.duplicate_content {
+        // A complete event with none of the keys a chunk carries is a shape this adapter doesn't read: fail it
+        // rather than pass its text unscreened.
+        if v.bad_index || v.duplicate_content || (!truncated && !v.known) {
             return Err(ParseError::Malformed("openai_chat stream event"));
         }
         if truncated {

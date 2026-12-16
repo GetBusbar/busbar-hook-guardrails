@@ -473,7 +473,12 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     for &(m, cat, s) in &v.items {
         let (kind, new, signed) = match cat {
             Cat::Text => (role(m), is_new(m), false),
-            Cat::Reasoning => (SpanKind::Reasoning, is_new(m), true),
+            // The model's own reasoning (an assistant turn, or the response) is signed; in a caller's turn it
+            // is that turn's text, which it would otherwise take out of screening.
+            Cat::Reasoning if role(m) == SpanKind::Assistant => {
+                (SpanKind::Reasoning, is_new(m), true)
+            }
+            Cat::Reasoning => (role(m), is_new(m), false),
             Cat::ToolCall => (SpanKind::ToolCall, is_new(m), false),
             Cat::ToolResult => (SpanKind::ToolResult, is_new(m), false),
             Cat::System => (SpanKind::System, false, false),

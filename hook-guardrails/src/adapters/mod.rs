@@ -465,6 +465,13 @@ pub(crate) fn set_index(raw: &[u8], dst: &mut u32, bad: &mut bool) -> bool {
     }
 }
 
+/// Whether `p` names one of `keys` at the top level of the document. An adapter that finds none of the keys it
+/// reads in a complete body fails it: a shape it doesn't know would otherwise parse into no streams and pass
+/// with nothing screened.
+pub(crate) fn is_top_key(p: &[PathSeg<'_>], keys: &[&[u8]]) -> bool {
+    matches!(p, [PathSeg::Key(k)] if keys.contains(k))
+}
+
 /// The last path segment when it is an object key.
 pub(crate) fn last_key<'a>(p: &[PathSeg<'a>]) -> Option<&'a [u8]> {
     match p.last() {
