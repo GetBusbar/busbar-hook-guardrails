@@ -785,7 +785,7 @@ fn whole_call_modules_honour_the_deadline() {
     )
     .expect("open");
     let mut i = out_input(
-        br#"{"model":"m"}"#,
+        br#"{"model":"m","messages":[]}"#,
         Role::Gate,
         "openai_chat",
         "application/json",

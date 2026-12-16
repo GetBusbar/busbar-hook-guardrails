@@ -998,19 +998,16 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
         v.counts
     );
 
-    // Enforcing output gates screen logprob token streams (never silently skipping them), while
-    // structured full-reply schema validators still skip individual logprob token fragments.
+    // An output gate with a masking variant (`pii.payment-card` masks by default) refuses any response
+    // carrying logprobs before scanning: a masked value would still go out in the token strings. Structured
+    // full-reply schema validators (block only) still skip individual logprob token fragments.
     let gate_card =
         Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
     let v = gate_card.screen(
         &output_input(body, Role::Gate, "openai_chat", "application/json", true),
         &mut Scratch::default(),
     );
-    assert!(
-        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
-        "expected output gate to block payment card in logprob token, got {:?}",
-        v.decision
-    );
+    assert_eq!(v.decision, Decision::Reject(RejectReason::Logprobs));
     let v = gate_card.screen(
         &output_input(
             sse.as_bytes(),
@@ -1021,11 +1018,7 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
         ),
         &mut Scratch::default(),
     );
-    assert!(
-        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
-        "expected SSE output gate to block payment card in logprob token, got {:?}",
-        v.decision
-    );
+    assert_eq!(v.decision, Decision::Reject(RejectReason::Logprobs));
 
     // Under `refuse_logprobs: true`, output gates explicitly reject any response carrying logprobs.
     let gate_refuse = Guardrails::open(
