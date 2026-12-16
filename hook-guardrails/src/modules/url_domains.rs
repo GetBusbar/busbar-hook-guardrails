@@ -32,20 +32,8 @@ const MAX_ENTRY_BYTES: usize = 253;
 /// Longest host or bare-domain token normalised, in bytes.
 const MAX_HOST_BYTES: usize = 4096;
 
-#[cfg(test)]
-thread_local! {
-    /// Bytes walked or parsed by the scheme-URL pass, for the linear-work test.
-    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn count_work(n: usize) {
-    WORK.with(|w| w.set(w.get() + n));
-}
-
-#[cfg(not(test))]
-#[inline(always)]
-fn count_work(_n: usize) {}
+// Bytes walked or parsed by the scheme-URL pass, for the linear-work test.
+work_counter!(usize);
 
 /// TLDs accepted for bare domains (lowercase). Country codes that collide with common file extensions
 /// (`cc`, `md`, `ml`, `mm`, `pl`, `pm`, `ps`, `py`, `rs`, `sh`, `so`) and `zip`, `mov`, `name` are left out on
@@ -647,7 +635,7 @@ impl UrlDomains {
                         }
                         end = rest + i + c.len_utf8();
                     }
-                    count_work(end - rest);
+                    work(end - rest);
                     UrlRun {
                         end,
                         trimmed: [
@@ -676,7 +664,7 @@ impl UrlDomains {
             let auth_end =
                 memchr::memchr3(b'/', b'?', b'#', &b[auth..end]).map_or(end, |i| auth + i);
             // Content the parser refuses is not marked covered, so the bare-domain pass still sees its host.
-            count_work(auth_end - st);
+            work(auth_end - st);
             let Ok(u) = Url::parse(&s[st..auth_end]) else {
                 continue;
             };
