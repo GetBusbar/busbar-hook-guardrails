@@ -345,7 +345,7 @@ impl Instance {
 
         // ROT13: the blob is the phrase itself, so the whole text is rotated and matched.
         if text.iter().any(u8::is_ascii_alphabetic) {
-            if budget.spent() {
+            if budget.bytes == 0 {
                 budget.exhausted = true;
             } else {
                 let n = text.len().min(budget.bytes);

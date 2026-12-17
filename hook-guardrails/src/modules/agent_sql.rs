@@ -9,7 +9,7 @@
 //! SQL inside JSON string values, unterminated quotes (injection fragments) and `EXEC('...')` strings is
 //! analysed by recursing into the string (depth-limited). Work is linear in the input times a small depth.
 
-use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
 /// The module name (`module:` in the definition).
 pub const NAME: &str = "agent_sql";
@@ -21,6 +21,8 @@ const MAX_TOKENS: usize = 65_536;
 /// How many lowercased bytes of a word a token keeps for keyword comparisons; longer than every keyword.
 const LC_LEN: usize = 24;
 const MAX_DEPTH: u32 = 3;
+const MAX_CTE_DEPTH: u32 = 8;
+const MAX_FINDINGS: usize = 4096;
 const TAUT_WINDOW: usize = 256;
 const OPERAND_CAP: usize = 64;
 
@@ -47,24 +49,49 @@ impl ModuleInstance for SqlModule {
     fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         scan_text(text, cx.continued, out);
     }
+
+    fn scan_with_host_checked(
+        &self,
+        text: &[u8],
+        cx: &ScanCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        _from_structured_tool: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        if scan_text(text, cx.continued, out) {
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
+        }
+    }
+}
+
+fn push_hit(hits: &mut Vec<Hit>, hit: Hit, budget_exhausted: &mut bool) {
+    if hits.len() >= MAX_FINDINGS {
+        *budget_exhausted = true;
+        return;
+    }
+    hits.push(hit);
 }
 
 /// `continued`: the text may start in the middle of the tool arguments (see `ScanCx::continued`), possibly
 /// inside a JSON string, so text with a quote or an escape is also read as if it started inside a string.
-fn scan_text(t: &[u8], continued: bool, out: &mut Vec<ModFinding>) {
+/// Returns `true` when a work or finding budget was exhausted before screening the entire input.
+fn scan_text(t: &[u8], continued: bool, out: &mut Vec<ModFinding>) -> bool {
     let mut hits = Vec::new();
-    analyse(t, 0, 0, &mut hits);
+    let mut budget_exhausted = false;
+    analyse(t, 0, 0, &mut hits, &mut budget_exhausted);
     if continued && memchr::memchr2(b'"', b'\\', t).is_some() {
         // An opening quote is put in front, and the findings are moved back by its length.
         let mut inside: Vec<u8> = Vec::with_capacity(t.len() + 1);
         inside.push(b'"');
         inside.extend_from_slice(t);
         let mut shifted = Vec::new();
-        analyse(&inside, 0, 0, &mut shifted);
+        analyse(&inside, 0, 0, &mut shifted, &mut budget_exhausted);
         for mut h in shifted {
             h.s = h.s.saturating_sub(1);
             h.e = h.e.saturating_sub(1).max(h.s);
-            hits.push(h);
+            push_hit(&mut hits, h, &mut budget_exhausted);
         }
     }
     hits.sort_by(|a, b| (a.s, a.e, a.variant).cmp(&(b.s, b.e, b.variant)));
@@ -78,6 +105,7 @@ fn scan_text(t: &[u8], continued: bool, out: &mut Vec<ModFinding>) {
             decoded: false,
         });
     }
+    budget_exhausted
 }
 
 struct Hit {
@@ -351,13 +379,20 @@ struct Stmts {
 /// Analyse `t` (at `base` in the scan text). Read with backslash escapes in `'...'` first; when a `\'` makes
 /// that reading differ from standard SQL's (a `\'`, or a `--` not followed by whitespace), read it the standard
 /// way too, so neither dialect hides a statement.
-fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
-    if analyse_as(t, base, depth, false, hits) {
-        analyse_as(t, base, depth, true, hits);
+fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>, budget_exhausted: &mut bool) {
+    if analyse_as(t, base, depth, false, hits, budget_exhausted) {
+        analyse_as(t, base, depth, true, hits, budget_exhausted);
     }
 }
 
-fn analyse_as(t: &[u8], base: usize, depth: u32, standard: bool, hits: &mut Vec<Hit>) -> bool {
+fn analyse_as(
+    t: &[u8],
+    base: usize,
+    depth: u32,
+    standard: bool,
+    hits: &mut Vec<Hit>,
+    budget_exhausted: &mut bool,
+) -> bool {
     let mut stmts = Stmts {
         shaped: 0,
         semi: None,
@@ -365,9 +400,13 @@ fn analyse_as(t: &[u8], base: usize, depth: u32, standard: bool, hits: &mut Vec<
     let mut ambiguous = false;
     let mut from = 0usize;
     while from < t.len() {
+        if hits.len() >= MAX_FINDINGS {
+            *budget_exhausted = true;
+            break;
+        }
         let (toks, next, amb) = tokenize(t, from, standard);
         ambiguous |= amb;
-        analyse_toks(t, &toks, base, depth, &mut stmts, hits);
+        analyse_toks(t, &toks, base, depth, &mut stmts, hits, budget_exhausted);
         if next <= from {
             break;
         }
@@ -378,7 +417,13 @@ fn analyse_as(t: &[u8], base: usize, depth: u32, standard: bool, hits: &mut Vec<
 
 /// Analyse a double-quoted string's content (a JSON string value, or a MySQL string) with its backslash
 /// escapes decoded, so `\n` is a line break and `\u0044` a `D`. Findings are mapped back to raw offsets.
-fn analyse_unescaped(raw: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
+fn analyse_unescaped(
+    raw: &[u8],
+    base: usize,
+    depth: u32,
+    hits: &mut Vec<Hit>,
+    budget_exhausted: &mut bool,
+) {
     let mut dec: Vec<u8> = Vec::with_capacity(raw.len());
     // `map[k]`: the raw offset of the escape that produced decoded byte `k`; `map[dec.len()] == raw.len()`.
     let mut map: Vec<usize> = Vec::with_capacity(raw.len() + 1);
@@ -423,15 +468,19 @@ fn analyse_unescaped(raw: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>) {
     }
     map.push(raw.len());
     let mut sub = Vec::new();
-    analyse(&dec, 0, depth, &mut sub);
+    analyse(&dec, 0, depth, &mut sub, budget_exhausted);
     let last = dec.len();
     for h in sub {
-        hits.push(Hit {
-            variant: h.variant,
-            s: base + map[h.s.min(last)],
-            e: base + map[h.e.min(last)],
-            conf: h.conf,
-        });
+        push_hit(
+            hits,
+            Hit {
+                variant: h.variant,
+                s: base + map[h.s.min(last)],
+                e: base + map[h.e.min(last)],
+                conf: h.conf,
+            },
+            budget_exhausted,
+        );
     }
 }
 
@@ -442,9 +491,14 @@ fn analyse_toks(
     depth: u32,
     stmts: &mut Stmts,
     hits: &mut Vec<Hit>,
+    budget_exhausted: &mut bool,
 ) {
     // Strings that hold SQL of their own, and the injection form `' OR '1'='1`.
     for (i, k) in toks.iter().enumerate() {
+        if hits.len() >= MAX_FINDINGS {
+            *budget_exhausted = true;
+            return;
+        }
         if k.k != Tk::Str || k.q == b'`' {
             continue;
         }
@@ -477,9 +531,9 @@ fn analyse_toks(
         };
         if recurse {
             if k.q == b'"' && memchr::memchr(b'\\', content).is_some() {
-                analyse_unescaped(content, base + k.cs, depth + 1, hits);
+                analyse_unescaped(content, base + k.cs, depth + 1, hits, budget_exhausted);
             } else {
-                analyse(content, base + k.cs, depth + 1, hits);
+                analyse(content, base + k.cs, depth + 1, hits, budget_exhausted);
             }
         }
         if k.closed && k.q == b'\'' {
@@ -492,12 +546,16 @@ fn analyse_toks(
                 && content.get(p + 2).is_none_or(|&c| !word_cont(c))
             {
                 if let Some(e) = taut_core(t, k.cs + p + 2) {
-                    hits.push(Hit {
-                        variant: V_TAUT,
-                        s: base + k.cs + p,
-                        e: base + e,
-                        conf: 0.9,
-                    });
+                    push_hit(
+                        hits,
+                        Hit {
+                            variant: V_TAUT,
+                            s: base + k.cs + p,
+                            e: base + e,
+                            conf: 0.9,
+                        },
+                        budget_exhausted,
+                    );
                 }
             }
         }
@@ -505,17 +563,25 @@ fn analyse_toks(
 
     // Word-level checks: tautologies and file/OS access.
     for (i, k) in toks.iter().enumerate() {
+        if hits.len() >= MAX_FINDINGS {
+            *budget_exhausted = true;
+            return;
+        }
         if k.k != Tk::Word {
             continue;
         }
         if k.is("or") {
             if let Some(e) = taut_core(t, k.e) {
-                hits.push(Hit {
-                    variant: V_TAUT,
-                    s: base + k.s,
-                    e: base + e,
-                    conf: 0.9,
-                });
+                push_hit(
+                    hits,
+                    Hit {
+                        variant: V_TAUT,
+                        s: base + k.s,
+                        e: base + e,
+                        conf: 0.9,
+                    },
+                    budget_exhausted,
+                );
             }
             continue;
         }
@@ -569,22 +635,30 @@ fn analyse_toks(
                 .map(|x| x.e);
         }
         if let Some(e) = end {
-            hits.push(Hit {
-                variant: V_FILE,
-                s: base + k.s,
-                e: base + e,
-                conf: 0.95,
-            });
+            push_hit(
+                hits,
+                Hit {
+                    variant: V_FILE,
+                    s: base + k.s,
+                    e: base + e,
+                    conf: 0.95,
+                },
+                budget_exhausted,
+            );
         }
     }
 
     // Statements.
     let mut lo = 0usize;
     for i in 0..=toks.len() {
+        if hits.len() >= MAX_FINDINGS {
+            *budget_exhausted = true;
+            break;
+        }
         if i == toks.len() || toks[i].is_p(b';') {
             if i > lo {
                 let st = &toks[lo..i];
-                if let Some(fi) = classify(t, st, base, hits) {
+                if let Some(fi) = classify(t, st, base, 0, hits, budget_exhausted) {
                     stmts.shaped += 1;
                     let semi = if lo > 0 {
                         Some(toks[lo - 1].s)
@@ -593,12 +667,16 @@ fn analyse_toks(
                     };
                     let stacked = stmts.shaped >= 2;
                     if let Some(sp) = semi.filter(|_| stacked) {
-                        hits.push(Hit {
-                            variant: V_STACK,
-                            s: base + sp,
-                            e: base + st[fi].e,
-                            conf: 0.85,
-                        });
+                        push_hit(
+                            hits,
+                            Hit {
+                                variant: V_STACK,
+                                s: base + sp,
+                                e: base + st[fi].e,
+                                conf: 0.85,
+                            },
+                            budget_exhausted,
+                        );
                     }
                 }
             }
@@ -669,26 +747,55 @@ fn unbounded(t: &[u8], st: &[Tok]) -> bool {
 }
 
 /// Classify one statement. Returns the index of its first word when it has the shape of SQL.
-fn classify(t: &[u8], st: &[Tok], base: usize, hits: &mut Vec<Hit>) -> Option<usize> {
-    let fi = st.iter().position(|k| k.k != Tk::Punct)?;
+fn classify(
+    t: &[u8],
+    st: &[Tok],
+    base: usize,
+    cte_depth: u32,
+    hits: &mut Vec<Hit>,
+    budget_exhausted: &mut bool,
+) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut st = st;
+    let fi = loop {
+        let fi = st.iter().position(|k| k.k != Tk::Punct)?;
+        if st[fi].is("begin") {
+            let n = st.get(fi + 1)?;
+            if !n.is("transaction") && !n.is("work") {
+                offset += fi + 1;
+                st = &st[fi + 1..];
+                continue;
+            }
+            return None;
+        }
+        break fi;
+    };
+    classify_non_begin(t, st, fi, base, cte_depth, hits, budget_exhausted).map(|rel| offset + rel)
+}
+
+fn classify_non_begin(
+    t: &[u8],
+    st: &[Tok],
+    fi: usize,
+    base: usize,
+    cte_depth: u32,
+    hits: &mut Vec<Hit>,
+    budget_exhausted: &mut bool,
+) -> Option<usize> {
     let v = &st[fi];
     let nx = st.get(fi + 1);
     let mut push = |variant: &'static str, from: usize, to: usize, conf: f32| {
-        hits.push(Hit {
-            variant,
-            s: base + from,
-            e: base + to,
-            conf,
-        });
+        push_hit(
+            hits,
+            Hit {
+                variant,
+                s: base + from,
+                e: base + to,
+                conf,
+            },
+            budget_exhausted,
+        );
     };
-    if v.is("begin") {
-        if let Some(n) = nx {
-            if !n.is("transaction") && !n.is("work") {
-                return classify(t, &st[fi + 1..], base, hits).map(|rel| fi + 1 + rel);
-            }
-        }
-        return None;
-    }
     if v.is("drop") {
         let n = nx?;
         if is_objtype(n) {
@@ -872,7 +979,18 @@ fn classify(t: &[u8], st: &[Tok], base: usize, hits: &mut Vec<Hit>) -> Option<us
                 if depth == 0 {
                     if let Some(start) = cte_body_start.take() {
                         if start < j {
-                            classify(t, &st[start..j], base, hits);
+                            if cte_depth >= MAX_CTE_DEPTH {
+                                *budget_exhausted = true;
+                            } else {
+                                classify(
+                                    t,
+                                    &st[start..j],
+                                    base,
+                                    cte_depth + 1,
+                                    hits,
+                                    budget_exhausted,
+                                );
+                            }
                         }
                     }
                 }
@@ -881,7 +999,7 @@ fn classify(t: &[u8], st: &[Tok], base: usize, hits: &mut Vec<Hit>) -> Option<us
                 && st[j - 1].is_p(b')')
                 && (st[j].is("delete") || st[j].is("update"))
             {
-                classify(t, &st[j..], base, hits);
+                classify(t, &st[j..], base, cte_depth, hits, budget_exhausted);
                 break;
             }
         }

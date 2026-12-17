@@ -40,9 +40,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    index_num, is_text_media, last_at, last_role, push_base64_single, push_json, push_single,
-    role_of, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, ParseError,
-    Parsed,
+    ensure_sse_events, index_num, is_text_media, last_at, last_role, push_base64_single, push_json,
+    push_single, role_of, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx,
+    ParseError, Parsed,
 };
 use crate::json::{self, index_at, skip_ws, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -129,6 +129,26 @@ fn part_depth(p: &[PathSeg<'_>], i: usize) -> Option<usize> {
         Some(PathSeg::Index(_)) => Some(i + 2),
         _ => Some(i + 1),
     }
+}
+
+/// The tail inside a tool's `functionDeclarations` entry, tolerating a single object in place of an array
+/// for either `tools` or `functionDeclarations` (in camelCase or snake_case).
+fn tool_decl_tail<'p, 'a>(p: &'p [PathSeg<'a>]) -> Option<&'p [PathSeg<'a>]> {
+    if !p.first().is_some_and(|s| seg_is(s, "tools")) {
+        return None;
+    }
+    let i = match p.get(1) {
+        Some(PathSeg::Index(_)) => 2,
+        _ => 1,
+    };
+    if !p.get(i).is_some_and(|s| seg_is(s, "functionDeclarations")) {
+        return None;
+    }
+    let j = match p.get(i + 1) {
+        Some(PathSeg::Index(_)) => i + 2,
+        _ => i + 1,
+    };
+    Some(&p[j..])
 }
 
 /// A string in a streamed function-call argument fragment (`functionCall.partialArgs[i]`, or a single object
@@ -481,25 +501,15 @@ impl<'a> Visitor<'a> for Walk<'a> {
                 } else if at(p, &["title"]) || at(p, &["requests", "*", "title"]) {
                     // An embedding request's document title is embedded with its content.
                     self.user_plain.push(s);
-                } else if at(
-                    p,
-                    &["tools", "*", "functionDeclarations", "*", "description"],
-                ) || ((starts(
-                    p,
-                    &["tools", "*", "functionDeclarations", "*", "parameters"],
-                ) || starts(
-                    p,
-                    &[
-                        "tools",
-                        "*",
-                        "functionDeclarations",
-                        "*",
-                        "parametersJsonSchema",
-                    ],
-                )) && matches!(p.last(), Some(PathSeg::Key(b"description"))))
-                {
-                    // Every `description` inside the parameter schema is read by the model as instructions.
-                    self.tool_desc.push(s);
+                } else if let Some(tail) = tool_decl_tail(p) {
+                    if at(tail, &["description"])
+                        || ((starts(tail, &["parameters"])
+                            || starts(tail, &["parametersJsonSchema"]))
+                            && matches!(tail.last(), Some(PathSeg::Key(b"description"))))
+                    {
+                        // Every `description` inside the parameter schema is read by the model as instructions.
+                        self.tool_desc.push(s);
+                    }
                 }
             }
             Mode::Chunk => {
@@ -773,8 +783,8 @@ struct Joined {
     cut: HashSet<u32>,
     /// Non-text streams of cut-off parts (tool calls, results, decoded data), signed with the cut candidates.
     cut_spans: Vec<usize>,
-    /// `(candidate index, jsonPath)` → stream index of streamed function-call arguments.
-    args: BTreeMap<(u32, Vec<u8>), usize>,
+    /// `candidate index -> (jsonPath -> stream index)` of streamed function-call arguments.
+    args: BTreeMap<u32, BTreeMap<Box<[u8]>, usize>>,
     usage_seen: bool,
     thoughts: bool,
 }
@@ -810,6 +820,8 @@ impl Joined {
             if part.cut && !part.texts.is_empty() {
                 self.cut.insert(cand);
             }
+            let mut last_arg: Option<(u32, usize)> = None;
+            let mut part_args: HashMap<u32, usize> = HashMap::new();
             for &(f, s) in &part.texts {
                 if let Field::PartialArg(n) = f {
                     // Fragments of one argument value arrive across events: joined per (candidate, jsonPath).
@@ -817,14 +829,30 @@ impl Joined {
                         continue;
                     }
                     let signed = part.sig || part.thought;
-                    let i = *self
-                        .args
-                        .entry((cand, part.arg_path(n).to_vec()))
-                        .or_insert_with(|| {
-                            out.streams
-                                .push(Stream::new(SpanKind::ToolCall, true, signed));
-                            out.streams.len() - 1
-                        });
+                    let i = if let Some((_, li)) = last_arg.filter(|&(ln, _)| ln == n) {
+                        li
+                    } else if let Some(&li) = part_args.get(&n) {
+                        li
+                    } else {
+                        let path = part.arg_path(n);
+                        let by_path = self.args.entry(cand).or_default();
+                        let li = match by_path.get(path) {
+                            Some(&i) => i,
+                            None => {
+                                out.streams
+                                    .push(Stream::new(SpanKind::ToolCall, true, signed));
+                                let i = out.streams.len() - 1;
+                                by_path.insert(path.into(), i);
+                                i
+                            }
+                        };
+                        if let Some((prev_n, prev_i)) = last_arg {
+                            part_args.insert(prev_n, prev_i);
+                            part_args.insert(n, li);
+                        }
+                        last_arg = Some((n, li));
+                        li
+                    };
                     let st = &mut out.streams[i];
                     st.signed |= signed;
                     push_json(st, buf, s);
@@ -862,12 +890,10 @@ impl Joined {
                     out.streams[i].close_at(at);
                 }
             }
-            for (_, &i) in self
-                .args
-                .range((cand, Vec::new())..)
-                .take_while(|((c, _), _)| *c == cand)
-            {
-                out.streams[i].close_at(at);
+            if let Some(by_path) = self.args.get(&cand) {
+                for &i in by_path.values() {
+                    out.streams[i].close_at(at);
+                }
             }
         }
         self.usage_seen |= w.usage_seen;
@@ -899,7 +925,9 @@ impl Joined {
 
 fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut j = Joined::default();
+    let mut saw_event = false;
     for ev in sse_events(buf, 0) {
+        saw_event = true;
         let data = &buf[ev.data_start..ev.data_end];
         if data.trim_ascii() == b"[DONE]" {
             continue;
@@ -919,6 +947,11 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         w.finish();
         j.chunk(out, buf, &w, ev.data_start);
     }
+    ensure_sse_events(
+        buf,
+        saw_event,
+        "gemini sse: non-empty body produced no events",
+    )?;
     j.settle(out, cx);
     Ok(())
 }

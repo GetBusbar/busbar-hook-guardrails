@@ -707,3 +707,126 @@ fn prefix_glob_and_off_action_do_not_require_optional_params_while_metadata_path
         "structured tool-call shell command must still be caught cleanly: {v3:?}"
     );
 }
+
+#[test]
+fn agent_sql_leading_begin_and_nested_cte_do_not_overflow_and_fail_closed() {
+    let g =
+        Guardrails::open(br#"{"rules": {"agent.sql": {"mode": "enforce", "action": "block"}}}"#)
+            .expect("open");
+    let mut scratch = Scratch::default();
+
+    let mut begin_sql = "begin ".repeat(200_000);
+    begin_sql.push_str("DROP TABLE users");
+    let begin_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "sql", "arguments": { "q": begin_sql } }
+    })
+    .to_string();
+    let v_begin = g.screen(
+        &ro(
+            begin_body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "mcp",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_begin.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "agent.sql"),
+        "200k leading begin tokens must block without stack overflow, got {v_begin:?}"
+    );
+
+    let mut cte_sql = "WITH a AS (".repeat(10_000);
+    cte_sql.push_str("SELECT 1");
+    cte_sql.push_str(&")".repeat(10_000));
+    let cte_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "sql", "arguments": { "q": cte_sql } }
+    })
+    .to_string();
+    let v_cte = g.screen(
+        &ro(
+            cte_body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "mcp",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_cte.decision, Decision::Fail(FailReason::BudgetExhausted(ref id)) if id.as_ref() == "agent.sql"),
+        "deeply nested CTEs must fail closed with BudgetExhausted, got {v_cte:?}"
+    );
+}
+
+#[test]
+fn agent_shell_unclosed_subst_and_path_flood_fail_closed_with_budget_exhausted() {
+    let g = Guardrails::open(
+        br#"{"rules": {"agent.shell": {"mode": "enforce", "action": "block"}, "agent.path": {"mode": "enforce", "action": "block"}}}"#,
+    )
+    .expect("open");
+    let mut scratch = Scratch::default();
+
+    let mut shell_cmd = String::from("$( `'` ");
+    shell_cmd.push_str(&"$(".repeat(100_000));
+    let shell_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "sh", "arguments": { "cmd": shell_cmd } }
+    })
+    .to_string();
+    let v_shell = g.screen(
+        &ro(
+            shell_body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "mcp",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_shell.decision, Decision::Fail(FailReason::BudgetExhausted(ref id)) if id.as_ref() == "agent.shell"),
+        "unclosed $( scan_close flood must fail closed with BudgetExhausted, got {v_shell:?}"
+    );
+
+    let path_flood = "../a ".repeat(5_000);
+    let path_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "read", "arguments": { "p": path_flood } }
+    })
+    .to_string();
+    let v_path = g.screen(
+        &ro(
+            path_body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "mcp",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(
+            v_path.decision,
+            Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "agent.path"
+        ) && has(&v_path, Metric::Unscreened(Unscreened::BudgetExhausted)),
+        "path finding flood in enforce mode must reject and record BudgetExhausted, got {v_path:?}"
+    );
+
+    let clean = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"p":"src/main.rs"}}}"#;
+    let v_clean = g.screen(
+        &ro(clean, Direction::Send, Role::Gate, "mcp", JSON),
+        &mut scratch,
+    );
+    assert_eq!(v_clean.decision, Decision::Abstain);
+}

@@ -10,8 +10,9 @@
 //! `GUARDRAILS_CORPUS` at a directory of real benign text (logs, code, chat exports) to run the same budget
 //! over it in CI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use busbar_hook_guardrails::registry;
 use busbar_hook_guardrails::testkit::CorpusScanner;
 use busbar_hook_guardrails::{Direction, SpanKind};
 
@@ -115,6 +116,13 @@ const URLS: &[&str] = &[
     "https://status.example.net/incidents",
 ];
 
+const TOOL_ARGS: &[&str] = &[
+    r#"{"command":"ls -la /tmp/build"}"#,
+    r#"{"path":"src/main.rs","line":42}"#,
+    r#"{"query":"SELECT id, name FROM orders WHERE id = 10 LIMIT 5"}"#,
+    r#"{"url":"https://api.example.com/v1/status"}"#,
+];
+
 fn corpus(bytes: usize, seed: u64) -> String {
     let mut r = Rng(seed);
     let mut s = String::with_capacity(bytes + 256);
@@ -124,7 +132,7 @@ fn corpus(bytes: usize, seed: u64) -> String {
             s.push_str(r.pick(WORDS));
             s.push(' ');
         }
-        match r.next() % 12 {
+        match r.next() % 13 {
             0 => s.push_str(&format!("order #{} ", r.digits(8))),
             1 => s.push_str(&format!("ticket {}-{} ", r.digits(4), r.digits(5))),
             2 => s.push_str(&format!(
@@ -154,6 +162,10 @@ fn corpus(bytes: usize, seed: u64) -> String {
             )),
             8 => s.push_str(&format!("{} ", r.pick(URLS))),
             9 => s.push_str(r.pick(CODE)),
+            10 => {
+                s.push_str(r.pick(TOOL_ARGS));
+                s.push(' ');
+            }
             _ => {}
         }
         s.push_str(".\n");
@@ -161,8 +173,7 @@ fn corpus(bytes: usize, seed: u64) -> String {
     s
 }
 
-fn budget(text: &str, kind: SpanKind, dir: Direction) -> Vec<String> {
-    let sc = CorpusScanner::new(dir).expect("scanner");
+fn budget(sc: &CorpusScanner, text: &str, kind: SpanKind) -> Vec<String> {
     let mb = text.len() as f64 / 1_000_000.0;
     let mut per: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Scan in 16 KiB chunks, like windows.
@@ -194,8 +205,20 @@ fn generated_corpus_stays_within_budget_both_directions() {
     // The budget is per MB (floor 1), so 1 MB checks the same rate as a larger corpus while keeping the
     // unoptimised test-profile run short.
     let text = corpus(1_000_000, 0x9E37_79B9_7F4A_7C15);
-    let mut failures = budget(&text, SpanKind::User, Direction::Send);
-    failures.extend(budget(&text, SpanKind::Assistant, Direction::Output));
+    let cat = registry::catalogue().expect("catalogue");
+    let mut failures = Vec::new();
+    for dir in [Direction::Send, Direction::Output] {
+        let mut kinds = BTreeSet::new();
+        for d in &cat.definitions {
+            if d.applies_to.directions.contains(&dir) {
+                kinds.extend(d.applies_to.kinds.iter().copied());
+            }
+        }
+        let sc = CorpusScanner::new(dir).expect("scanner");
+        for kind in kinds {
+            failures.extend(budget(&sc, &text, kind));
+        }
+    }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
@@ -211,6 +234,7 @@ fn external_corpus_stays_within_budget() {
             text.push('\n');
         }
     }
-    let failures = budget(&text, SpanKind::User, Direction::Send);
+    let sc = CorpusScanner::new(Direction::Send).expect("scanner");
+    let failures = budget(&sc, &text, SpanKind::User);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

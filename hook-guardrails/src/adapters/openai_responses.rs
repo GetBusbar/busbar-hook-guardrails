@@ -39,8 +39,8 @@
 use std::collections::HashMap;
 
 use super::{
-    is_schema_desc, is_top_key, key, push_base64_single, push_single, set_index, sse_events,
-    tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    ensure_sse_events, is_schema_desc, is_top_key, key, push_base64_single, push_single, set_index,
+    sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -693,7 +693,9 @@ work_counter!();
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     let mut opened = Opened::default();
+    let mut saw_event = false;
     for ev in sse_events(buf, 0) {
+        saw_event = true;
         let data = &buf[ev.data_start..ev.data_end];
         if data.trim_ascii() == b"[DONE]" {
             continue;
@@ -838,6 +840,11 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => {}
         }
     }
+    ensure_sse_events(
+        buf,
+        saw_event,
+        "openai_responses sse: non-empty body produced no events",
+    )?;
     Ok(())
 }
 

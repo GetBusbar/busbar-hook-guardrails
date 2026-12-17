@@ -46,6 +46,19 @@ pub struct Scratch {
     regex_budget_used: usize,
 }
 
+impl Scratch {
+    /// Release oversized scratch allocations between calls so peak inputs do not pin worker memory.
+    pub(crate) fn shrink(&mut self) {
+        if self.mod_out.capacity() > 4096 {
+            self.mod_out.clear();
+            self.mod_out.shrink_to(1024);
+        }
+        if self.lower.capacity() > 16 * 1024 {
+            self.lower = Vec::new();
+        }
+    }
+}
+
 /// Why a module failed to complete screening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleErrorKind {

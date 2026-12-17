@@ -5,13 +5,14 @@
 //! tool-call text. Literal paths only: each whitespace/quote-delimited token is URL-decoded (up to three
 //! rounds), backslashes become slashes, and `.`/`..` are resolved before the checks run.
 
-use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
 /// The module name.
 pub const NAME: &str = "agent_path";
 
 const MAX_ROOTS: usize = 256;
 const MAX_ROOT_BYTES: usize = 4096;
+const MAX_FINDINGS: usize = 4096;
 
 /// A resolved allowed root.
 struct Root {
@@ -178,9 +179,10 @@ fn json_unescape(tok: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Call `f(start, end)` for each candidate path token. In JSON text (`json`), escapes that stand for white
-/// space or a quote end a token, and other escapes are kept whole inside it.
-fn for_each_token(text: &[u8], json: bool, mut f: impl FnMut(usize, usize)) {
+/// Call `f(start, end)` for each candidate path token, stopping early if `f` returns `false`.
+/// In JSON text (`json`), escapes that stand for white space or a quote end a token, and other escapes
+/// are kept whole inside it.
+fn for_each_token(text: &[u8], json: bool, mut f: impl FnMut(usize, usize) -> bool) {
     let n = text.len();
     let mut i = 0;
     while i < n {
@@ -225,8 +227,8 @@ fn for_each_token(text: &[u8], json: bool, mut f: impl FnMut(usize, usize)) {
                 break;
             }
         }
-        if end > start {
-            f(start, end);
+        if end > start && !f(start, end) {
+            return;
         }
     }
 }
@@ -417,12 +419,28 @@ impl ModuleInstance for AgentPath {
     fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         self.scan_text(text, cx.continued, out);
     }
+
+    fn scan_with_host_checked(
+        &self,
+        text: &[u8],
+        cx: &ScanCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        _from_structured_tool: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        if self.scan_text(text, cx.continued, out) {
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
+        }
+    }
 }
 
 impl AgentPath {
     /// `continued`: the text may start in the middle of the tool arguments (see `ScanCx::continued`), so it
     /// may be JSON without opening with `{` or `[`; such text with a backslash is read both ways.
-    fn scan_text(&self, text: &[u8], continued: bool, out: &mut Vec<ModFinding>) {
+    /// Returns `true` when `MAX_FINDINGS` was reached before scanning the entire text.
+    fn scan_text(&self, text: &[u8], continued: bool, out: &mut Vec<ModFinding>) -> bool {
         // Tool-call arguments as JSON: their string values carry JSON escapes.
         let json = text
             .iter()
@@ -430,21 +448,24 @@ impl AgentPath {
             .is_some_and(|&b| b == b'{' || b == b'[');
         if continued && !json && memchr::memchr(b'\\', text).is_some() {
             let mut found: Vec<ModFinding> = Vec::new();
-            self.scan_tokens(text, false, &mut found);
-            self.scan_tokens(text, true, &mut found);
+            let mut exhausted = self.scan_tokens(text, false, &mut found);
+            if !exhausted {
+                exhausted |= self.scan_tokens(text, true, &mut found);
+            }
             found.sort_by(|x, y| (x.start, x.end, &x.variant).cmp(&(y.start, y.end, &y.variant)));
             found.dedup_by(|x, y| x.start == y.start && x.end == y.end && x.variant == y.variant);
             out.append(&mut found);
+            exhausted
         } else {
-            self.scan_tokens(text, json, out);
+            self.scan_tokens(text, json, out)
         }
     }
 
-    fn scan_tokens(&self, text: &[u8], json: bool, out: &mut Vec<ModFinding>) {
+    fn scan_tokens(&self, text: &[u8], json: bool, out: &mut Vec<ModFinding>) -> bool {
         let mut buf = Vec::new();
         let mut tmp = Vec::new();
         let mut jbuf = Vec::new();
-        // Every token is checked (no finding cap, so a flood of cheap findings cannot hide a later path).
+        let mut exhausted = false;
         for_each_token(text, json, |start, end| {
             let tok = &text[start..end];
             if json && tok.contains(&b'\\') {
@@ -459,6 +480,10 @@ impl AgentPath {
             let cut = memchr::memchr(0, &buf).map(|p| resolve(&buf[..p]));
             let both = |f: &dyn Fn(&Resolved) -> bool| f(&r) || cut.as_ref().is_some_and(f);
             let mut push = |variant: &str, confidence: f32| {
+                if out.len() >= MAX_FINDINGS {
+                    exhausted = true;
+                    return;
+                }
                 out.push(ModFinding {
                     variant: variant.to_owned(),
                     start,
@@ -497,7 +522,9 @@ impl AgentPath {
                     push("outside-root", 0.9);
                 }
             }
+            !exhausted
         });
+        exhausted
     }
 }
 

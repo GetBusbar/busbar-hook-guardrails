@@ -14,12 +14,22 @@ use std::process::Command;
 use busbar_hook_guardrails::testkit::Fixtures;
 
 /// Fixture cases whose difference from Gitleaks is a documented parity note, not a bug.
-const DOCUMENTED: &[&str] = &[];
+const DOCUMENTED: &[&str] = &[
+    "path-dependent terraform password still matches without the path (default log)",
+    "path-dependent nuget password still matches without the path (default log)",
+];
 
 #[test]
 fn gitleaks_binary_agrees_with_fixtures() {
-    let Ok(bin) = std::env::var("GITLEAKS_BIN") else {
-        return;
+    let bin = match std::env::var("GITLEAKS_BIN") {
+        Ok(b) => b,
+        Err(_) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "GITLEAKS_BIN must be set in CI"
+            );
+            return;
+        }
     };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let yaml = std::fs::read_to_string(root.join("definitions/secrets.gitleaks/fixtures.yaml"))

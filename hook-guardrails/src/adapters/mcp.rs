@@ -34,8 +34,8 @@
 use std::collections::HashSet;
 
 use super::{
-    is_text_media, last_key, push_base64_single, push_single, sse_events, value, Adapter, Cx,
-    ParseError, Parsed,
+    ensure_sse_events, is_text_media, last_key, push_base64_single, push_single, sse_events, value,
+    Adapter, Cx, ParseError, Parsed,
 };
 use crate::json::{path_is, path_starts, skip_ws, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -75,14 +75,7 @@ impl Adapter for Mcp {
                 }
                 parse_body(buf, ev.data_start, ev.data_end, send, ev.complete, out)?;
             }
-            if !saw_event {
-                let trimmed = buf.trim_ascii();
-                if !trimmed.is_empty() && !trimmed.starts_with(b":") {
-                    return Err(ParseError::Malformed(
-                        "mcp sse: non-empty body produced no events",
-                    ));
-                }
-            }
+            ensure_sse_events(buf, saw_event, "mcp sse: non-empty body produced no events")?;
             return Ok(());
         }
         parse_body(buf, 0, buf.len(), send, false, out)
@@ -201,6 +194,7 @@ fn ask_piece(rest: &[PathSeg<'_>]) -> Piece {
     match rest {
         [PathSeg::Key(b"message")] | [PathSeg::Key(b"systemPrompt")] => Piece::Text,
         [PathSeg::Key(b"url")] => Piece::Url,
+        [PathSeg::Key(b"data"), ..] => Piece::Text,
         [PathSeg::Key(b"messages"), _, PathSeg::Key(b"content"), tail @ ..] => sampling_piece(tail),
         // Tools offered to the client's model in a sampling request (2025-11-25), read as in `tools/list`.
         [PathSeg::Key(b"tools"), _, PathSeg::Key(b"description")] => Piece::Desc,
