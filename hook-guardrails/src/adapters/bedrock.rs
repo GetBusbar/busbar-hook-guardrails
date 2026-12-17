@@ -88,7 +88,32 @@ impl Adapter for Bedrock {
                 if anthropic_shaped {
                     anthropic::ADAPTER.parse(buf, cx, out)
                 } else if top.messages || top.system || top.tool_config || top.prompt_variables {
-                    parse_body(buf, out, true)
+                    parse_body(buf, out, true)?;
+                    // A mixed InvokeModel body (typed Anthropic blocks alongside untyped Converse blocks): screen
+                    // the union so neither block family's nested fields (such as tool_result content) are dropped.
+                    if !is_converse_path(cx.path) && (top.typed_block || top.anthropic_version) {
+                        let mut anth_out = Parsed::default();
+                        if anthropic::ADAPTER.parse(buf, cx, &mut anth_out).is_ok() {
+                            let seen: std::collections::HashSet<(u32, u32)> = out
+                                .streams
+                                .iter()
+                                .filter_map(|s| s.segs.first().map(|g| (g.raw_start, g.raw_len)))
+                                .collect();
+                            for st in anth_out.streams {
+                                let dup = st
+                                    .segs
+                                    .first()
+                                    .is_some_and(|g| seen.contains(&(g.raw_start, g.raw_len)));
+                                if !dup {
+                                    out.streams.push(st);
+                                }
+                            }
+                            out.opaque_parts += anth_out.opaque_parts;
+                            out.malformed_text |= anth_out.malformed_text;
+                            out.truncated |= anth_out.truncated;
+                        }
+                    }
+                    Ok(())
                 } else {
                     Err(ParseError::Malformed(
                         "bedrock request: neither Converse nor Anthropic",
@@ -131,6 +156,8 @@ struct Top {
     unknown: bool,
     /// A request content block (`messages[i].content[j]` object) without a `type` key: Converse-shaped.
     untyped_block: bool,
+    /// A request content block (`messages[i].content[j]` object) with a `type` key: Anthropic-shaped.
+    typed_block: bool,
     /// The content block being walked, and whether it has a `type` key so far.
     block: Option<bool>,
     /// Whether the sniffed JSON body was cut off before completion.
@@ -158,6 +185,7 @@ impl Top {
             if let Some(typed) = self.block.as_mut() {
                 *typed = true;
             }
+            self.typed_block = true;
         }
         let [PathSeg::Key(k)] = p else { return };
         match *k {
@@ -379,6 +407,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                 [PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"guardContent"), PathSeg::Key(b"text"), PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"citationsContent"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")]
+                | [PathSeg::Key(b"citationsContent"), PathSeg::Key(b"citations"), PathSeg::Index(_), PathSeg::Key(b"sourceContent"), PathSeg::Index(_), PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"searchResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
                     Cat::Text
                 }

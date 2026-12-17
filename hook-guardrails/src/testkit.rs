@@ -55,6 +55,9 @@ pub struct Case {
     /// Module params for this guardrail.
     #[serde(default)]
     pub params: Option<serde_json::Value>,
+    /// Whether this case intentionally exercises module budget exhaustion.
+    #[serde(default)]
+    pub expect_budget_exhausted: bool,
     /// Expected findings.
     pub expect: Vec<Expect>,
 }
@@ -104,6 +107,7 @@ fn scan_compiled(
     kind: SpanKind,
     dir: Direction,
     sha256: Option<Sha256Fn<'_>>,
+    expect_budget_exhausted: bool,
 ) -> Result<Vec<Expect>, String> {
     let mut st = Stream::new(kind, true, false);
     st.push(0, text.len(), Enc::Raw, text.as_bytes(), None);
@@ -123,6 +127,19 @@ fn scan_compiled(
     scan_stream(c, job, &mut scratch, &mut found, &mut errors);
     if let Some(e) = errors.iter().find(|e| e.kind == ModuleErrorKind::Panic) {
         return Err(format!("module panicked in {}", e.gid));
+    }
+    let saw_budget_exhausted = errors
+        .iter()
+        .any(|e| e.kind == ModuleErrorKind::BudgetExhausted);
+    if expect_budget_exhausted {
+        if !saw_budget_exhausted {
+            return Err("expected module budget exhaustion, got complete scan".into());
+        }
+    } else if let Some(e) = errors
+        .iter()
+        .find(|e| e.kind == ModuleErrorKind::BudgetExhausted)
+    {
+        return Err(format!("module budget exhausted in {}", e.gid));
     }
     let mut out: Vec<Expect> = found
         .iter()
@@ -177,7 +194,14 @@ pub fn run_fixtures(
                 compiled.len() - 1
             }
         };
-        let got = scan_compiled(&compiled[at].2, &text, kind, dir, sha256)?;
+        let got = scan_compiled(
+            &compiled[at].2,
+            &text,
+            kind,
+            dir,
+            sha256,
+            case.expect_budget_exhausted,
+        )?;
         let mut want: Vec<Expect> = case
             .expect
             .iter()
@@ -252,9 +276,14 @@ impl CorpusScanner {
             sha256: None,
         };
         scan_stream(&self.compiled, job, &mut scratch, &mut found, &mut errors);
-        // A module that panicked found nothing on this text: that must fail the corpus run, not pass it.
-        if let Some(e) = errors.iter().find(|e| e.kind == ModuleErrorKind::Panic) {
-            panic!("module panicked in {}", e.gid);
+        // Any module failure or budget exhaustion must fail the corpus run, not pass it.
+        if let Some(e) = errors.first() {
+            match e.kind {
+                ModuleErrorKind::Panic => panic!("module panicked in {}", e.gid),
+                ModuleErrorKind::BudgetExhausted => {
+                    panic!("module budget exhausted in {}", e.gid)
+                }
+            }
         }
         found
             .iter()

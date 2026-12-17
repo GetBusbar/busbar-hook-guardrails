@@ -15,9 +15,9 @@
 use std::borrow::Cow;
 
 use super::{
-    is_schema_desc, is_text_media, is_top_key, key, last_role, push_base64_single, push_single,
-    role_at, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner,
-    ParseError, Parsed,
+    ensure_sse_events, is_schema_desc, is_text_media, is_top_key, key, last_role,
+    push_base64_single, push_single, role_at, set_index, sse_events, tag_msg, value, walk_one,
+    walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -454,7 +454,8 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
 const F_TEXT: u32 = 0;
 const F_THINKING: u32 = 1;
 const F_JSON: u32 = 2;
-const F_ALL: [u32; 3] = [F_TEXT, F_THINKING, F_JSON];
+const F_OTHER: u32 = 3;
+const F_ALL: [u32; 4] = [F_TEXT, F_THINKING, F_JSON, F_OTHER];
 
 /// One Anthropic SSE (or Bedrock invoke-stream) event. Its strings are keyed after the walk, so an `index`
 /// member that follows `delta` still applies (JSON member order is not significant).
@@ -517,23 +518,29 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
             self.bad_index = true;
             return;
         }
-        let d = if path_is(p, &["delta", "text"]) || path_is(p, &["content_block", "text"]) {
+        if let [Key(b"delta"), rest @ ..] = p {
+            match rest {
+                [Key(b"text")] => self.deltas.push((F_TEXT, SpanKind::Assistant, false, s)),
+                [Key(b"thinking")] => self.deltas.push((F_THINKING, SpanKind::Reasoning, true, s)),
+                [Key(b"partial_json")] => self.deltas.push((F_JSON, SpanKind::ToolCall, false, s)),
+                [Key(b"citation"), Key(b"cited_text")] => {
+                    self.singles.push((SpanKind::Assistant, false, s))
+                }
+                [Key(b"citation"), Key(b"type")]
+                | [Key(b"type" | b"signature" | b"stop_reason")] => {}
+                _ => self.deltas.push((F_OTHER, SpanKind::Assistant, false, s)),
+            }
+            return;
+        }
+        let d = if path_is(p, &["content_block", "text"]) {
             Some((F_TEXT, SpanKind::Assistant, false))
-        } else if path_is(p, &["delta", "thinking"])
-            || (self.block_thinking && path_is(p, &["content_block", "thinking"]))
-        {
+        } else if self.block_thinking && path_is(p, &["content_block", "thinking"]) {
             Some((F_THINKING, SpanKind::Reasoning, true))
-        } else if path_is(p, &["delta", "partial_json"]) {
-            Some((F_JSON, SpanKind::ToolCall, false))
         } else {
             None
         };
         if let Some((f, kind, signed)) = d {
             self.deltas.push((f, kind, signed, s));
-            return;
-        }
-        if path_is(p, &["delta", "citation", "cited_text"]) {
-            self.singles.push((SpanKind::Assistant, false, s));
             return;
         }
         if let [Key(b"message"), Key(b"content"), Index(_), rest @ ..] = p {
@@ -577,7 +584,9 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
+    let mut saw_event = false;
     for ev in sse_events(buf, 0) {
+        saw_event = true;
         let mut v = StreamEv::new(buf, false);
         // An event that is not JSON (or carries several `data:` lines, or a second document after the first)
         // can't be screened: fail rather than pass it.
@@ -604,5 +613,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             joiner.close_families(out, &F_ALL, idx, 0, ev.data_start);
         }
     }
+    ensure_sse_events(
+        buf,
+        saw_event,
+        "anthropic sse: non-empty body produced no events",
+    )?;
     Ok(())
 }

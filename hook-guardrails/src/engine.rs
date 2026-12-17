@@ -200,9 +200,14 @@ impl Guardrails {
             scratch.findings.clear();
             scratch.findings.shrink_to(1024);
         }
+        if scratch.errors.capacity() > 256 {
+            scratch.errors.clear();
+            scratch.errors.shrink_to(64);
+        }
         if scratch.buf.capacity() > 64 * 1024 {
             scratch.buf = Vec::new();
         }
+        scratch.scan.shrink();
         Verdict { decision, counts }
     }
 
@@ -403,6 +408,9 @@ impl Guardrails {
         scratch.findings.clear();
         scratch.errors.clear();
         for (si, st) in parsed.streams.iter_mut().enumerate() {
+            if gate && st.tap_only {
+                continue;
+            }
             // Checked before each stream (its normalisation included) and, inside it, before each variant's
             // regex and each module.
             let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {

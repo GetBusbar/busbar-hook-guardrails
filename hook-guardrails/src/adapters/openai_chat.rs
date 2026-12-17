@@ -7,9 +7,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    is_schema_desc, is_top_key, key, last_role, push_json, push_single, role_of, set_index,
-    sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError,
-    Parsed,
+    ensure_sse_events, is_schema_desc, is_top_key, key, last_role, push_json, push_single, role_of,
+    set_index, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner,
+    ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -712,7 +712,9 @@ impl<'a> Visitor<'a> for Ev<'_> {
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     let mut tools: HashMap<u32, HashSet<u128>> = HashMap::new();
+    let mut saw_event = false;
     for ev in sse_events(buf, 0) {
+        saw_event = true;
         let data = &buf[ev.data_start..ev.data_end];
         if data.trim_ascii() == b"[DONE]" {
             continue;
@@ -752,5 +754,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         // A truncated event never closed its choice.
         v.flush_choice();
     }
+    ensure_sse_events(
+        buf,
+        saw_event,
+        "openai_chat sse: non-empty body produced no events",
+    )?;
     Ok(())
 }

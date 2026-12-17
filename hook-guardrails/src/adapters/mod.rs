@@ -410,6 +410,27 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
     out
 }
 
+/// Ensure a non-empty SSE buffer that yielded no `data:` events contains only SSE comments (`:`-prefixed
+/// lines) or whitespace, failing closed on mislabelled plain JSON or malformed text.
+pub(crate) fn ensure_sse_events(
+    buf: &[u8],
+    saw_event: bool,
+    msg: &'static str,
+) -> Result<(), ParseError> {
+    if saw_event {
+        return Ok(());
+    }
+    let body = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf);
+    let comments_only = body.split(|&b| b == b'\n' || b == b'\r').all(|line| {
+        let t = line.trim_ascii();
+        t.is_empty() || t.starts_with(b":")
+    });
+    if !comments_only {
+        return Err(ParseError::Malformed(msg));
+    }
+    Ok(())
+}
+
 /// Whether a media type is `text/*`. Media types are case-insensitive (RFC 9110 §8.3.1), so `Text/Plain` is text.
 pub(crate) fn is_text_media(m: &[u8]) -> bool {
     m.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"text/"))

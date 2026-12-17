@@ -363,13 +363,17 @@ fn build_norm(text: &[u8]) -> Norm {
                 }
                 let norm_len = out.len() as u32 - norm_start;
                 if norm_len > 0 {
-                    runs.push(NormRun {
-                        norm_start,
-                        src_start: src as u32,
-                        norm_len,
-                        src_len: clen as u32,
-                        identity: false,
-                    });
+                    if out[norm_start as usize..] == vb[i..i + clen] {
+                        push_identity(&mut runs, norm_start, src as u32, norm_len);
+                    } else {
+                        runs.push(NormRun {
+                            norm_start,
+                            src_start: src as u32,
+                            norm_len,
+                            src_len: clen as u32,
+                            identity: false,
+                        });
+                    }
                 }
             }
             i += clen;
@@ -655,10 +659,20 @@ mod tests {
         s.push_str(&"b".repeat(16 * 1024));
         let st = stream(&s);
         let norm = st.norm.as_ref().expect("normalised");
-        assert_eq!(norm.runs.len(), 3);
+        assert_eq!(norm.runs.len(), 1);
         assert_eq!(st.to_decoded(0, 5), (0, 5));
         assert_eq!(
             st.to_decoded(16 * 1024 + 3, 16 * 1024 + 8),
+            (16 * 1024 + 3, 16 * 1024 + 8)
+        );
+        let mut folded = "a".repeat(16 * 1024);
+        folded.push('\u{FB01}');
+        folded.push_str(&"b".repeat(16 * 1024));
+        let st_folded = stream(&folded);
+        let norm_folded = st_folded.norm.as_ref().expect("normalised");
+        assert_eq!(norm_folded.runs.len(), 3);
+        assert_eq!(
+            st_folded.to_decoded(16 * 1024 + 2, 16 * 1024 + 7),
             (16 * 1024 + 3, 16 * 1024 + 8)
         );
         // Ignorable between ASCII characters maps through identically to a dense table.

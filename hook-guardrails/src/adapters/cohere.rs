@@ -38,9 +38,9 @@
 use std::borrow::Cow;
 
 use super::{
-    is_schema_desc, is_top_key, key, last_at_by, last_key, last_role, push_single, set_index,
-    sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError,
-    Parsed,
+    ensure_sse_events, is_schema_desc, is_top_key, key, last_at_by, last_key, last_role,
+    push_single, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx,
+    Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -494,13 +494,30 @@ const F_TOOL_ARGS: u32 = 3;
 /// The tool plan's joined stream (one per message, no index).
 const PLAN_KEY: u128 = key(F_PLAN, 0, 0);
 
+/// Known Cohere v2 SSE event names.
+const KNOWN_EVENTS: &[&[u8]] = &[
+    b"message-start",
+    b"content-start",
+    b"content-delta",
+    b"content-end",
+    b"tool-plan-delta",
+    b"tool-call-start",
+    b"tool-call-delta",
+    b"tool-call-end",
+    b"citation-start",
+    b"citation-end",
+    b"message-end",
+];
+
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     // Every stream opened since the last `message-end` (each time it went from closed to open; some may have
     // closed since): `message-end` closes these only, so repeated `message-end` events don't each walk every
     // stream.
     let mut opened: Vec<usize> = Vec::new();
+    let mut saw_event = false;
     for ev in sse_events(buf, 0) {
+        saw_event = true;
         let data = &buf[ev.data_start..ev.data_end];
         if data.trim_ascii() == b"[DONE]" {
             continue;
@@ -515,18 +532,21 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         };
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails, and so does a complete
-        // one that names no event type (a shape this adapter doesn't read).
+        // one that names no known event type (a shape this adapter doesn't read).
         let Ok(truncated) = walk_sse_event_raw(buf, &ev, &mut v) else {
             return Err(ParseError::Malformed("cohere stream event"));
         };
         if v.bad_index || (!truncated && v.ty.is_none() && ev.event.is_none()) {
             return Err(ParseError::Malformed("cohere stream event"));
         }
+        let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
+        if !truncated && v.found.is_empty() && !KNOWN_EVENTS.contains(&ty) {
+            return Err(ParseError::Malformed("cohere stream event"));
+        }
         if truncated {
             out.truncated = true;
         }
         out.has_logprobs |= v.has_logprobs;
-        let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
         let idx = v.index;
         let at = ev.data_start;
         if matches!(ty, b"content-start" | b"tool-call-start") {
@@ -561,6 +581,11 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             _ => {}
         }
     }
+    ensure_sse_events(
+        buf,
+        saw_event,
+        "cohere sse: non-empty body produced no events",
+    )?;
     Ok(())
 }
 

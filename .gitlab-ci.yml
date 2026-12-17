@@ -12,6 +12,24 @@ ci-verify:
     - cargo fmt --all -- --check
     - cargo clippy --workspace --all-targets --all-features -- -D warnings
     - CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
+    - |
+      if [ -z "${GITLEAKS_BIN:-}" ]; then
+        if command -v gitleaks >/dev/null 2>&1; then
+          export GITLEAKS_BIN="$(command -v gitleaks)"
+        elif [ -x /opt/homebrew/bin/gitleaks ]; then
+          export GITLEAKS_BIN=/opt/homebrew/bin/gitleaks
+        else
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64|amd64) arch="x64" ;;
+            arm64|aarch64) arch="arm64" ;;
+          esac
+          gl_dir="$(mktemp -d)"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_${os}_${arch}.tar.gz" | tar -xz -C "$gl_dir" gitleaks
+          export GITLEAKS_BIN="$gl_dir/gitleaks"
+        fi
+      fi
     - cargo test --workspace --all-features
     - cargo build --release -p busbar-hook-guardrails-plugin --features dropped-in
     - |

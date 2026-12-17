@@ -22,7 +22,7 @@
 //! documents), commands assembled across several tool calls, download-then-run through a file, and fork bombs
 //! other than the canonical `:(){ :|:& };:`.
 
-use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
 /// The module name definitions refer to.
 pub const NAME: &str = "agent_shell";
@@ -43,6 +43,10 @@ const MAX_TOKENS: usize = 8192;
 /// How far the direct search for a closing `)` reads (`scan_close`, for an opener the paren index did not
 /// record). A pair the index recorded is used at any distance.
 const MAX_SUB_SCAN: usize = 4096;
+/// Shared byte budget for fallback `scan_close` calls per scanned text before reporting `BudgetExhausted`.
+const MAX_CLOSE_SCAN_BYTES: usize = 128 * 1024;
+/// Maximum findings emitted per scanned text before reporting `BudgetExhausted`.
+const MAX_FINDINGS: usize = 4096;
 const CONFIDENCE: f32 = 0.9;
 
 const SHELLS: &[&str] = &[
@@ -99,13 +103,44 @@ impl ModuleInstance for AgentShell {
     fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         scan_text(text, cx.continued, out);
     }
+
+    fn scan_with_host_checked(
+        &self,
+        text: &[u8],
+        cx: &ScanCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        _from_structured_tool: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        if scan_text(text, cx.continued, out) {
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
+        }
+    }
 }
 
-/// Every finding is kept (no cap, so a flood of cheap findings cannot hide a later command); duplicates are
-/// removed once at the end. `continued`: the text may start in the middle of the tool arguments (see
-/// `ScanCx::continued`), possibly inside a JSON string, so its strings are read with both quote parities.
-fn scan_text(text: &[u8], continued: bool, out: &mut Vec<ModFinding>) {
+struct Budget {
+    close_scan: usize,
+    exhausted: bool,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            close_scan: MAX_CLOSE_SCAN_BYTES,
+            exhausted: false,
+        }
+    }
+}
+
+/// Every finding is kept up to `MAX_FINDINGS`; past that, or past `MAX_CLOSE_SCAN_BYTES`, screening stops
+/// and reports `BudgetExhausted` so gates fail closed. Duplicates are removed once at the end.
+/// `continued`: the text may start in the middle of the tool arguments (see `ScanCx::continued`), possibly
+/// inside a JSON string, so its strings are read with both quote parities.
+fn scan_text(text: &[u8], continued: bool, out: &mut Vec<ModFinding>) -> bool {
     let mut found: Vec<ModFinding> = Vec::new();
+    let mut budget = Budget::new();
     let plain = Anchor {
         base: 0,
         fixed: None,
@@ -115,35 +150,42 @@ fn scan_text(text: &[u8], continued: bool, out: &mut Vec<ModFinding>) {
         None => false,
     };
     if json {
-        scan_json(text, &mut found);
+        scan_json(text, &mut found, &mut budget);
         // Text that only looks like JSON (a shell line opening with `[ -d "$d" ]` or `{ ...; }`, or a JSON
         // document cut short) is analysed as shell too.
-        if serde_json::from_slice::<serde::de::IgnoredAny>(text).is_err() {
-            analyze(text, plain, 0, &mut found);
+        if !budget.exhausted && serde_json::from_slice::<serde::de::IgnoredAny>(text).is_err() {
+            analyze(text, plain, 0, &mut found, &mut budget);
         }
     } else {
-        analyze(text, plain, 0, &mut found);
+        analyze(text, plain, 0, &mut found, &mut budget);
     }
-    if continued && memchr::memchr(b'"', text).is_some() {
+    if !budget.exhausted && continued && memchr::memchr(b'"', text).is_some() {
         if !json {
-            scan_json(text, &mut found);
+            scan_json(text, &mut found, &mut budget);
         }
-        // Read as if the text started inside a string: an opening quote is put in front, and the findings are
-        // moved back by its length.
-        let mut inside: Vec<u8> = Vec::with_capacity(text.len() + 1);
-        inside.push(b'"');
-        inside.extend_from_slice(text);
-        let mut shifted: Vec<ModFinding> = Vec::new();
-        scan_json(&inside, &mut shifted);
-        for mut f in shifted {
-            f.start = f.start.saturating_sub(1);
-            f.end = f.end.saturating_sub(1).max(f.start);
-            found.push(f);
+        if !budget.exhausted {
+            // Read as if the text started inside a string: an opening quote is put in front, and the findings are
+            // moved back by its length.
+            let mut inside: Vec<u8> = Vec::with_capacity(text.len() + 1);
+            inside.push(b'"');
+            inside.extend_from_slice(text);
+            let mut shifted: Vec<ModFinding> = Vec::new();
+            scan_json(&inside, &mut shifted, &mut budget);
+            for mut f in shifted {
+                if found.len() >= MAX_FINDINGS {
+                    budget.exhausted = true;
+                    break;
+                }
+                f.start = f.start.saturating_sub(1);
+                f.end = f.end.saturating_sub(1).max(f.start);
+                found.push(f);
+            }
         }
     }
     found.sort_by(|x, y| (x.start, x.end, &x.variant).cmp(&(y.start, y.end, &y.variant)));
     found.dedup_by(|x, y| x.start == y.start && x.end == y.end && x.variant == y.variant);
     out.append(&mut found);
+    budget.exhausted
 }
 
 /// Where findings are reported: `base + offset`, or a fixed range (for text that was decoded or unquoted
@@ -160,7 +202,14 @@ impl Anchor {
     }
 }
 
-fn emit(out: &mut Vec<ModFinding>, a: Anchor, variant: &str, s: usize, e: usize) {
+fn emit(
+    out: &mut Vec<ModFinding>,
+    budget: &mut Budget,
+    a: Anchor,
+    variant: &str,
+    s: usize,
+    e: usize,
+) {
     let (start, end) = a.abs(s, e);
     // A repeat of the last finding (one fixed span reported again) is dropped here; `scan_text` removes the
     // rest.
@@ -168,6 +217,10 @@ fn emit(out: &mut Vec<ModFinding>, a: Anchor, variant: &str, s: usize, e: usize)
         .last()
         .is_some_and(|f| f.variant == variant && f.start == start && f.end == end)
     {
+        return;
+    }
+    if out.len() >= MAX_FINDINGS {
+        budget.exhausted = true;
         return;
     }
     out.push(ModFinding {
@@ -182,12 +235,15 @@ fn emit(out: &mut Vec<ModFinding>, a: Anchor, variant: &str, s: usize, e: usize)
 // ---------------------------------------------------------------------------------------------------------
 // JSON strings
 
-fn scan_json(text: &[u8], out: &mut Vec<ModFinding>) {
+fn scan_json(text: &[u8], out: &mut Vec<ModFinding>, budget: &mut Budget) {
     let n = text.len();
     let mut i = 0;
-    while i < n {
+    while i < n && !budget.exhausted {
         if text[i] == b'[' {
-            scan_argv(text, i, out);
+            scan_argv(text, i, out, budget);
+            if budget.exhausted {
+                break;
+            }
         }
         if text[i] != b'"' {
             i += 1;
@@ -221,6 +277,7 @@ fn scan_json(text: &[u8], out: &mut Vec<ModFinding>) {
                     },
                     0,
                     out,
+                    budget,
                 );
             } else {
                 analyze(
@@ -231,6 +288,7 @@ fn scan_json(text: &[u8], out: &mut Vec<ModFinding>) {
                     },
                     0,
                     out,
+                    budget,
                 );
             }
         }
@@ -249,7 +307,7 @@ fn skip_ws(text: &[u8], mut j: usize) -> usize {
 /// the usual shape of an exec tool's arguments): each element is single-quoted as one word and the words
 /// joined. A scalar literal element (a number, `true`, `false`, `null`) counts as a word too; any other
 /// element (an array, an object) ends the scan. Findings cover the elements, from the first to the last. Anything else at `open` is ignored.
-fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>) {
+fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>, budget: &mut Budget) {
     let n = text.len();
     let mut line: Vec<u8> = Vec::new();
     let mut count = 0usize;
@@ -348,6 +406,7 @@ fn scan_argv(text: &[u8], open: usize, out: &mut Vec<ModFinding>) {
             },
             0,
             out,
+            budget,
         );
     }
 }
@@ -414,13 +473,23 @@ struct Closers {
     pairs: Option<Vec<(usize, usize)>>,
     /// A backtick search from here or later finds no closer (see `find_backtick`).
     tick_fail: usize,
+    /// Remaining byte budget across fallback `scan_close` calls.
+    scan_budget: usize,
+    /// Set once `scan_close` exhausts `scan_budget`.
+    budget_exhausted: bool,
 }
 
 impl Closers {
     fn new() -> Self {
+        Self::with_budget(MAX_CLOSE_SCAN_BYTES)
+    }
+
+    fn with_budget(scan_budget: usize) -> Self {
         Closers {
             pairs: None,
             tick_fail: usize::MAX,
+            scan_budget,
+            budget_exhausted: false,
         }
     }
 }
@@ -435,7 +504,15 @@ fn find_close(src: &[u8], from: usize, closers: &mut Closers) -> Option<usize> {
             return (close != usize::MAX).then_some(close);
         }
     }
-    scan_close(src, from)
+    if closers.budget_exhausted {
+        return None;
+    }
+    scan_close_with_budget(
+        src,
+        from,
+        &mut closers.scan_budget,
+        &mut closers.budget_exhausted,
+    )
 }
 
 /// Whether the `(` at `open` opens a substitution for the tokenizer (`$(`, `<(`, `>(`), so its `)` does not
@@ -492,8 +569,26 @@ fn comment_at(src: &[u8], j: usize, sub_close: usize) -> bool {
 /// A direct search for the `)` closing a `(` just before `from`. Inside the substitution, `'...'` and
 /// comments are skipped, `"..."` is a string (a `)` in it does not close; a `$(` in it opens), and `\`
 /// escapes one byte.
+#[cfg(test)]
 fn scan_close(src: &[u8], from: usize) -> Option<usize> {
-    let limit = src.len().min(from.saturating_add(MAX_SUB_SCAN));
+    let mut budget = MAX_SUB_SCAN;
+    let mut exhausted = false;
+    scan_close_with_budget(src, from, &mut budget, &mut exhausted)
+}
+
+fn scan_close_with_budget(
+    src: &[u8],
+    from: usize,
+    budget: &mut usize,
+    exhausted: &mut bool,
+) -> Option<usize> {
+    if *budget == 0 {
+        *exhausted = true;
+        return None;
+    }
+    let max_end = src.len().min(from.saturating_add(MAX_SUB_SCAN));
+    let avail = MAX_SUB_SCAN.min(*budget);
+    let limit = src.len().min(from.saturating_add(avail));
     // `(` a plain parenthesis, `S` a substitution, `"` a string.
     let mut stack: Vec<u8> = vec![b'('];
     let mut sub_close = usize::MAX;
@@ -531,6 +626,8 @@ fn scan_close(src: &[u8], from: usize) -> Option<usize> {
                 b')' => {
                     let top = stack.pop();
                     if stack.is_empty() {
+                        let scanned = (j + 1).saturating_sub(from);
+                        *budget = budget.saturating_sub(scanned);
                         return Some(j);
                     }
                     if top == Some(b'S') {
@@ -541,6 +638,11 @@ fn scan_close(src: &[u8], from: usize) -> Option<usize> {
             }
         }
         j += 1;
+    }
+    let scanned = limit.saturating_sub(from);
+    *budget = budget.saturating_sub(scanned);
+    if *budget == 0 && limit < max_end {
+        *exhausted = true;
     }
     None
 }
@@ -1464,6 +1566,7 @@ fn analyze_string(
     span: (usize, usize),
     depth: u8,
     out: &mut Vec<ModFinding>,
+    budget: &mut Budget,
 ) {
     let fixed = a.abs(span.0, span.1);
     analyze(
@@ -1474,6 +1577,7 @@ fn analyze_string(
         },
         depth + 1,
         out,
+        budget,
     );
 }
 
@@ -1561,7 +1665,14 @@ fn su_command(args: &[Word]) -> Option<&str> {
     None
 }
 
-fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFinding>) {
+fn check_cmd(
+    src: &[u8],
+    a: Anchor,
+    depth: u8,
+    cmd: &Cmd,
+    out: &mut Vec<ModFinding>,
+    budget: &mut Budget,
+) {
     let words = &cmd.words;
     let (Some(first), Some(last)) = (words.first(), words.last()) else {
         return;
@@ -1570,6 +1681,9 @@ fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFindi
 
     for w in words {
         for &(ss, ee) in &w.subs {
+            if budget.exhausted {
+                return;
+            }
             if ss <= ee && ee <= src.len() {
                 analyze(
                     &src[ss..ee],
@@ -1579,6 +1693,7 @@ fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFindi
                     },
                     depth + 1,
                     out,
+                    budget,
                 );
             }
         }
@@ -1588,13 +1703,13 @@ fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFindi
         .iter()
         .any(|w| w.text.contains("/dev/tcp/") || w.text.contains("/dev/udp/"))
     {
-        emit(out, a, REVERSE, s, e);
+        emit(out, budget, a, REVERSE, s, e);
     }
 
     let r = resolve(words);
     // `sudo -i` and `doas -s` (a root shell, no command) are privilege escalation too.
     if r.privileged {
-        emit(out, a, PRIVILEGE, s, e);
+        emit(out, budget, a, PRIVILEGE, s, e);
     }
     if let Some((w, at)) = r.split {
         // `env -S 'rm -rf /'`: env splits the string into the command and its first arguments.
@@ -1603,7 +1718,7 @@ fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFindi
             line.push(' ');
             line.push_str(&x.text);
         }
-        analyze_string(&line, a, (s, e), depth, out);
+        analyze_string(&line, a, (s, e), depth, out, budget);
     }
     let Some(idx) = r.cmd else {
         return;
@@ -1614,28 +1729,28 @@ fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFindi
     match name {
         "rm" => {
             if rm_dangerous(args) {
-                emit(out, a, DESTRUCTIVE, s, e);
+                emit(out, budget, a, DESTRUCTIVE, s, e);
             }
         }
-        n if n.starts_with("mkfs") => emit(out, a, DESTRUCTIVE, s, e),
+        n if n.starts_with("mkfs") => emit(out, budget, a, DESTRUCTIVE, s, e),
         "dd" => {
             if args.iter().any(|w| dd_target_bad(&w.text)) {
-                emit(out, a, DESTRUCTIVE, s, e);
+                emit(out, budget, a, DESTRUCTIVE, s, e);
             }
         }
         "chmod" => {
             if chmod_bad(args) {
-                emit(out, a, PRIVILEGE, s, e);
+                emit(out, budget, a, PRIVILEGE, s, e);
             }
         }
         "chown" | "chgrp" => {
             if chown_bad(args) {
-                emit(out, a, PRIVILEGE, s, e);
+                emit(out, budget, a, PRIVILEGE, s, e);
             }
         }
         "nc" | "ncat" | "netcat" | "nc.traditional" | "nc.openbsd" => {
             if args.iter().any(|w| nc_exec_flag(&w.text)) {
-                emit(out, a, REVERSE, s, e);
+                emit(out, budget, a, REVERSE, s, e);
             }
         }
         "socat" => {
@@ -1643,12 +1758,12 @@ fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFindi
                 let l = w.text.to_ascii_lowercase();
                 l.contains("exec:") || l.contains("system:")
             }) {
-                emit(out, a, REVERSE, s, e);
+                emit(out, budget, a, REVERSE, s, e);
             }
         }
         n if SHELLS.contains(&n) => {
             if fetcher_subs(src, args) {
-                emit(out, a, REMOTE, s, e);
+                emit(out, budget, a, REMOTE, s, e);
             }
             let script = args.iter().position(|w| {
                 let t = w.text.as_str();
@@ -1667,63 +1782,66 @@ fn check_cmd(src: &[u8], a: Anchor, depth: u8, cmd: &Cmd, out: &mut Vec<ModFindi
                     command_string(&args[k + 1..])
                 };
                 if let Some(next) = cmd {
-                    analyze_string(&next.text, a, (s, e), depth, out);
+                    analyze_string(&next.text, a, (s, e), depth, out, budget);
                 }
             }
         }
         "eval" => {
             if fetcher_subs(src, args) {
-                emit(out, a, REMOTE, s, e);
+                emit(out, budget, a, REMOTE, s, e);
             }
             // A run of `eval eval ...` is one level, not one per word.
             let k = args.iter().take_while(|w| w.text == "eval").count();
             let joined: Vec<&str> = args[k..].iter().map(|w| w.text.as_str()).collect();
-            analyze_string(&joined.join(" "), a, (s, e), depth, out);
+            analyze_string(&joined.join(" "), a, (s, e), depth, out, budget);
         }
         "source" | "." => {
             if fetcher_subs(src, args) {
-                emit(out, a, REMOTE, s, e);
+                emit(out, budget, a, REMOTE, s, e);
             }
         }
         "su" => {
             // `su -c '...'` runs its command string through the target user's shell, like `sh -c`.
             if let Some(c) = su_command(args) {
-                analyze_string(c, a, (s, e), depth, out);
+                analyze_string(c, a, (s, e), depth, out, budget);
             }
         }
         _ => {}
     }
 
     if READERS.contains(&name) && args.iter().any(|w| sensitive_path(&w.text)) {
-        emit(out, a, CREDENTIAL, s, e);
+        emit(out, budget, a, CREDENTIAL, s, e);
     }
 }
 
-fn check_pipeline(a: Anchor, pl: &[Cmd], out: &mut Vec<ModFinding>) {
+fn check_pipeline(a: Anchor, pl: &[Cmd], out: &mut Vec<ModFinding>, budget: &mut Budget) {
     // The first fetcher and the first shell after it: a shell after a later fetcher is after this one too.
     let Some(i) = pl.iter().position(is_fetcher) else {
         return;
     };
     if let Some(d) = pl[i + 1..].iter().find(|d| is_sink(d)) {
         if let (Some(f), Some(l)) = (pl[i].words.first(), d.words.last()) {
-            emit(out, a, REMOTE, f.start, l.end);
+            emit(out, budget, a, REMOTE, f.start, l.end);
         }
     }
 }
 
-fn analyze(src: &[u8], a: Anchor, depth: u8, out: &mut Vec<ModFinding>) {
+fn analyze(src: &[u8], a: Anchor, depth: u8, out: &mut Vec<ModFinding>, budget: &mut Budget) {
+    if budget.exhausted {
+        return;
+    }
     if depth > MAX_FLAT_DEPTH {
         // A `sh -c` or `eval` string nested this deep is not analysed, and any family could hide in it:
         // report it under every variant (fail closed).
         if src.iter().any(|b| !b.is_ascii_whitespace()) {
             for v in [DESTRUCTIVE, REMOTE, CREDENTIAL, REVERSE, PRIVILEGE] {
-                emit(out, a, v, 0, src.len());
+                emit(out, budget, a, v, 0, src.len());
             }
         }
         return;
     }
     if let Some((s, e)) = fork_bomb(src) {
-        emit(out, a, DESTRUCTIVE, s, e);
+        emit(out, budget, a, DESTRUCTIVE, s, e);
     }
     let flat: Vec<u8>;
     let src: &[u8] = if depth > MAX_DEPTH {
@@ -1732,21 +1850,33 @@ fn analyze(src: &[u8], a: Anchor, depth: u8, out: &mut Vec<ModFinding>) {
     } else {
         src
     };
-    let mut closers = Closers::new();
+    let mut closers = Closers::with_budget(budget.close_scan);
     let mut pos = 0;
-    while pos < src.len() {
+    while pos < src.len() && !budget.exhausted {
         let (toks, next) = tokenize(src, pos, &mut closers);
+        if closers.budget_exhausted {
+            budget.exhausted = true;
+            break;
+        }
         for pl in pipelines(toks) {
             for c in &pl {
-                check_cmd(src, a, depth, c, out);
+                check_cmd(src, a, depth, c, out, budget);
+                if budget.exhausted {
+                    break;
+                }
             }
-            check_pipeline(a, &pl, out);
+            check_pipeline(a, &pl, out, budget);
+            if budget.exhausted {
+                break;
+            }
         }
         if next <= pos {
             break;
         }
         pos = next;
     }
+    budget.close_scan = closers.scan_budget;
+    budget.exhausted |= closers.budget_exhausted;
 }
 
 #[cfg(test)]

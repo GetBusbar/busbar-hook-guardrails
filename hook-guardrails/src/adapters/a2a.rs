@@ -37,8 +37,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{
-    is_text_media, push_base64_single, push_json, push_single, sse_events, tag_msg, value, Adapter,
-    Cx, ParseError, Parsed,
+    ensure_sse_events, is_text_media, push_base64_single, push_json, push_single, sse_events,
+    tag_msg, value, Adapter, Cx, ParseError, Parsed,
 };
 use crate::json::{JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -188,6 +188,8 @@ struct Doc<'b> {
     events: HashMap<EvKey, EventMeta<'b>>,
     /// Distinct events seen, in visit order (for single-event fast path and deterministic batch emission).
     event_order: Vec<EvKey>,
+    /// Output-side JSON-RPC `error.message` and `error.data..` strings at the root envelope.
+    errors: Vec<JStr>,
 }
 
 impl<'b> Doc<'b> {
@@ -200,6 +202,7 @@ impl<'b> Doc<'b> {
             artifacts: HashMap::new(),
             events: HashMap::new(),
             event_order: Vec::new(),
+            errors: Vec::new(),
         }
     }
 
@@ -406,6 +409,12 @@ impl<'b> Visitor<'b> for Doc<'b> {
                     | [PathSeg::Key(b"url" | b"uri")] => part.uri = true,
                     _ => {}
                 }
+            }
+            [PathSeg::Key(b"error"), PathSeg::Key(b"message")]
+            | [PathSeg::Key(b"error"), PathSeg::Key(b"data"), ..]
+                if !self.request && !in_body && slot == Slot::Root =>
+            {
+                self.errors.push(s);
             }
             _ => {}
         }
@@ -682,6 +691,9 @@ fn finish_event(
 
 /// Turn a read document into streams. `arts` joins artifact-update text and applies task/artifact lifecycle (streams only).
 fn emit(d: &Doc<'_>, out: &mut Parsed, mut arts: Option<&mut ArtJoin>, ev_close_at: usize) {
+    for &s in &d.errors {
+        push_single(out, d.buf, s, SpanKind::AgentMessage, true, false);
+    }
     if d.event_order.len() <= 1 {
         let ev = d.event_order.first().copied().unwrap_or((0, 0));
         let mut art_stream = None;
@@ -732,7 +744,9 @@ fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseErr
 
 fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut arts = ArtJoin::default();
+    let mut saw_event = false;
     for ev in sse_events(buf, 0) {
+        saw_event = true;
         let mut d = Doc::new(buf, false);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
@@ -740,6 +754,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, out, Some(&mut arts), ev.data_end.saturating_sub(1));
     }
+    ensure_sse_events(buf, saw_event, "a2a sse: non-empty body produced no events")?;
     Ok(())
 }
 
