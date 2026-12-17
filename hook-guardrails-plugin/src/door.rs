@@ -36,7 +36,7 @@ const M_WOULD_BLOCK: u32 = 4;
 const M_WOULD_ALERT: u32 = 5;
 const M_UNSCREENED: u32 = 6;
 
-const NO_CONTENT: &str = "guardrails: the call was lent no content (bind it with grant: ro)";
+const NO_CONTENT: &str = "guardrails: the call was lent no content (bind it with prompt: ro)";
 
 /// What one Hook revision-2 call was lent in its view.
 #[derive(Clone, Copy, Debug, Default)]

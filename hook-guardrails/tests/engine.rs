@@ -1108,7 +1108,11 @@ fn sse_window_without_a_resync_point_fails_closed() {
     i.role = Role::Gate;
     i.tail_at_start = true;
     let v = g.screen(&i, &mut Scratch::default());
-    assert_ne!(v.decision, Decision::Fail(FailReason::Malformed));
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "expected Blocked rejection, got {:?}",
+        v.decision
+    );
     assert!(
         !has(&v, Metric::Unscreened(Unscreened::ShortTail)),
         "{:?}",

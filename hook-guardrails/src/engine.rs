@@ -265,9 +265,9 @@ impl Guardrails {
             input.bytes,
             input.prior_tail,
         ) {
-            // A request body is never an AWS event stream (every adapter parses a send body as JSON): a caller's
-            // event-stream content type must not make the whole body uneditable.
-            Framing::EventStream if dir == Direction::Send => Framing::Document,
+            // A request body is never an AWS event stream or SSE stream (every adapter parses a send body as
+            // JSON): a caller-supplied streaming content type must not bypass send-direction parsing.
+            Framing::EventStream | Framing::Sse if dir == Direction::Send => Framing::Document,
             // The Bedrock adapter also recognises an unlabelled output event stream by its first bytes. A first
             // window that can't start a JSON body is framed as the adapter reads it, so edits rebuild the frames.
             Framing::Document
