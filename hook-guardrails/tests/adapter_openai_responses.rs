@@ -7,7 +7,7 @@ mod common;
 
 use busbar_hook_guardrails::adapters::{openai_responses::ADAPTER, ParseError, Parsed};
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
+    Decision, Direction, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
 };
 use common::{kind_new_texts as texts, kind_texts, spans};
 
@@ -237,18 +237,14 @@ fn request_card_is_masked_end_to_end() {
     let body = br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"card 4111 1111 1111 1111"}]}]}"#;
     let v = g.screen(
         &Input {
-            bytes: body,
-            direction: Direction::Send,
-            role: Role::Gate,
-            grant: Grant::Rw,
-            wire_format: "openai_responses",
-            content_type: "application/json",
             path: "/v1/responses",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
+            ..common::input(
+                body,
+                Direction::Send,
+                Role::Gate,
+                "openai_responses",
+                common::JSON,
+            )
         },
         &mut Scratch::default(),
     );

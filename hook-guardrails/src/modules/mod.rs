@@ -181,6 +181,46 @@ pub fn scan_form(s: &str) -> String {
     String::from_utf8_lossy(st.scan_text().0).into_owned()
 }
 
+/// The `allow_hosts` param of the URL modules (`agent_ssrf`, `exfil_markdown`, `url_exfil_shape`): `params` is
+/// `null` or an object whose only key is `allow_hosts`, an array of strings. Each entry, trimmed, is checked and
+/// canonicalised by `canon`, which returns `None` for one it refuses (`what` says what an entry must be).
+pub(crate) fn parse_allow_hosts<T>(
+    g: &str,
+    params: &serde_json::Value,
+    what: &str,
+    mut canon: impl FnMut(&str) -> Option<T>,
+) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    match params {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(m) => {
+            for (k, v) in m {
+                if k != "allow_hosts" {
+                    return Err(format!("{g}: unknown param `{k}` (only allow_hosts)"));
+                }
+                let list = v.as_array().ok_or_else(|| {
+                    format!("{g}: params.allow_hosts must be an array of strings")
+                })?;
+                for (i, e) in list.iter().enumerate() {
+                    let s = e
+                        .as_str()
+                        .ok_or_else(|| format!("{g}: params.allow_hosts[{i}] must be a string"))?
+                        .trim();
+                    out.push(canon(s).ok_or_else(|| {
+                        format!("{g}: params.allow_hosts[{i}] ({s:?}) must be {what}")
+                    })?);
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "{g}: params must be an object with optional allow_hosts"
+            ))
+        }
+    }
+    Ok(out)
+}
+
 /// Why serde_json refused a document (shared by the modules that read a body as JSON themselves).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JsonFail {

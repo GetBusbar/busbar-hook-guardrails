@@ -7,9 +7,9 @@ mod common;
 
 use busbar_hook_guardrails::adapters::{a2a, for_format, Adapter, ParseError, Parsed};
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
+    Decision, Direction, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
 };
-use common::{kind_new_texts as texts, kind_texts as spans};
+use common::{kind_new_texts as texts, kind_texts as spans, s};
 
 fn parse(bytes: &[u8], direction: Direction, content_type: &str) -> Parsed {
     let a = for_format("a2a").expect("a2a adapter");
@@ -23,10 +23,6 @@ fn try_parse(
     content_type: &str,
 ) -> Result<Parsed, ParseError> {
     common::try_parse_at(adapter, buf, direction, "/a2a", content_type)
-}
-
-fn s(kind: SpanKind, text: &str) -> (SpanKind, String) {
-    (kind, text.to_string())
 }
 
 #[test]
@@ -192,18 +188,8 @@ fn request_card_is_masked_end_to_end() {
         Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"card 4111 1111 1111 1111"}]}}}"#;
     let input = Input {
-        bytes: body,
-        direction: Direction::Send,
-        role: Role::Gate,
-        grant: Grant::Rw,
-        wire_format: "a2a",
-        content_type: "application/json",
         path: "/a2a",
-        prior_tail: b"",
-        tail_at_start: false,
-        release_len: None,
-        is_final: true,
-        deadline: None,
+        ..common::input(body, Direction::Send, Role::Gate, "a2a", common::JSON)
     };
     let v = g.screen(&input, &mut Scratch::default());
     match v.decision {

@@ -61,48 +61,21 @@ struct Ssrf {
 
 /// Open the module, validating `params`.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
-    let mut allow_exact = Vec::new();
-    let mut allow_suffix = Vec::new();
-    match cx.params {
-        serde_json::Value::Null => {}
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                if k.as_str() != "allow_hosts" {
-                    return Err(format!(
-                        "{}: unknown param {k:?} (only \"allow_hosts\" is accepted)",
-                        cx.guardrail
-                    ));
-                }
-                let arr = v.as_array().ok_or_else(|| {
-                    format!("{}: allow_hosts must be an array of strings", cx.guardrail)
-                })?;
-                for item in arr {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| {
-                            format!("{}: allow_hosts must be an array of strings", cx.guardrail)
-                        })?
-                        .trim();
-                    let bad = || {
-                        format!(
-                            "{}: allow_hosts entry is not a valid host name or IP address",
-                            cx.guardrail
-                        )
-                    };
-                    if let Some(rest) = s.strip_prefix("*.") {
-                        let c = canon_str(rest).ok_or_else(bad)?;
-                        allow_suffix.push(format!(".{c}"));
-                    } else {
-                        allow_exact.push(canon_str(s).ok_or_else(bad)?);
-                    }
-                }
-            }
-        }
-        _ => {
-            return Err(format!(
-                "{}: params must be an object such as {{\"allow_hosts\": [...]}}",
-                cx.guardrail
-            ))
+    let hosts = crate::modules::parse_allow_hosts(
+        cx.guardrail,
+        cx.params,
+        "a host name or IP address",
+        |s| match s.strip_prefix("*.") {
+            Some(rest) => canon_str(rest).map(|c| (true, format!(".{c}"))),
+            None => canon_str(s).map(|c| (false, c)),
+        },
+    )?;
+    let (mut allow_exact, mut allow_suffix) = (Vec::new(), Vec::new());
+    for (suffix, h) in hosts {
+        if suffix {
+            allow_suffix.push(h);
+        } else {
+            allow_exact.push(h);
         }
     }
     Ok(Box::new(Ssrf {
@@ -798,7 +771,11 @@ mod tests {
         let t = r#"{"url":"http://example.com\\@169.254.169.254/latest/meta-data/"}"#;
         let got = scan(t.as_bytes());
         assert!(
-            has(&got, "url", r"http://example.com\\@169.254.169.254/latest/meta-data/"),
+            has(
+                &got,
+                "url",
+                r"http://example.com\\@169.254.169.254/latest/meta-data/"
+            ),
             "{got:?}"
         );
         // Both readings external: nothing reported.

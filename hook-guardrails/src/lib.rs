@@ -20,6 +20,29 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Define a test-only thread-local `WORK` counter and `work(n)` helper (a no-op outside tests), counting `u64`
+/// unless another type is given. The work tests read `WORK` to bound a scan's work without timing it.
+macro_rules! work_counter {
+    () => {
+        work_counter!(u64);
+    };
+    ($t:ty) => {
+        #[cfg(test)]
+        thread_local! {
+            static WORK: std::cell::Cell<$t> = const { std::cell::Cell::new(0) };
+        }
+
+        #[cfg(test)]
+        fn work(n: $t) {
+            WORK.with(|w| w.set(w.get() + n));
+        }
+
+        #[cfg(not(test))]
+        #[inline(always)]
+        fn work(_: $t) {}
+    };
+}
+
 pub mod adapters;
 pub mod compile;
 pub mod def;

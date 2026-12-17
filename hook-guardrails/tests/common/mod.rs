@@ -8,11 +8,28 @@
 use base64::Engine;
 use busbar_hook_guardrails::adapters::{Adapter, Cx, ParseError, Parsed};
 use busbar_hook_guardrails::view::Stream;
-use busbar_hook_guardrails::{Direction, Grant, Guardrails, Input, Role, SpanKind};
+use busbar_hook_guardrails::{
+    Direction, Grant, Guardrails, Input, Metric, Role, SpanKind, Verdict,
+};
 
 pub const JSON: &str = "application/json";
 pub const SSE: &str = "text/event-stream";
 pub const ES: &str = "application/vnd.amazon.eventstream";
+
+/// `pii.payment-card` enforced: its default action masks.
+pub const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+/// `pii.payment-card` in monitor mode.
+pub const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
+
+/// A `(kind, text)` span, as `kind_texts` lists them.
+pub fn s(kind: SpanKind, text: &str) -> (SpanKind, String) {
+    (kind, text.to_string())
+}
+
+/// Whether the verdict counted metric `m` at least once.
+pub fn has_metric(v: &Verdict, m: Metric) -> bool {
+    v.counts.iter().any(|c| c.metric == m)
+}
 
 pub fn cx<'a>(direction: Direction, path: &'a str, content_type: &'a str) -> Cx<'a> {
     Cx {

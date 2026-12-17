@@ -32,20 +32,8 @@ enum Syntax {
     Html,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Bytes walked by the parts of a scan that must stay linear, for the work tests.
-    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn count_work(n: usize) {
-    WORK.with(|w| w.set(w.get() + n));
-}
-
-#[cfg(not(test))]
-#[inline(always)]
-fn count_work(_n: usize) {}
+// Bytes walked by the parts of a scan that must stay linear, for the work tests.
+work_counter!(usize);
 
 /// Longest link label (CommonMark allows 999 characters).
 const MAX_LABEL: usize = 999;
@@ -62,52 +50,25 @@ struct Instance {
 
 /// The `allow_hosts` param, each entry IDNA-normalised (lowercase punycode, no trailing dot) the way the `url`
 /// crate spells the host it is compared with.
-fn parse_allow(params: &serde_json::Value) -> Result<Vec<String>, String> {
-    let mut allow = Vec::new();
-    match params {
-        serde_json::Value::Null => {}
-        serde_json::Value::Object(m) => {
-            for (k, v) in m {
-                if k != "allow_hosts" {
-                    return Err(format!("unknown param `{k}` (expected `allow_hosts`)"));
-                }
-                let serde_json::Value::Array(items) = v else {
-                    return Err("`allow_hosts` must be an array of host names".to_owned());
-                };
-                for it in items {
-                    let Some(s) = it.as_str() else {
-                        return Err("`allow_hosts` entries must be strings".to_owned());
-                    };
-                    let h = s.trim().trim_start_matches("*.").trim_end_matches('.');
-                    let bad = || format!("`allow_hosts` entry `{s}` is not a bare host name");
-                    if h.is_empty()
-                        || h.bytes().any(|b| {
-                            b.is_ascii_whitespace()
-                                || matches!(b, b'/' | b':' | b'@' | b'?' | b'#' | b'\\')
-                        })
-                    {
-                        return Err(bad());
-                    }
-                    let u = Url::parse(&format!("http://{h}/")).map_err(|_| bad())?;
-                    let h = u
-                        .host_str()
-                        .map(|x| x.trim_end_matches('.').to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if h.is_empty() {
-                        return Err(bad());
-                    }
-                    allow.push(h);
-                }
-            }
+fn parse_allow(g: &str, params: &serde_json::Value) -> Result<Vec<String>, String> {
+    crate::modules::parse_allow_hosts(g, params, "a bare host name", |s| {
+        let h = s.trim_start_matches("*.").trim_end_matches('.');
+        if h.is_empty()
+            || h.bytes().any(|b| {
+                b.is_ascii_whitespace() || matches!(b, b'/' | b':' | b'@' | b'?' | b'#' | b'\\')
+            })
+        {
+            return None;
         }
-        _ => return Err("params must be an object".to_owned()),
-    }
-    Ok(allow)
+        let u = Url::parse(&format!("http://{h}/")).ok()?;
+        let h = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        (!h.is_empty()).then_some(h)
+    })
 }
 
 /// Open the module.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
-    let allow = parse_allow(cx.params)?;
+    let allow = parse_allow(cx.guardrail, cx.params)?;
     Ok(Box::new(Instance { allow }))
 }
 
@@ -170,7 +131,7 @@ impl Instance {
     /// Whether the (decoded) URL carries data and its host is not allowed. `truncated`: the URL was longer
     /// than this module reads, which is itself data-carrying, so only the scheme and host are checked.
     fn hit(&self, url: &str, truncated: bool) -> bool {
-        count_work(url.len());
+        work(url.len());
         suspicious(url, &self.allow, truncated)
     }
 
@@ -224,7 +185,7 @@ impl Instance {
                 return self.hit(&pre, true);
             }
         }
-        count_work(head.len());
+        work(head.len());
         http_like(&decode_refs(head, syntax))
     }
 
@@ -339,14 +300,14 @@ fn ref_hit(defs: &HashMap<String, bool>, l: &[u8]) -> bool {
         match l[k] {
             b'\\' => k += 1,
             b'[' | b']' => {
-                count_work(k);
+                work(k);
                 return false;
             }
             _ => {}
         }
         k += 1;
     }
-    count_work(l.len());
+    work(l.len());
     defs.get(&norm_label(l)).copied().unwrap_or(false)
 }
 
@@ -469,7 +430,7 @@ fn dest_stops(t: &[u8], closes: &HashMap<usize, usize>) -> HashMap<usize, usize>
             }
             continue;
         }
-        count_work(1);
+        work(1);
         let c = t[x];
         if is_ws(c) || c < 0x20 {
             for (s, _) in pending.drain(..) {
@@ -522,7 +483,7 @@ fn parse_inline(
                 k += 1;
             }
         }
-        count_work(k - us);
+        work(k - us);
         if k - us >= MAX_URL && k < t.len() {
             return Some((us, k, k, true));
         }
@@ -538,7 +499,7 @@ fn parse_inline(
         } else {
             let mut depth = 0usize;
             while p < t.len() && p - us < MAX_URL {
-                count_work(1);
+                work(1);
                 let c = t[p];
                 if is_ws(c) || c < 0x20 {
                     break;
@@ -578,7 +539,7 @@ fn inline_tail(t: &[u8], mut p: usize) -> Option<usize> {
     while p < t.len() && is_ws(t[p]) {
         p += 1;
     }
-    count_work(p - from);
+    work(p - from);
     if let Some(&q) = t.get(p) {
         if q == b'"' || q == b'\'' || q == b'(' {
             let close = if q == b'(' { b')' } else { q };
@@ -1285,12 +1246,12 @@ mod tests {
     #[test]
     fn r1_allow_hosts_are_idna_normalised() {
         let p = serde_json::json!({"allow_hosts": ["Bücher.de.", "*.cdn.example"]});
-        let allow = parse_allow(&p).unwrap();
+        let allow = parse_allow("g", &p).unwrap();
         assert_eq!(allow, vec!["xn--bcher-kva.de", "cdn.example"]);
         let img = "![x](https://bücher.de/p.png?d=c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY)";
         let refs: Vec<&str> = allow.iter().map(String::as_str).collect();
         assert!(run(&refs, img.as_bytes()).is_empty());
-        assert!(parse_allow(&serde_json::json!({"allow_hosts": ["a?b"]})).is_err());
+        assert!(parse_allow("g", &serde_json::json!({"allow_hosts": ["a?b"]})).is_err());
     }
 
     const B64: &str = "c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY";

@@ -4,8 +4,10 @@
 //! GAP-021-17: the documented default action of `injection.hidden-text` is strip for Unicode tag characters
 //! (ASCII smuggling) and bidi overrides (Trojan Source), end to end on a real request, not only detected.
 
+mod common;
+
 use busbar_hook_guardrails::{
-    Decision, Direction, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
+    Decision, Direction, Guardrails, Metric, RejectReason, Role, Scratch,
 };
 
 const ENFORCE: &str = r#"{"rules": {"injection.hidden-text": {"mode": "enforce"}}}"#;
@@ -14,20 +16,13 @@ fn screen(content: &str) -> busbar_hook_guardrails::Verdict {
     let g = Guardrails::open(ENFORCE.as_bytes()).expect("open");
     let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{content}"}}]}}"#);
     g.screen(
-        &Input {
-            bytes: body.as_bytes(),
-            direction: Direction::Send,
-            role: Role::Gate,
-            grant: Grant::Rw,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
+        &common::input(
+            body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "openai_chat",
+            common::JSON,
+        ),
         &mut Scratch::default(),
     )
 }

@@ -3,13 +3,20 @@
 
 //! End-to-end regression tests for all 7 release-gating P1 audit fixes.
 
+mod common;
+
 use busbar_hook_guardrails::{
     Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
-    Unscreened, Verdict,
+    Unscreened,
 };
+use common::{has_metric as has, JSON, SSE};
 
-fn has(v: &Verdict, m: Metric) -> bool {
-    v.counts.iter().any(|c| c.metric == m)
+/// A whole-body input on `/v1/chat/completions` under a read-only grant.
+fn ro<'a>(bytes: &'a [u8], dir: Direction, role: Role, wire: &'a str, ct: &'a str) -> Input<'a> {
+    Input {
+        grant: Grant::Ro,
+        ..common::input(bytes, dir, role, wire, ct)
+    }
 }
 
 #[test]
@@ -35,18 +42,9 @@ fn tool_args_schema_enforces_whole_delivery_on_windowed_gate_and_tap() {
     // Non-final window fails closed with NeedsWhole.
     let v = g.screen(
         &Input {
-            bytes: delta,
-            direction: Direction::Output,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "text/event-stream",
-            path: "/v1/chat/completions",
-            prior_tail: b"",
-            tail_at_start: false,
             release_len: Some(10),
             is_final: false,
-            deadline: None,
+            ..ro(delta, Direction::Output, Role::Gate, "openai_chat", SSE)
         },
         &mut Scratch::default(),
     );
@@ -59,18 +57,9 @@ fn tool_args_schema_enforces_whole_delivery_on_windowed_gate_and_tap() {
     // Final window with non-empty PRIOR_TAIL (continued stream) also fails closed with NeedsWhole.
     let v2 = g.screen(
         &Input {
-            bytes: delta,
-            direction: Direction::Output,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "text/event-stream",
-            path: "/v1/chat/completions",
             prior_tail: b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"get_weather\"}}]}}]}\n\n",
             tail_at_start: true,
-            release_len: None,
-            is_final: true,
-            deadline: None,
+            ..ro(delta, Direction::Output, Role::Gate, "openai_chat", SSE)
         },
         &mut Scratch::default(),
     );
@@ -85,18 +74,14 @@ fn tool_args_schema_enforces_whole_delivery_on_windowed_gate_and_tap() {
 fn block_scope_all_blocks_signed_history_and_block_scope_new_emits_shadow_counts() {
     let signed_history = br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"card 4111 1111 1111 1111","signature":"c2ln"},{"type":"text","text":"ok"}]},{"role":"user","content":"thanks"}]}"#;
     let input = Input {
-        bytes: signed_history,
-        direction: Direction::Send,
-        role: Role::Gate,
-        grant: Grant::Ro,
-        wire_format: "anthropic_messages",
-        content_type: "application/json",
         path: "/v1/messages",
-        prior_tail: b"",
-        tail_at_start: false,
-        release_len: None,
-        is_final: true,
-        deadline: None,
+        ..ro(
+            signed_history,
+            Direction::Send,
+            Role::Gate,
+            "anthropic_messages",
+            JSON,
+        )
     };
 
     // block_scope: all MUST block signed history spans.
@@ -138,20 +123,7 @@ fn encoded_payload_budget_exhaustion_fails_closed_at_gate_and_counts_at_tap() {
     )
     .expect("open");
     let v_gate = g_gate.screen(
-        &Input {
-            bytes: body,
-            direction: Direction::Send,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
+        &ro(body, Direction::Send, Role::Gate, "openai_chat", JSON),
         &mut Scratch::default(),
     );
     assert!(
@@ -171,20 +143,7 @@ fn encoded_payload_budget_exhaustion_fails_closed_at_gate_and_counts_at_tap() {
     )
     .expect("open");
     let v_tap = g_tap.screen(
-        &Input {
-            bytes: body,
-            direction: Direction::Send,
-            role: Role::Tap,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
+        &ro(body, Direction::Send, Role::Tap, "openai_chat", JSON),
         &mut Scratch::default(),
     );
     assert_eq!(v_tap.decision, Decision::Abstain);
@@ -204,20 +163,7 @@ fn encoded_payload_log_level_decoy_does_not_hide_budget_exhaustion_at_gate() {
     )
     .expect("open");
     let v = g.screen(
-        &Input {
-            bytes: body,
-            direction: Direction::Send,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
+        &ro(body, Direction::Send, Role::Gate, "openai_chat", JSON),
         &mut Scratch::default(),
     );
     assert!(
@@ -234,20 +180,13 @@ fn chat_prediction_content_is_screened_at_send_gate() {
     )
     .expect("open");
     let v = g.screen(
-        &Input {
-            bytes: br#"{"model":"m","messages":[{"role":"user","content":"refactor this"}],"prediction":{"type":"content","content":"card 4111 1111 1111 1111"}}"#,
-            direction: Direction::Send,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
+        &ro(
+            br#"{"model":"m","messages":[{"role":"user","content":"refactor this"}],"prediction":{"type":"content","content":"card 4111 1111 1111 1111"}}"#,
+            Direction::Send,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
         &mut Scratch::default(),
     );
     assert!(
@@ -278,18 +217,8 @@ fn schema_work_budget_exhaustion_surfaces_budget_exhausted_at_gate() {
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bomb","arguments":{"x":1}}}"#;
     let v = g.screen(
         &Input {
-            bytes: body,
-            direction: Direction::Send,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "mcp",
-            content_type: "application/json",
             path: "/mcp",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
+            ..ro(body, Direction::Send, Role::Gate, "mcp", JSON)
         },
         &mut Scratch::default(),
     );
@@ -335,20 +264,7 @@ fn final_truncated_json_fails_closed_at_gate_and_counts_at_tap() {
     let g_tap = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#)
         .expect("open tap");
     let body = br#"{"messages":[{"role":"user","content":"truncated"#;
-    let mut input = Input {
-        bytes: body,
-        direction: Direction::Send,
-        role: Role::Gate,
-        grant: Grant::Ro,
-        wire_format: "openai_chat",
-        content_type: "application/json",
-        path: "/v1/chat/completions",
-        prior_tail: b"",
-        tail_at_start: false,
-        release_len: None,
-        is_final: true,
-        deadline: None,
-    };
+    let mut input = ro(body, Direction::Send, Role::Gate, "openai_chat", JSON);
     let v_gate = g_gate.screen(&input, &mut Scratch::default());
     assert_eq!(v_gate.decision, Decision::Fail(FailReason::Malformed));
     assert!(has(&v_gate, Metric::Unscreened(Unscreened::UnknownFormat)));
@@ -365,6 +281,8 @@ fn final_truncated_json_fails_closed_at_gate_and_counts_at_tap() {
     assert_eq!(v_mid.decision, Decision::Abstain);
 }
 
+const GEMINI_STREAM: &str = "/v1beta/models/gemini-2.5-pro:streamGenerateContent";
+
 #[test]
 fn gemini_outer_array_rejects_leading_duplicate_and_trailing_commas() {
     let g =
@@ -380,18 +298,14 @@ fn gemini_outer_array_rejects_leading_duplicate_and_trailing_commas() {
     for body in &bad_bodies {
         let v = g.screen(
             &Input {
-                bytes: body.as_bytes(),
-                direction: Direction::Output,
-                role: Role::Gate,
-                grant: Grant::Ro,
-                wire_format: "gemini",
-                content_type: "application/json",
-                path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
-                prior_tail: b"",
-                tail_at_start: false,
-                release_len: None,
-                is_final: true,
-                deadline: None,
+                path: GEMINI_STREAM,
+                ..ro(
+                    body.as_bytes(),
+                    Direction::Output,
+                    Role::Gate,
+                    "gemini",
+                    JSON,
+                )
             },
             &mut Scratch::default(),
         );
@@ -404,18 +318,14 @@ fn gemini_outer_array_rejects_leading_duplicate_and_trailing_commas() {
     let good = format!("[{elem},{elem}]");
     let v = g.screen(
         &Input {
-            bytes: good.as_bytes(),
-            direction: Direction::Output,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "gemini",
-            content_type: "application/json",
-            path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
+            path: GEMINI_STREAM,
+            ..ro(
+                good.as_bytes(),
+                Direction::Output,
+                Role::Gate,
+                "gemini",
+                JSON,
+            )
         },
         &mut Scratch::default(),
     );
@@ -450,20 +360,7 @@ fn monitor_finding_in_tool_args_schema_does_not_suppress_budget_exhaustion() {
     .expect("open");
     let body = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"unlisted_tool","arguments":"{}"}},{"id":"2","type":"function","function":{"name":"bomb","arguments":"{\"x\":1}"}}]}}]}"#;
     let v = g.screen(
-        &Input {
-            bytes: body,
-            direction: Direction::Output,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: b"",
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
+        &ro(body, Direction::Output, Role::Gate, "openai_chat", JSON),
         &mut Scratch::default(),
     );
     assert!(
@@ -480,23 +377,19 @@ fn document_tail_at_start_parses_structurally_and_degraded_structured_gate_fails
             .expect("open");
     let head = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"cmd\":\"rm "#;
     let tail = br#"-rf /\"}"}}]}}]}"#;
+    let tail_out = ro(tail, Direction::Output, Role::Gate, "openai_chat", JSON);
+    let degraded = Input {
+        prior_tail: head,
+        ..tail_out
+    };
 
     // When `tail_at_start` is true, `prior_tail + bytes` begins at byte 0 of the JSON document:
     // the adapter reparses it structurally (not degraded) and `agent.shell` blocks the tool call.
     let v_structured = g_shell.screen(
         &Input {
-            bytes: tail,
-            direction: Direction::Output,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
             prior_tail: head,
             tail_at_start: true,
-            release_len: None,
-            is_final: true,
-            deadline: None,
+            ..tail_out
         },
         &mut Scratch::default(),
     );
@@ -513,23 +406,7 @@ fn document_tail_at_start_parses_structurally_and_degraded_structured_gate_fails
     // When `tail_at_start` is false, a continued JSON document degrades to raw text; an enforcing
     // structured guardrail (`agent.shell` or `agent.tool-acl`) MUST fail closed at a gate instead of
     // silently abstaining.
-    let v_degraded = g_shell.screen(
-        &Input {
-            bytes: tail,
-            direction: Direction::Output,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: head,
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
-        &mut Scratch::default(),
-    );
+    let v_degraded = g_shell.screen(&degraded, &mut Scratch::default());
     assert_eq!(
         v_degraded.decision,
         Decision::Fail(FailReason::Malformed),
@@ -545,23 +422,7 @@ fn document_tail_at_start_parses_structurally_and_degraded_structured_gate_fails
         }"#,
     )
     .expect("open");
-    let v_acl = g_acl.screen(
-        &Input {
-            bytes: tail,
-            direction: Direction::Output,
-            role: Role::Gate,
-            grant: Grant::Ro,
-            wire_format: "openai_chat",
-            content_type: "application/json",
-            path: "/v1/chat/completions",
-            prior_tail: head,
-            tail_at_start: false,
-            release_len: None,
-            is_final: true,
-            deadline: None,
-        },
-        &mut Scratch::default(),
-    );
+    let v_acl = g_acl.screen(&degraded, &mut Scratch::default());
     assert_eq!(
         v_acl.decision,
         Decision::Fail(FailReason::Malformed),

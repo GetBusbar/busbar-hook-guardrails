@@ -16,25 +16,6 @@ use crate::json::{self, JStr, PathSeg};
 use crate::types::{Direction, SpanKind};
 use crate::view::{Enc, Stream};
 
-/// Define a test-only thread-local `WORK` counter and `work(n: u64)` helper (a no-op outside tests).
-macro_rules! work_counter {
-    () => {
-        #[cfg(test)]
-        thread_local! {
-            static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-        }
-
-        #[cfg(test)]
-        fn work(n: u64) {
-            WORK.with(|w| w.set(w.get() + n));
-        }
-
-        #[cfg(not(test))]
-        #[inline(always)]
-        fn work(_: u64) {}
-    };
-}
-
 pub mod a2a;
 pub mod anthropic;
 pub mod bedrock;

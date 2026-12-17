@@ -12,7 +12,7 @@ use busbar_hook_guardrails::adapters::{
     ParseError, Parsed,
 };
 use busbar_hook_guardrails::{
-    Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
+    Decision, Direction, FailReason, Guardrails, Input, Metric, RejectReason, Role, Scratch,
     SpanKind, Unscreened,
 };
 use common::{
@@ -564,18 +564,16 @@ fn gemini_tail_at_start_window_blocks_without_signed_flag() {
     let tail = gemini_event("hello ");
     let bytes = gemini_event("card 4111 1111 1111 1111 thanks");
     let mut i = Input {
-        bytes: bytes.as_bytes(),
-        direction: Direction::Output,
-        role: Role::Gate,
-        grant: Grant::Rw,
-        wire_format: "gemini",
-        content_type: SSE,
         path: GEMINI_STREAM,
         prior_tail: tail.as_bytes(),
         tail_at_start: true,
-        release_len: None,
-        is_final: true,
-        deadline: None,
+        ..common::input(
+            bytes.as_bytes(),
+            Direction::Output,
+            Role::Gate,
+            "gemini",
+            SSE,
+        )
     };
     let signed = |v: &busbar_hook_guardrails::Verdict| {
         v.counts

@@ -12,10 +12,7 @@ use busbar_hook_guardrails::{
     Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
     Unscreened, Verdict,
 };
-use common::{input, JSON, SSE};
-
-const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
-const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
+use common::{has_metric as has, input, ENFORCE_CARD, JSON, MONITOR_CARD, SSE};
 
 fn chat_input<'a>(bytes: &'a [u8], dir: Direction, role: Role, ct: &'a str) -> Input<'a> {
     input(bytes, dir, role, "openai_chat", ct)
@@ -52,10 +49,6 @@ fn path_input<'a>(
         path,
         ..input(bytes, dir, role, wire, ct)
     }
-}
-
-fn has(v: &Verdict, m: Metric) -> bool {
-    v.counts.iter().any(|c| c.metric == m)
 }
 
 fn n(v: &Verdict, m: Metric) -> usize {

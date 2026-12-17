@@ -7,7 +7,7 @@ mod common;
 
 use busbar_hook_guardrails::adapters::{mcp, Adapter, ParseError, Parsed};
 use busbar_hook_guardrails::{Direction, SpanKind};
-use common::{kind_new_texts as texts, kind_texts as spans};
+use common::{kind_new_texts as texts, kind_texts as spans, s};
 
 fn try_parse(
     adapter: &dyn Adapter,
@@ -28,10 +28,6 @@ fn send(body: &str) -> Vec<(SpanKind, String)> {
 
 fn output(body: &str) -> Vec<(SpanKind, String)> {
     spans(&parse(body, Direction::Output, common::JSON))
-}
-
-fn s(kind: SpanKind, text: &str) -> (SpanKind, String) {
-    (kind, text.to_string())
 }
 
 #[test]

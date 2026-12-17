@@ -45,48 +45,24 @@ const DATA_KEYS: &[&str] = &[
 /// Open the module. Optional param: `allow_hosts`, an array of host names.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let g = cx.guardrail;
-    let mut allow: Vec<String> = Vec::new();
-    match cx.params {
-        serde_json::Value::Null => {}
-        serde_json::Value::Object(m) => {
-            for (k, v) in m {
-                if k != "allow_hosts" {
-                    return Err(format!("{g}: unknown param `{k}` (only allow_hosts)"));
-                }
-                let list = v.as_array().ok_or_else(|| {
-                    format!("{g}: params.allow_hosts must be an array of strings")
-                })?;
-                if list.len() > MAX_ALLOW {
-                    return Err(format!(
-                        "{g}: params.allow_hosts has {} entries, at most {MAX_ALLOW}",
-                        list.len()
-                    ));
-                }
-                for (i, e) in list.iter().enumerate() {
-                    let s = e
-                        .as_str()
-                        .ok_or_else(|| format!("{g}: params.allow_hosts[{i}] must be a string"))?;
-                    let h = s.trim().trim_start_matches("*.").trim_end_matches('.');
-                    if h.is_empty()
-                        || h.len() > 253
-                        || !h
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-                    {
-                        return Err(format!(
-                            "{g}: params.allow_hosts[{i}] must be a bare host name such as example.com"
-                        ));
-                    }
-                    allow.push(h.to_ascii_lowercase());
-                }
-            }
-        }
-        _ => {
-            return Err(format!(
-                "{g}: params must be an object with optional allow_hosts (got {})",
-                cx.params
-            ))
-        }
+    let allow = crate::modules::parse_allow_hosts(
+        g,
+        cx.params,
+        "a bare host name such as example.com",
+        |s| {
+            let h = s.trim_start_matches("*.").trim_end_matches('.');
+            let ok = !h.is_empty()
+                && h.len() <= 253
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            ok.then(|| h.to_ascii_lowercase())
+        },
+    )?;
+    if allow.len() > MAX_ALLOW {
+        return Err(format!(
+            "{g}: params.allow_hosts has {} entries, at most {MAX_ALLOW}",
+            allow.len()
+        ));
     }
     Ok(Box::new(ExfilShape { allow }))
 }
