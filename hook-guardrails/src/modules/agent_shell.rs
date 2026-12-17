@@ -482,10 +482,6 @@ struct Closers {
 }
 
 impl Closers {
-    fn new() -> Self {
-        Self::with_budget(MAX_CLOSE_SCAN_BYTES)
-    }
-
     fn with_budget(scan_budget: usize) -> Self {
         Closers {
             pairs: None,

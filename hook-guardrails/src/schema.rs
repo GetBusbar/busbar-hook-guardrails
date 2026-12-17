@@ -63,15 +63,6 @@ enum SchemaNum {
     Float(f64),
 }
 
-impl SchemaNum {
-    fn to_f64(self) -> f64 {
-        match self {
-            SchemaNum::Int(i) => i as f64,
-            SchemaNum::Float(f) => f,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Decimal {
     mantissa: u128,
