@@ -5,8 +5,9 @@
 //!
 //! Layers, most specific first: operator keys, then the pack's keys, then the definition default. Inside each
 //! layer: variant (`id/variant`) > glob (`id/prefix*`) > family (`@family`) > guardrail (`id`) > prefix
-//! (`category.*`). The first layer that sets a field wins. Inside one layer, `action_by_kind[kind]` beats
-//! `action`. A `protected` variant can only be strengthened (or set `off`) by keys broader than its exact key.
+//! (`category.*`). The first layer that sets a field wins, and inside a layer the most specific key that sets
+//! a field wins. On the same key, `action_by_kind[kind]` beats `action`. A `protected` variant can only be
+//! strengthened (or set `off`) by keys broader than its exact key.
 
 use std::collections::BTreeMap;
 
@@ -37,7 +38,7 @@ pub struct RuleSettings {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SignedFinding {
-    /// Count only (default).
+    /// No special signed-span rejection; a `block` action still blocks (default).
     #[default]
     Log,
     /// Refuse.
@@ -507,6 +508,60 @@ mod tests {
             u16::MAX,
         );
         assert!(!r.any_enforcing());
+
+        // Action half of `protected` resolution on Output (def_action = block):
+        // Broad `action: log` falls back to the definition default (`block`).
+        for key in [
+            r#"{"secrets.*": {"action": "log"}}"#,
+            r#"{"secrets.private-key": {"action": "log"}}"#,
+        ] {
+            let r = resolve(
+                &rules(key),
+                None,
+                Some(pack),
+                def,
+                v,
+                Direction::Output,
+                u16::MAX,
+            );
+            assert_eq!(
+                r.per_kind[SpanKind::Assistant.idx()],
+                (Mode::Enforce, Action::Block),
+                "{key} weakened protected header action"
+            );
+        }
+
+        // Broad `action: off` still disables the protected variant.
+        let r_off = resolve(
+            &rules(r#"{"secrets.*": {"action": "off"}}"#),
+            None,
+            Some(pack),
+            def,
+            v,
+            Direction::Output,
+            u16::MAX,
+        );
+        assert_eq!(
+            r_off.per_kind[SpanKind::Assistant.idx()],
+            (Mode::Enforce, Action::Off)
+        );
+        assert!(!r_off.any_enforcing());
+
+        // Exact key `action: log` weakens the protected variant.
+        let r_exact = resolve(
+            &rules(r#"{"secrets.private-key/header": {"action": "log"}}"#),
+            None,
+            Some(pack),
+            def,
+            v,
+            Direction::Output,
+            u16::MAX,
+        );
+        assert_eq!(
+            r_exact.per_kind[SpanKind::Assistant.idx()],
+            (Mode::Enforce, Action::Log)
+        );
+        assert!(!r_exact.any_enforcing());
     }
 
     #[test]

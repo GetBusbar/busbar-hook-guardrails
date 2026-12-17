@@ -36,7 +36,7 @@
 //! - **InvokeModelWithResponseStream:** event-stream `chunk` frames carry `{"bytes": base64(Anthropic event)}`.
 //!   The events are decoded and joined per block index, but the spans are marked **signed** (read-only): a
 //!   value inside base64-wrapped JSON inside a length-prefixed frame can't be spliced by the byte-level
-//!   rewriter, so findings there are logged (or blocked with `signed_finding: block`), never masked. Besides the
+//!   rewriter, so they are never masked (`block` actions still block, and `signed_finding: block` refuses any enforcing finding). Besides the
 //!   joined deltas, citation `cited_text` (`citations_delta`, `content_block.citations[]`), strings inside a
 //!   `content_block.input`, server tool results in `content_block.content` (with search result titles and a
 //!   text editor replace's diff `lines`), and the text, thinking and tool input of blocks in a `message_start`

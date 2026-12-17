@@ -63,13 +63,107 @@ enum SchemaNum {
     Float(f64),
 }
 
-impl SchemaNum {
-    fn to_f64(self) -> f64 {
-        match self {
-            SchemaNum::Int(i) => i as f64,
-            SchemaNum::Float(f) => f,
+#[derive(Clone, Copy, Debug)]
+struct Decimal {
+    mantissa: u128,
+    exp: i32,
+}
+
+fn parse_decimal_str(s: &str) -> Option<Decimal> {
+    let s = s.trim();
+    let s = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    let (mantissa_str, exp_part) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], s[i + 1..].parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (int_part, frac_part) = match mantissa_str.find('.') {
+        Some(i) => (&mantissa_str[..i], &mantissa_str[i + 1..]),
+        None => (mantissa_str, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac_len = i32::try_from(frac_part.len()).ok()?;
+    let mut exp = exp_part.checked_sub(frac_len)?;
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed_start = digits.trim_start_matches('0');
+    let trimmed = trimmed_start.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return Some(Decimal {
+            mantissa: 0,
+            exp: 0,
+        });
+    }
+    let trailing_zeros = i32::try_from(trimmed_start.len() - trimmed.len()).ok()?;
+    exp = exp.checked_add(trailing_zeros)?;
+    let mantissa = trimmed.parse::<u128>().ok()?;
+    Some(Decimal { mantissa, exp })
+}
+
+fn mul_mod(mut a: u128, mut b: u128, m: u128) -> u128 {
+    if m == 0 {
+        return 0;
+    }
+    a %= m;
+    b %= m;
+    let mut res = 0u128;
+    while b > 0 {
+        if b & 1 == 1 {
+            res = match res.checked_add(a) {
+                Some(s) if s < m => s,
+                Some(s) => s - m,
+                None => res - (m - a),
+            };
+        }
+        b >>= 1;
+        if b > 0 {
+            a = match a.checked_add(a) {
+                Some(s) if s < m => s,
+                Some(s) => s - m,
+                None => a - (m - a),
+            };
         }
     }
+    res
+}
+
+fn pow10_mod(mut exp: u32, m: u128) -> u128 {
+    let mut base = 10u128 % m;
+    let mut res = 1u128 % m;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            res = mul_mod(res, base, m);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = mul_mod(base, base, m);
+        }
+    }
+    res
+}
+
+fn is_decimal_multiple_of(num: Decimal, div: Decimal) -> bool {
+    if div.mantissa == 0 {
+        return false;
+    }
+    if num.mantissa == 0 {
+        return true;
+    }
+    if num.exp < div.exp {
+        return false;
+    }
+    let diff = (num.exp - div.exp) as u32;
+    mul_mod(num.mantissa, pow10_mod(diff, div.mantissa), div.mantissa) == 0
 }
 
 fn parse_num(n: &serde_json::Number) -> Option<SchemaNum> {
@@ -227,7 +321,7 @@ struct ObjSchema {
     maximum: Option<SchemaNum>,
     exclusive_minimum: Option<SchemaNum>,
     exclusive_maximum: Option<SchemaNum>,
-    multiple_of: Option<SchemaNum>,
+    multiple_of: Option<(SchemaNum, Option<Decimal>)>,
     all_of: Vec<usize>,
     any_of: Option<Vec<usize>>,
     one_of: Option<Vec<usize>>,
@@ -258,14 +352,91 @@ fn type_bit(name: &str) -> Result<u8, String> {
     }
 }
 
+/// Translate ECMA-262 shorthand escapes (`\d`, `\D`, `\w`, `\W`, `\b`) to ASCII forms for `regex_automata`.
+fn translate_ecma_regex(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len() + 16);
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if let Some(&next) = chars.get(i + 1) {
+                if in_class {
+                    match next {
+                        'd' => out.push_str("0-9"),
+                        'w' => out.push_str("0-9A-Za-z_"),
+                        'D' => out.push_str("[^0-9]"),
+                        'W' => out.push_str("[^0-9A-Za-z_]"),
+                        _ => {
+                            out.push('\\');
+                            out.push(next);
+                        }
+                    }
+                } else {
+                    match next {
+                        'd' => out.push_str("(?-u:\\d)"),
+                        'w' => out.push_str("(?-u:\\w)"),
+                        'D' => out.push_str("[^0-9]"),
+                        'W' => out.push_str("[^0-9A-Za-z_]"),
+                        'b' => out.push_str("(?-u:\\b)"),
+                        _ => {
+                            out.push('\\');
+                            out.push(next);
+                        }
+                    }
+                }
+                class_start = false;
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        if !in_class {
+            if c == '[' {
+                in_class = true;
+                class_start = true;
+            }
+            out.push(c);
+        } else {
+            if c == '[' && chars.get(i + 1) == Some(&':') {
+                if let Some(end) = (i + 2..chars.len().saturating_sub(1))
+                    .find(|&k| chars[k] == ':' && chars[k + 1] == ']')
+                {
+                    out.extend(&chars[i..=end + 1]);
+                    class_start = false;
+                    i = end + 2;
+                    continue;
+                }
+            }
+            if c == '^' && class_start {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if c == ']' && !class_start {
+                in_class = false;
+            }
+            class_start = false;
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn compile_regex(pat: &str) -> Result<Regex, String> {
+    let translated = translate_ecma_regex(pat);
     Regex::builder()
         .configure(
             Regex::config()
                 .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
                 .hybrid_cache_capacity(REGEX_SIZE_LIMIT),
         )
-        .build(pat)
+        .build(&translated)
         .map_err(|e| format!("invalid regex pattern {pat:?}: {e}"))
 }
 
@@ -370,6 +541,7 @@ struct Compiler<'a> {
     root: &'a Value,
     nodes: Vec<Node>,
     refs: HashMap<String, usize>,
+    ignore_ref_siblings: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -424,6 +596,9 @@ impl<'a> Compiler<'a> {
                         .as_str()
                         .ok_or_else(|| "$ref must be a string".to_owned())?;
                     o.ref_target = Some(self.compile_ref(ptr, depth)?);
+                    if self.ignore_ref_siblings {
+                        return Ok(Node::Obj(Box::new(o)));
+                    }
                 }
                 if let Some(t) = m.get("type") {
                     o.types = Some(match t {
@@ -592,7 +767,10 @@ impl<'a> Compiler<'a> {
                     if !positive {
                         return Err("multipleOf must be strictly positive".to_owned());
                     }
-                    o.multiple_of = Some(d);
+                    let dec = n
+                        .as_number()
+                        .and_then(|num| parse_decimal_str(&num.to_string()));
+                    o.multiple_of = Some((d, dec));
                 }
                 if let Some(all) = m.get("allOf") {
                     let arr = all
@@ -641,17 +819,32 @@ impl<'a> Compiler<'a> {
     }
 }
 
+fn is_legacy_draft(root: &Value) -> Result<bool, String> {
+    let Some(s) = root.as_object().and_then(|m| m.get("$schema")) else {
+        return Ok(false);
+    };
+    let uri = s
+        .as_str()
+        .ok_or_else(|| "$schema must be a string".to_owned())?;
+    Ok(uri.contains("draft-07")
+        || uri.contains("draft-06")
+        || uri.contains("draft-04")
+        || uri.contains("draft-03"))
+}
+
 impl Schema {
     /// Compile a JSON Schema value, rejecting remote references and invalid keywords.
     pub(crate) fn compile(root: &Value) -> Result<Schema, String> {
         if !root.is_object() && !root.is_boolean() {
             return Err("schema must be an object or boolean".to_owned());
         }
+        let ignore_ref_siblings = is_legacy_draft(root)?;
         check_refs(root, 0)?;
         let mut compiler = Compiler {
             root,
             nodes: Vec::new(),
             refs: HashMap::new(),
+            ignore_ref_siblings,
         };
         let root_idx = compiler.compile_ref("#", 0)?;
         Ok(Schema {
@@ -892,7 +1085,7 @@ impl Schema {
                         return Ok(false);
                     }
                 }
-                if let Some(d) = o.multiple_of {
+                if let Some((d, d_dec)) = o.multiple_of {
                     match (n, d) {
                         (SchemaNum::Int(ni), SchemaNum::Int(di)) => {
                             if ni % di != 0 {
@@ -900,9 +1093,14 @@ impl Schema {
                             }
                         }
                         _ => {
-                            let q = n.to_f64() / d.to_f64();
-                            if !q.is_finite() || (q - q.round()).abs() > 1e-9 * q.abs().max(1.0) {
-                                return Ok(false);
+                            let n_dec = parse_decimal_str(&num.to_string());
+                            match (n_dec, d_dec) {
+                                (Some(nd), Some(dd)) => {
+                                    if !is_decimal_multiple_of(nd, dd) {
+                                        return Ok(false);
+                                    }
+                                }
+                                _ => return Ok(false),
                             }
                         }
                     }
@@ -1172,5 +1370,59 @@ mod tests {
             Schema::compile(&json!({"type": "array", "uniqueItems": true})).expect("compile");
         let big: Value = Value::Array((0..200).map(Value::from).collect());
         assert_eq!(uniq.validate(&big), Err(BudgetExhausted));
+    }
+
+    #[test]
+    fn non_integer_multiple_of_uses_exact_decimals_at_large_quotients() {
+        let s = Schema::compile(&json!({"type": "number", "multipleOf": 0.01})).expect("compile");
+        assert!(!s.is_valid(&json!(10_000_000.005)));
+        assert!(s.is_valid(&json!(10_000_000.01)));
+        assert!(s.is_valid(&json!(0.3)));
+
+        let s1 = Schema::compile(&json!({"type": "number", "multipleOf": 1})).expect("compile");
+        assert!(!s1.is_valid(&json!(600_000_000.5)));
+        assert!(s1.is_valid(&json!(600_000_000.0)));
+    }
+
+    #[test]
+    fn ecma_shorthand_classes_reject_non_ascii_digits_and_words() {
+        let s =
+            Schema::compile(&json!({"type": "string", "pattern": r"^\d{4}$"})).expect("compile");
+        assert!(s.is_valid(&json!("1234")));
+        // Arabic-Indic digits (U+0661..U+0664) must not match ECMA-262 `\d`.
+        assert!(!s.is_valid(&json!("\u{0661}\u{0662}\u{0663}\u{0664}")));
+
+        let sw = Schema::compile(&json!({"type": "string", "pattern": r"^\w+$"})).expect("compile");
+        assert!(sw.is_valid(&json!("abc_1")));
+        assert!(!sw.is_valid(&json!("café")));
+
+        let sd = Schema::compile(&json!({"type": "string", "pattern": r"^\D+$"})).expect("compile");
+        assert!(!sd.is_valid(&json!("1")));
+        assert!(sd.is_valid(&json!("\u{0661}")));
+    }
+
+    #[test]
+    fn draft_07_ignores_ref_siblings_while_2020_12_enforces_them() {
+        let draft07 = Schema::compile(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+                "base": { "type": "object", "properties": { "id": { "type": "integer" } } }
+            },
+            "$ref": "#/definitions/base",
+            "additionalProperties": false
+        }))
+        .expect("compile");
+        assert!(draft07.is_valid(&json!({"id": 1})));
+
+        let draft2020 = Schema::compile(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {
+                "base": { "type": "object", "properties": { "id": { "type": "integer" } } }
+            },
+            "$ref": "#/$defs/base",
+            "additionalProperties": false
+        }))
+        .expect("compile");
+        assert!(!draft2020.is_valid(&json!({"id": 1})));
     }
 }

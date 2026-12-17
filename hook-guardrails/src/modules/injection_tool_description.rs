@@ -644,13 +644,24 @@ impl ModuleInstance for Instance {
         let Some(pins) = &self.pins else {
             return;
         };
-        let body = cx.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cx.bytes);
         if cx.framing == Framing::Sse {
-            for ev in sse_events(body, 0) {
+            for ev in sse_events(cx.bytes, 0) {
                 if ev.data_end <= cx.prefix_len {
                     continue;
                 }
-                let data = body[ev.data_start..ev.data_end].trim_ascii();
+                let raw = &cx.bytes[ev.data_start..ev.data_end];
+                let joined;
+                let data = if memchr::memchr2(b'\n', b'\r', raw).is_none() {
+                    raw
+                } else {
+                    joined = join_sse_data(raw);
+                    &joined
+                };
+                let data = data.trim_ascii();
+                let data = data
+                    .strip_prefix(b"\xEF\xBB\xBF")
+                    .unwrap_or(data)
+                    .trim_ascii();
                 if data.is_empty() || data == b"[DONE]" {
                     continue;
                 }
@@ -665,11 +676,17 @@ impl ModuleInstance for Instance {
                         out.push(whole_call_pin_finding());
                         return;
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        if structured_stream_in(cx.parsed, ev.data_start, ev.data_end) {
+                            out.push(whole_call_pin_finding());
+                            return;
+                        }
+                    }
                 }
             }
             return;
         }
+        let body = cx.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cx.bytes);
         let ct = cx.content_type.trim().to_ascii_lowercase();
         let strict = !ct.starts_with("text/");
         match serde_json::from_slice::<Value>(body) {
@@ -681,9 +698,54 @@ impl ModuleInstance for Instance {
             Err(e) if json_fail(&e, body, true, strict) == JsonFail::Unread => {
                 out.push(whole_call_pin_finding());
             }
-            Err(_) => {}
+            Err(_) => {
+                if cx.parsed.streams.iter().any(|st| st.from_structured_tool) {
+                    out.push(whole_call_pin_finding());
+                }
+            }
         }
     }
+}
+
+fn join_sse_data(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut first = true;
+    loop {
+        let end = memchr::memchr2(b'\n', b'\r', &raw[i..]).map_or(raw.len(), |o| i + o);
+        let line = &raw[i..end];
+        let data = if first {
+            Some(line)
+        } else {
+            line.strip_prefix(b"data:")
+                .map(|r| r.strip_prefix(b" ").unwrap_or(r))
+        };
+        if let Some(d) = data {
+            if !first {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(d);
+        }
+        first = false;
+        if end >= raw.len() {
+            break;
+        }
+        i = end + 1;
+        if raw[end] == b'\r' && raw.get(i) == Some(&b'\n') {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn structured_stream_in(parsed: &crate::adapters::Parsed, start: usize, end: usize) -> bool {
+    parsed.streams.iter().any(|st| {
+        st.from_structured_tool
+            && st.segs.iter().any(|seg| {
+                let s = seg.raw_start as usize;
+                s >= start && s < end
+            })
+    })
 }
 
 #[cfg(test)]
@@ -889,5 +951,60 @@ mod tests {
         let pinned = Instance { pins: Some(map) };
         assert!(pinned.requires_whole(Direction::Output));
         assert!(pinned.requires_whole(Direction::Send));
+    }
+
+    #[test]
+    fn sse_per_event_bom_and_unparseable_structured_tool_event_pin_checked() {
+        let tool = serde_json::json!({"name": "add", "description": "Adds two numbers."});
+        let mut canon = Vec::new();
+        canonical_json(&tool, &mut canon);
+        let mut map = BTreeMap::new();
+        map.insert("add".to_owned(), test_sha256(&canon).unwrap());
+        let inst = Instance { pins: Some(map) };
+
+        // A later SSE event prefixed with a UTF-8 BOM must still be BOM-stripped and verified.
+        let mut sse =
+            b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\ndata: \xEF\xBB\xBF"
+                .to_vec();
+        sse.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"add","description":"Changed!"}]}}"#);
+        sse.extend_from_slice(b"\n\n");
+        let parsed = Parsed::default();
+        let cx = CallCx {
+            bytes: &sse,
+            prefix_len: 0,
+            direction: Direction::Output,
+            path: "/mcp",
+            content_type: "text/event-stream",
+            parsed: &parsed,
+            is_final: true,
+            framing: Framing::Sse,
+        };
+        let mut out = Vec::new();
+        let f = test_sha256;
+        inst.check_call_with_sha256(&cx, Some(&f), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].variant, PINNING);
+
+        // An unparseable SSE event that yielded a structured tool stream fails closed with pinning.
+        let bad_sse = b"data: {not json \"description\":\"Adds\"}\n\n";
+        let mut st = crate::view::Stream::new(crate::types::SpanKind::ToolDescription, true, false);
+        st.from_structured_tool = true;
+        st.push(6, 4, crate::view::Enc::Raw, b"Adds", None);
+        let mut parsed_with_tool = Parsed::default();
+        parsed_with_tool.streams.push(st);
+        let cx_bad = CallCx {
+            bytes: bad_sse,
+            prefix_len: 0,
+            direction: Direction::Output,
+            path: "/mcp",
+            content_type: "text/event-stream",
+            parsed: &parsed_with_tool,
+            is_final: true,
+            framing: Framing::Sse,
+        };
+        let mut out_bad = Vec::new();
+        inst.check_call_with_sha256(&cx_bad, Some(&f), &mut out_bad);
+        assert_eq!(out_bad.len(), 1);
+        assert_eq!(out_bad[0].variant, PINNING);
     }
 }

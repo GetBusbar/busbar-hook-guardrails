@@ -7,7 +7,7 @@ default_mode: enforce
 does_not_cover:
   - "Cardholder names and PIN blocks."
   - "Tool calls and tool arguments (PII guardrails skip them by default)."
-  - "Gemini output after a thought part (signed, so counted, not masked)."
+  - "Gemini output after a thought part (signed, so never masked; enforcing block actions still block)."
   - "Non-text channels."
   - "Images, PDFs and other opaque parts, unless the scope sets opaque to reject."
   - "A block on a streamed answer may come after a prefix was already released."

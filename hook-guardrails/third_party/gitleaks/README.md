@@ -83,8 +83,10 @@ in `build/gitleaks.rs` (longest rule-id prefix wins):
 4. **Global stopwords** (`014df517-39d1-4453-b7b3-9930c563627c`, `abcdefghijklmnopqrstuvwxyz`) are added to every
    rule's allowlist, checked case-insensitively against the secret, as in Gitleaks.
 5. **Global allowlist regexes** (13) are applied to every rule's secret through `GLOBAL_ALLOW` in
-   `src/gitleaks.rs`, translated as in item 7. As in Gitleaks, `(?i)^true|false|null$` is only partly anchored:
-   a secret starting with `true`, containing `false` or ending with `null` is allowed. This is kept for parity.
+   `src/gitleaks.rs`, translated as in item 7. As a deliberate parity difference, `(?i)^true|false|null$`
+   is translated as `(?i)^(?:true|false|null)$` (fully anchored: only the whole-secret tokens `true`,
+   `false`, or `null` are allowed, not a candidate that merely starts with `true`, contains `false`, or
+   ends with `null`).
 6. **Inline `gitleaks:allow` comments are not honoured.** Gitleaks skips findings on a line that contains it; a
    prompt or tool result has no such convention.
 
@@ -105,46 +107,14 @@ in `build/gitleaks.rs` (longest rule-id prefix wins):
    is `<` the minimum, so a secret exactly at the minimum is reported here.
 9. **Keywords** are matched per span (Gitleaks: per file fragment), case-insensitively, as a prefilter.
 
-### Repeat caps
+### Repeat handling
 
-10. Every pattern must have a bounded maximum length (GUARDRAILS §1.1), so unbounded repeats (`*`, `+`, `{n,}`)
-    are capped. Allowlist patterns keep their repeats (they only run on a candidate's secret, match or line). Caps:
-
-    | Repeated atom | Cap |
-    |---|---|
-    | `{n,}` with `n` ≥ 64 (key and token bodies) | 8192 |
-    | whitespace (`\s`, `[ \t]`, `[\r\n]`) | 64 |
-    | an ASCII class or literal | 4096 |
-    | any character (`.`) or a negated class | 256 (each copy compiles to several UTF-8 states) |
-
-    A value longer than its cap is not matched. Rules changed:
-
-    | Rule | Gitleaks | Here |
-    |---|---|---|
-    | `1password-service-account-token` | `[a-zA-Z0-9+/]{250,}` | `{250,8192}` |
-    | `curl-auth-header` | `.*?` (3, one inside `{1,5}`) | `.{0,256}?` |
-    | | `[a-z0-9+/]{8,}` (2), `[\w=~@.+/-]{8,}` (6) | `{8,4096}` |
-    | | `[a-z]+` (2) | `{1,4096}` |
-    | `curl-auth-user` | `.*` (3, one inside `{1,5}`) | `.{0,256}` |
-    | | `[^"]{3,}`, `[^:"]{3,}`, `[^']{3,}`, `[^:']{3,}` (10) | `{3,256}` |
-    | | `[\w$@.-]+`, `[\w${}@.-]+` | `{1,4096}` |
-    | `facebook-page-access-token` | `[a-z0-9]{100,}` | `{100,8192}` |
-    | `flyio-access-token` | `[a-zA-Z0-9+\/]{100,}` (2) | `{100,8192}` |
-    | `freemius-secret-key` | `\s*` (2) | `{0,64}` |
-    | `jwt` | `[a-zA-Z0-9]{17,}`, `[a-zA-Z0-9\/\\_-]{17,}` | `{17,4096}` |
-    | | `[a-zA-Z0-9\/\\_-]{10,}` | `{10,4096}` |
-    | `jwt-base64` | `[a-zA-Z0-9\/\\_+\-\r\n]{40,}` | `{40,4096}` |
-    | `kubernetes-secret-yaml` | `[ \t]*` (6), `\s+` (4) | `{0,64}`, `{1,64}` |
-    | | `[\w.-]+` (2), `[ \t\w"\|$:=,.-]+` (2) | `{1,4096}` |
-    | | `[a-z0-9+/]{10,}` (2) | `{10,4096}` |
-    | `microsoft-teams-webhook` | `[a-z0-9]+` | `{1,4096}` |
-    | `nuget-config-password` | `\s*` (2) | `{0,64}` |
-    | | `.{8,}` | `.{8,256}` |
-    | `private-key` | `[\s\S-]{64,}?` | `{64,8192}?` (a PEM or PGP block over 8 KiB is not matched by this rule) |
-    | `slack-app-token` | `[A-Z0-9]+`, `\d+`, `[a-z0-9]+` | `{1,4096}` |
-    | `slack-bot-token` | `[a-zA-Z0-9-]*` | `{0,4096}` |
-    | `slack-legacy-token` | `\d+` (3), `[a-fA-F\d]+` | `{1,4096}` |
-    | `yandex-access-token` | `[A-Z0-9a-z_-]+` | `{1,4096}` |
+10. `regex-automata` compiles unbounded repeats (`*`, `+`, `{n,}`) with O(1) NFA states and executes them
+    in linear time, so unbounded repeats in Gitleaks patterns are kept unbounded (for example, PEM or PGP
+    private key blocks over 8 KiB are still matched by `private-key`). Large finite repeats `{n,m}` whose
+    span `m - n` exceeds `max_unroll_for` in `build/gitleaks.rs` (256 for whitespace or ASCII atoms; 64 for
+    `.` / negated classes / groups) are collapsed to `{n,}` so they do not unroll thousands of NFA states
+    at build/open time. Allowlist patterns keep their repeats unchanged.
 
 ## Tests
 

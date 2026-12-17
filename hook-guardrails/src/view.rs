@@ -36,9 +36,9 @@ pub struct Seg {
     pub raw_len: u32,
     /// Encoding.
     pub enc: Enc,
-    /// For `Json` segments with escapes: decoded byte i starts at raw offset `map[i]` (relative to
-    /// `raw_start`); `map[dec_len] == raw_len`. `None` means identity.
-    pub map: Option<Box<[u32]>>,
+    /// For `Json` segments with escapes: sparse sorted escape runs mapping decoded offsets back to
+    /// raw offsets relative to `raw_start`. `None` means 1:1 identity.
+    pub map: Option<Box<[crate::json::EscRun]>>,
 }
 
 impl Seg {
@@ -53,7 +53,7 @@ impl Seg {
                     self.raw_start + self.raw_len
                 }
             }
-            (Some(m), _) => self.raw_start + m[i as usize],
+            (Some(m), _) => self.raw_start + crate::json::raw_at_escapes(m, i),
             (None, _) => self.raw_start + i,
         }
     }
@@ -210,7 +210,7 @@ impl Stream {
         raw_len: usize,
         enc: Enc,
         decoded: &[u8],
-        map: Option<Box<[u32]>>,
+        map: Option<Box<[crate::json::EscRun]>>,
     ) {
         let dec_start = self.text.len() as u32;
         self.text.extend_from_slice(decoded);
@@ -276,7 +276,7 @@ impl Stream {
     }
 }
 
-fn is_default_ignorable(c: char) -> bool {
+pub(crate) fn is_default_ignorable(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F

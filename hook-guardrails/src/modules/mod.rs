@@ -15,6 +15,9 @@
 //! * offsets are byte offsets into the text it was given;
 //! * no panics on any input (the engine isolates a panic anyway, GUARDRAILS §1.1).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::adapters::Parsed;
 use crate::settings::Scope;
 use crate::types::{Direction, SpanKind};
@@ -329,6 +332,412 @@ fn value_end(b: &[u8]) -> Option<usize> {
     None
 }
 
+/// Find the byte end offset of the next JSON value at the start of `rest` without allocating.
+/// Returns `Ok(None)` when `rest` contains only whitespace.
+fn next_json_slice(rest: &[u8]) -> Result<Option<usize>, serde_json::Error> {
+    let mut stream =
+        serde_json::Deserializer::from_slice(rest).into_iter::<serde::de::IgnoredAny>();
+    match stream.next() {
+        Some(Ok(_)) => Ok(Some(stream.byte_offset())),
+        Some(Err(e)) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// Zero-allocation `serde` seed/visitor that validates and skips any JSON subtree.
+#[derive(Clone, Copy)]
+struct SkipJson;
+
+impl<'de> serde::de::DeserializeSeed<'de> for SkipJson {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for SkipJson {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(SkipJson)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key_seed(SkipKey)?.is_some() {
+            map.next_value_seed(SkipJson)?;
+        }
+        Ok(())
+    }
+}
+
+/// Zero-allocation `serde` seed that skips a JSON object key without allocating a `String`.
+struct SkipKey;
+
+impl<'de> serde::de::DeserializeSeed<'de> for SkipKey {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for SkipKey {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object key")
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+/// `serde` seed that borrows unescaped JSON keys/strings without heap allocation.
+struct CowStrSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for CowStrSeed {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for CowStrSeed {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON string")
+    }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v.to_owned()))
+    }
+}
+
+/// Lenient string extractor: returns `Some(String)` for JSON strings and `None` for any other JSON type
+/// (draining containers without allocating).
+struct OptStringSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptStringSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for OptStringSeed {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an optional JSON string")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_seq(seq)?;
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_map(map)?;
+        Ok(None)
+    }
+}
+
+/// Node-budgeted `serde_json::Value` deserializer so oversized container trees abort early with
+/// `BudgetExhausted` instead of building gigabyte-scale DOMs.
+struct BoundedValueSeed<'a> {
+    remaining: &'a mut usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedValueSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        if *self.remaining == 0 {
+            return Err(serde::de::Error::custom("json node budget exceeded"));
+        }
+        *self.remaining -= 1;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BoundedValueSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| serde::de::Error::custom("non-finite float"))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut vec = Vec::new();
+        while let Some(v) = seq.next_element_seed(BoundedValueSeed {
+            remaining: self.remaining,
+        })? {
+            vec.push(v);
+        }
+        Ok(serde_json::Value::Array(vec))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut obj = serde_json::Map::new();
+        while let Some(k) = map.next_key::<String>()? {
+            let v = map.next_value_seed(BoundedValueSeed {
+                remaining: self.remaining,
+            })?;
+            obj.insert(k, v);
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
+/// Wire stream index parsed with the adapter `index_num` rule (`null` treated as absent; non-integral,
+/// negative, out-of-range, or non-numeric values are invalid).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StreamIndex {
+    #[default]
+    Absent,
+    Valid(u32),
+    Invalid,
+}
+
+impl StreamIndex {
+    fn from_value(v: Option<&serde_json::Value>) -> Self {
+        match v {
+            None | Some(serde_json::Value::Null) => Self::Absent,
+            Some(serde_json::Value::Number(n)) => {
+                if let Some(u) = n.as_u64().and_then(|u| u32::try_from(u).ok()) {
+                    Self::Valid(u)
+                } else if let Some(f) = n.as_f64() {
+                    if f.is_finite() && f.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&f)
+                    {
+                        Self::Valid(f as u32)
+                    } else {
+                        Self::Invalid
+                    }
+                } else {
+                    Self::Invalid
+                }
+            }
+            Some(_) => Self::Invalid,
+        }
+    }
+}
+
+/// Streaming `serde` seed for [`StreamIndex`].
+struct StreamIndexSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for StreamIndexSeed {
+    type Value = StreamIndex;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StreamIndexSeed {
+    type Value = StreamIndex;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a stream index")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(StreamIndex::Absent)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(StreamIndex::Absent)
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(u32::try_from(v).map_or(StreamIndex::Invalid, StreamIndex::Valid))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(u32::try_from(v).map_or(StreamIndex::Invalid, StreamIndex::Valid))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        if v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&v) {
+            Ok(StreamIndex::Valid(v as u32))
+        } else {
+            Ok(StreamIndex::Invalid)
+        }
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(StreamIndex::Invalid)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(StreamIndex::Invalid)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_seq(seq)?;
+        Ok(StreamIndex::Invalid)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_map(map)?;
+        Ok(StreamIndex::Invalid)
+    }
+}
+
+/// Key for a streamed OpenAI `delta.tool_calls[]` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ToolCallKey {
+    Indexed(u32),
+    Synthetic(u32),
+}
+
+/// Assigns keys to streamed `delta.tool_calls[]` entries, isolating calls that omit `index`.
+struct ToolCallKeys {
+    by_id: HashMap<(u32, String), ToolCallKey>,
+    next_synth: u32,
+    max_entries: usize,
+}
+
+impl ToolCallKeys {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            by_id: HashMap::new(),
+            next_synth: 0,
+            max_entries,
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        choice: u32,
+        index: StreamIndex,
+        id: Option<&str>,
+        has_name: bool,
+    ) -> Result<ToolCallKey, ()> {
+        let id = id.filter(|s| !s.is_empty());
+        match index {
+            StreamIndex::Invalid => Err(()),
+            StreamIndex::Valid(ti) => {
+                let k = ToolCallKey::Indexed(ti);
+                if let Some(id_str) = id {
+                    if self.by_id.len() < self.max_entries {
+                        self.by_id.entry((choice, id_str.to_owned())).or_insert(k);
+                    }
+                }
+                Ok(k)
+            }
+            StreamIndex::Absent => {
+                if let Some(id_str) = id {
+                    if let Some(&k) = self.by_id.get(&(choice, id_str.to_owned())) {
+                        return Ok(k);
+                    }
+                    if self.by_id.len() >= self.max_entries {
+                        return Err(());
+                    }
+                    let k = ToolCallKey::Synthetic(self.next_synth);
+                    self.next_synth = self.next_synth.saturating_add(1);
+                    self.by_id.insert((choice, id_str.to_owned()), k);
+                    return Ok(k);
+                }
+                if has_name {
+                    if self.next_synth as usize >= self.max_entries {
+                        return Err(());
+                    }
+                    let k = ToolCallKey::Synthetic(self.next_synth);
+                    self.next_synth = self.next_synth.saturating_add(1);
+                    return Ok(k);
+                }
+                Err(())
+            }
+        }
+    }
+}
+
 /// A module's opener.
 pub type Opener = fn(&OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String>;
 
@@ -338,8 +747,9 @@ mod generated {
     #[cfg(test)]
     use super::value_end;
     use super::{
-        json_fail, CallCx, Inert, JsonFail, ModFinding, ModuleInstance, ModuleOutcome, OpenCx,
-        ScanCx, Sha256Fn,
+        json_fail, next_json_slice, BoundedValueSeed, CallCx, CowStrSeed, Inert, JsonFail,
+        ModFinding, ModuleInstance, ModuleOutcome, OpenCx, OptStringSeed, ScanCx, Sha256Fn,
+        SkipJson, StreamIndex, StreamIndexSeed, ToolCallKey, ToolCallKeys,
     };
     include!(concat!(env!("OUT_DIR"), "/modules_gen.rs"));
 }

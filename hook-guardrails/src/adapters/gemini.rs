@@ -54,6 +54,8 @@ pub struct Gemini;
 /// The instance.
 pub static ADAPTER: Gemini = Gemini;
 
+work_counter!();
+
 impl Adapter for Gemini {
     fn name(&self) -> &'static str {
         "gemini"
@@ -785,6 +787,8 @@ struct Joined {
     cut_spans: Vec<usize>,
     /// `candidate index -> (jsonPath -> stream index)` of streamed function-call arguments.
     args: BTreeMap<u32, BTreeMap<Box<[u8]>, usize>>,
+    /// Argument streams opened or reopened since the last `finishReason` close, per candidate.
+    open_args: HashMap<u32, Vec<usize>>,
     usage_seen: bool,
     thoughts: bool,
 }
@@ -855,8 +859,12 @@ impl Joined {
                     };
                     let st = &mut out.streams[i];
                     st.signed |= signed;
+                    let was_open = st.open;
                     push_json(st, buf, s);
                     st.open = true;
+                    if !was_open {
+                        self.open_args.entry(cand).or_default().push(i);
+                    }
                     if part.cut {
                         self.cut_spans.push(i);
                     }
@@ -890,8 +898,9 @@ impl Joined {
                     out.streams[i].close_at(at);
                 }
             }
-            if let Some(by_path) = self.args.get(&cand) {
-                for &i in by_path.values() {
+            if let Some(open) = self.open_args.get_mut(&cand) {
+                for i in open.drain(..) {
+                    work(1);
                     out.streams[i].close_at(at);
                 }
             }
@@ -1601,5 +1610,26 @@ mod tests {
         );
         let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
         assert!(!find(&texts(&out), "secret arg").2);
+    }
+
+    #[test]
+    fn repeated_finish_reason_closes_only_opened_partial_args() {
+        const N: usize = 200;
+        const M: usize = 200;
+        let mut body = String::new();
+        for i in 0..N {
+            body.push_str(&format!(
+                "data: {{\"candidates\":[{{\"index\":0,\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"f\",\"partialArgs\":[{{\"jsonPath\":\"$.p{i}\",\"stringValue\":\"v{i}\",\"willContinue\":true}}]}}}}]}}}}]}}\n\n"
+            ));
+        }
+        for _ in 0..M {
+            body.push_str("data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}]}\n\n");
+        }
+        WORK.with(|w| w.set(0));
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        let w = WORK.with(|w| w.get());
+        assert_eq!(out.streams.len(), N);
+        assert!(out.streams.iter().all(|s| !s.open));
+        assert_eq!(w, N as u64, "work {w}");
     }
 }

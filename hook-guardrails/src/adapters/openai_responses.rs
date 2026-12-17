@@ -12,8 +12,9 @@
 //! `action.text`; `shell_call_output` `output[].stdout/stderr` and code interpreter `outputs[].logs` are
 //! `tool_result`; `mcp_list_tools` `tools[].description` (and descriptions in `input_schema`) are
 //! `tool_description`, as are request `tools[].description` and every `description` in a tool's `parameters`.
-//! `web_search_call` `action.query`/`action.queries[]`/`action.pattern` and `file_search_call` `queries[]` are
-//! `tool_call`. A stored-prompt reference's `prompt.variables` values (a string, or `{type: input_text, text}`)
+//! `web_search_call` `action.query`/`action.queries[]`/`action.pattern`/`action.url` and
+//! `file_search_call` `queries[]` are `tool_call`; `file_search_call` `results[].text`/`results[].filename`
+//! are `tool_result`. A stored-prompt reference's `prompt.variables` values (a string, or `{type: input_text, text}`)
 //! are new `user` text; image and file variables are opaque. New spans are the input items after the last
 //! model-output item (GUARDRAILS §2), except `instructions` and system/developer messages, which are always
 //! history (§11a O12). Every non-text content part (`input_image`, `input_audio`, any unknown type), non-text
@@ -368,11 +369,15 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 | [PathSeg::Key(b"operation"), PathSeg::Key(b"diff")]
                 | [PathSeg::Key(b"action"), PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"action"), PathSeg::Key(b"command") | PathSeg::Key(b"commands"), PathSeg::Index(_)]
-                // `web_search_call` and `file_search_call`: the model-written search terms.
-                | [PathSeg::Key(b"action"), PathSeg::Key(b"query") | PathSeg::Key(b"pattern")]
+                // `web_search_call` and `file_search_call`: the model-written search terms and URLs.
+                | [PathSeg::Key(b"action"), PathSeg::Key(b"query") | PathSeg::Key(b"pattern") | PathSeg::Key(b"url")]
                 | [PathSeg::Key(b"action"), PathSeg::Key(b"queries"), PathSeg::Index(_)]
                 | [PathSeg::Key(b"queries"), PathSeg::Index(_)] => {
                     it.texts.push((Field::Args, s))
+                }
+                // `file_search_call.results[]`: retrieved document chunks and filenames.
+                [PathSeg::Key(b"results"), PathSeg::Index(_), PathSeg::Key(b"text") | PathSeg::Key(b"filename")] => {
+                    it.texts.push((Field::Result, s))
                 }
                 // `shell_call_output.output[]`: the item type makes it `tool_result`.
                 [PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"stdout") | PathSeg::Key(b"stderr")] => {

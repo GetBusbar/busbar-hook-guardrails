@@ -119,6 +119,11 @@ fn strip_fence(s: &str) -> &str {
 }
 
 impl ModuleInstance for Instance {
+    fn requires_whole(&self, dir: crate::types::Direction) -> bool {
+        dir == crate::types::Direction::Output
+            && (!self.schemas.is_empty() || self.default.is_some())
+    }
+
     fn requires_structured(&self, _dir: crate::types::Direction) -> bool {
         true
     }
@@ -243,5 +248,27 @@ mod tests {
             check(&validator, good.as_bytes(), &mut out);
             assert!(out.is_empty(), "expected valid JSON for {good:?}");
         }
+    }
+
+    #[test]
+    fn requires_whole_is_true_for_output_when_configured() {
+        let scope =
+            crate::settings::Scope::resolve(&crate::settings::ScopeSettings::default(), None);
+        let configured = open(&OpenCx {
+            guardrail: "content.json-schema",
+            params: &serde_json::json!({"default": {"type": "object"}}),
+            scope: &scope,
+        })
+        .expect("open");
+        assert!(configured.requires_whole(crate::types::Direction::Output));
+        assert!(!configured.requires_whole(crate::types::Direction::Send));
+
+        let unconfigured = open(&OpenCx {
+            guardrail: "content.json-schema",
+            params: &Value::Null,
+            scope: &scope,
+        })
+        .expect("open");
+        assert!(!unconfigured.requires_whole(crate::types::Direction::Output));
     }
 }

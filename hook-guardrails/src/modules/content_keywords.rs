@@ -21,7 +21,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
 /// The module name used by `module:` in the definition.
 pub const NAME: &str = "content_keywords";
@@ -30,6 +30,8 @@ const MAX_LISTS: usize = 64;
 const MAX_WORDS: usize = 20_000;
 const MAX_WORD_BYTES: usize = 128;
 const MAX_ID_BYTES: usize = 64;
+const MAX_FINDINGS: usize = 1024;
+const MAX_RAW_HITS: usize = 4096;
 
 /// The bundled starter list (Shutterstock LDNOOBW, English, CC-BY-4.0).
 const STARTER: &str = include_str!("../../third_party/keywords/ldnoobw_en.txt");
@@ -268,28 +270,35 @@ fn map_lowered_byte(table: &[(usize, usize, usize)], pos: usize) -> Option<(usiz
     idx.checked_sub(1).map(|i| (table[i].1, table[i].2))
 }
 
-/// Whole-word matches of `ac` in `text`, as byte ranges of `text`, earliest-longest, non-overlapping. `lowered`
-/// is `lower_bytes(text)` when the text is not all ASCII.
+/// Whole-word matches of `ac` in `text`, as byte ranges of `text`, earliest-longest, non-overlapping,
+/// capped at `limit` kept matches (and `MAX_RAW_HITS` raw overlapping candidates). `lowered` is
+/// `lower_bytes(text)` when the text is not all ASCII. Returns `(matches, budget_exhausted)`.
 fn find_words(
     ac: &AhoCorasick,
     text: &[u8],
     lowered: Option<&[u8]>,
     char_map: &mut Option<Vec<(usize, usize, usize)>>,
-) -> Vec<(usize, usize)> {
+    limit: usize,
+) -> (Vec<(usize, usize)>, bool) {
     let mut hits: Vec<(usize, usize)> = Vec::new();
-    let mut check = |s: usize, e: usize| {
+    let mut exhausted = false;
+    let mut check = |s: usize, e: usize| -> bool {
         if s >= e || e > text.len() {
-            return;
+            return true;
         }
         let first = char_at(text, s);
         let last = char_before(text, e);
         if is_word(first) && is_word(char_before(text, s)) {
-            return;
+            return true;
         }
         if is_word(last) && is_word(char_at(text, e)) {
-            return;
+            return true;
+        }
+        if hits.len() >= MAX_RAW_HITS {
+            return false;
         }
         hits.push((s, e));
+        true
     };
     match lowered {
         Some(low) => {
@@ -300,44 +309,66 @@ fn find_words(
                         map_lowered_byte(table, m.start()),
                         map_lowered_byte(table, m.end() - 1),
                     ) {
-                        check(s, e);
+                        if !check(s, e) {
+                            exhausted = true;
+                            break;
+                        }
                     }
                 }
             }
         }
         None => {
             for m in ac.find_overlapping_iter(text) {
-                check(m.start(), m.end());
+                if !check(m.start(), m.end()) {
+                    exhausted = true;
+                    break;
+                }
             }
         }
     }
     hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     hits.dedup();
-    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(hits.len());
+    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(hits.len().min(limit));
     let mut last_end = 0usize;
     for (s, e) in hits {
         if kept.is_empty() || s >= last_end {
+            if kept.len() >= limit {
+                exhausted = true;
+                break;
+            }
             kept.push((s, e));
             last_end = e;
         }
     }
-    kept
+    (kept, exhausted)
 }
 
-impl ModuleInstance for Keywords {
-    fn scans_unescaped_tool_call(&self) -> bool {
-        true
-    }
-    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+impl Keywords {
+    fn scan_checked(&self, text: &[u8], out: &mut Vec<ModFinding>) -> ModuleOutcome {
         if self.operator.is_none() && self.starter.is_none() {
-            return;
+            return ModuleOutcome::Complete;
         }
         // Lowered once, shared by both matchers; char map is built lazily only on match.
         let lowered = (!text.is_ascii()).then(|| lower_bytes(text));
         let mut char_map = None;
+        let mut remaining = MAX_FINDINGS;
+        let mut exhausted = false;
         for (variant, ac) in [("operator", &self.operator), ("starter", &self.starter)] {
             let Some(ac) = ac else { continue };
-            for (start, end) in find_words(ac, text, lowered.as_deref(), &mut char_map) {
+            if remaining == 0 {
+                // Only exhaust if the second matcher also matches at least once.
+                let (more, more_exhausted) =
+                    find_words(ac, text, lowered.as_deref(), &mut char_map, 1);
+                if more_exhausted || !more.is_empty() {
+                    exhausted = true;
+                }
+                break;
+            }
+            let (words, capped) =
+                find_words(ac, text, lowered.as_deref(), &mut char_map, remaining);
+            remaining = remaining.saturating_sub(words.len());
+            exhausted |= capped;
+            for (start, end) in words {
                 out.push(ModFinding {
                     variant: variant.to_owned(),
                     start,
@@ -347,6 +378,30 @@ impl ModuleInstance for Keywords {
                 });
             }
         }
+        if exhausted {
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
+        }
+    }
+}
+
+impl ModuleInstance for Keywords {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
+    fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        let _ = self.scan_checked(text, out);
+    }
+    fn scan_with_host_checked(
+        &self,
+        text: &[u8],
+        _cx: &ScanCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        _from_structured_tool: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        self.scan_checked(text, out)
     }
 }
 
@@ -442,5 +497,32 @@ mod tests {
         let mut text = "our ZÜRICH office ".as_bytes().to_vec();
         text.push(0xC3);
         assert_eq!(found(&["Zürich"], &text), vec![(4, 11)]);
+    }
+
+    #[test]
+    fn findings_cap_returns_budget_exhausted() {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let params = serde_json::json!({ "lists": { "l": ["damn"] } });
+        let m = open(&OpenCx {
+            guardrail: "content.keywords",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let text = "damn ".repeat(MAX_FINDINGS + 50);
+        let cx = ScanCx {
+            kind: SpanKind::User,
+            direction: Direction::Send,
+            path: "/",
+            history: false,
+            decoded: text.as_bytes(),
+            continued: false,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            m.scan_with_host_checked(text.as_bytes(), &cx, None, false, &mut out),
+            ModuleOutcome::BudgetExhausted
+        );
+        assert_eq!(out.len(), MAX_FINDINGS);
     }
 }

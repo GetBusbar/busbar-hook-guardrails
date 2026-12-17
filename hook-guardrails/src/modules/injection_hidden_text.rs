@@ -62,7 +62,10 @@ fn classify(c: char) -> Class {
         | 0x3164
         | 0xFFA0
         | 0x17B4
-        | 0x17B5 => Class::ZeroWidth,
+        | 0x17B5
+        | 0xFFF0..=0xFFF8
+        | 0xE0080..=0xE00FF
+        | 0xE01F0..=0xE0FFF => Class::ZeroWidth,
         _ => Class::Other,
     }
 }
@@ -268,6 +271,26 @@ impl ModuleInstance for HiddenText {
         }
         if let Some(run) = active {
             run.finish(out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_default_ignorable_is_classified_as_hidden() {
+        for cp in 0u32..=0x10_FFFF {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            if crate::view::is_default_ignorable(c) {
+                assert!(
+                    classify(c) != Class::Other,
+                    "default-ignorable U+{cp:04X} classified as Other"
+                );
+            }
         }
     }
 }

@@ -13,7 +13,7 @@ use crate::types::Action;
 pub struct GitleaksRule {
     /// Gitleaks rule id.
     pub id: &'static str,
-    /// The regex, already adjusted (repeat caps, ASCII classes; parity notes in W0g).
+    /// The regex, already adjusted (huge finite repeats collapsed to `{n,}`, ASCII classes; parity notes in W0g).
     pub regex: &'static str,
     /// The secret group (0 = whole match).
     pub secret_group: usize,

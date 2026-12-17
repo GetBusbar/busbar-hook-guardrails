@@ -12,7 +12,8 @@
 //! userinfo and the host follows the last `@` before the path.
 //! The `file`, `gopher` and `dict` schemes are reported whatever the host. Text that holds JSON string escapes
 //! (`\u0031`, `\/`) is screened as written and again with them decoded, as the tool reads it. Past
-//! `MAX_FINDINGS` findings the rest of the text is unscreened, so the whole text is reported instead.
+//! `MAX_FINDINGS` findings the rest of the text is unscreened, so the module keeps the collected findings
+//! and reports `BudgetExhausted` so gates fail closed.
 //!
 //! Literal targets only: names are never resolved, so DNS rebinding (and any public name that resolves to an
 //! internal address) is not covered.
@@ -24,7 +25,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use url::Host;
 
-use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
+use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
 /// The module name definitions use in `module:`.
 pub const NAME: &str = "agent_ssrf";
@@ -407,13 +408,12 @@ fn push(out: &mut Vec<ModFinding>, variant: &str, start: usize, end: usize, conf
 }
 
 /// The text with its JSON string escapes decoded (`\uXXXX` with surrogate pairs joined and a lone surrogate as
-/// U+FFFD; `\/`, `\\`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`), and for each decoded byte the offset in `s` of what it
-/// came from, plus `s.len()` at the end. `None` when the text holds no escape.
-fn unescape(s: &str) -> Option<(String, Vec<usize>)> {
+/// U+FFFD; `\/`, `\\`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`), plus optional sparse escape runs for mapping
+/// decoded offsets back to raw offsets lazily only when a finding is emitted.
+fn unescape_impl(s: &str, mut escapes: Option<&mut Vec<crate::json::EscRun>>) -> Option<String> {
     let b = s.as_bytes();
     memchr::memchr(b'\\', b)?;
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
-    let mut map: Vec<usize> = Vec::with_capacity(b.len() + 1);
     let mut changed = false;
     let mut i = 0usize;
     while i < b.len() {
@@ -430,8 +430,16 @@ fn unescape(s: &str) -> Option<(String, Vec<usize>)> {
                 _ => None,
             };
             if let Some(c) = simple {
+                let dec_start = out.len() as u32;
                 out.push(c);
-                map.push(i);
+                if let Some(ref mut runs) = escapes {
+                    runs.push(crate::json::EscRun {
+                        dec_start,
+                        dec_end: dec_start + 1,
+                        raw_start: i as u32,
+                        raw_end: (i + 2) as u32,
+                    });
+                }
                 i += 2;
                 changed = true;
                 continue;
@@ -452,9 +460,16 @@ fn unescape(s: &str) -> Option<(String, Vec<usize>)> {
                     }
                     let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
                     let mut buf = [0u8; 4];
-                    for &x in c.encode_utf8(&mut buf).as_bytes() {
-                        out.push(x);
-                        map.push(i);
+                    let dec_start = out.len() as u32;
+                    let enc_bytes = c.encode_utf8(&mut buf).as_bytes();
+                    out.extend_from_slice(enc_bytes);
+                    if let Some(ref mut runs) = escapes {
+                        runs.push(crate::json::EscRun {
+                            dec_start,
+                            dec_end: dec_start + enc_bytes.len() as u32,
+                            raw_start: i as u32,
+                            raw_end: (i + len) as u32,
+                        });
                     }
                     i += len;
                     changed = true;
@@ -463,14 +478,22 @@ fn unescape(s: &str) -> Option<(String, Vec<usize>)> {
             }
         }
         out.push(b[i]);
-        map.push(i);
         i += 1;
     }
     if !changed {
         return None;
     }
-    map.push(b.len());
-    String::from_utf8(out).ok().map(|d| (d, map))
+    String::from_utf8(out).ok()
+}
+
+fn unescape(s: &str) -> Option<String> {
+    unescape_impl(s, None)
+}
+
+fn unescape_runs(s: &str) -> Vec<crate::json::EscRun> {
+    let mut runs = Vec::new();
+    let _ = unescape_impl(s, Some(&mut runs));
+    runs
 }
 
 /// The four hex digits at `at`, as a number.
@@ -484,6 +507,23 @@ fn hex4(b: &[u8], at: usize) -> Option<u32> {
 
 impl ModuleInstance for Ssrf {
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
+        let _ = self.scan_checked(text, out);
+    }
+
+    fn scan_with_host_checked(
+        &self,
+        text: &[u8],
+        _cx: &ScanCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        _from_structured_tool: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        self.scan_checked(text, out)
+    }
+}
+
+impl Ssrf {
+    fn scan_checked(&self, text: &[u8], out: &mut Vec<ModFinding>) -> ModuleOutcome {
         // Invalid UTF-8 bytes (a stray byte, a character cut at the window edge) become spaces, so the rest of
         // the text is still screened and every offset stays the same.
         let owned: Vec<u8>;
@@ -498,7 +538,7 @@ impl ModuleInstance for Ssrf {
                 owned = v;
                 match std::str::from_utf8(&owned) {
                     Ok(s) => s,
-                    Err(_) => return,
+                    Err(_) => return ModuleOutcome::Complete,
                 }
             }
         };
@@ -508,32 +548,33 @@ impl ModuleInstance for Ssrf {
         // reading the arguments decodes them, so the decoded text is screened too, and its findings map back to
         // the escaped text. A finding the escaped text already gave is not reported twice.
         if !capped {
-            if let Some((d, map)) = unescape(s) {
+            if let Some(d) = unescape(s) {
                 let mut more = Vec::new();
                 capped = self.scan_text(&d, true, &mut more);
-                for f in more {
-                    let (start, end) = (map[f.start], map[f.end]);
-                    if out[base..].iter().any(|g| g.start < end && start < g.end) {
-                        continue;
+                if !more.is_empty() {
+                    let runs = unescape_runs(s);
+                    for f in more {
+                        let start = crate::json::raw_at_escapes(&runs, f.start as u32) as usize;
+                        let end = crate::json::raw_at_escapes(&runs, f.end as u32) as usize;
+                        if out[base..].iter().any(|g| g.start < end && start < g.end) {
+                            continue;
+                        }
+                        if out.len() - base >= MAX_FINDINGS {
+                            capped = true;
+                            break;
+                        }
+                        push(out, &f.variant, start, end, f.confidence);
                     }
-                    if out.len() - base >= MAX_FINDINGS {
-                        capped = true;
-                        break;
-                    }
-                    push(out, &f.variant, start, end, f.confidence);
                 }
             }
         }
         if capped {
-            // More targets than the finding cap: the rest of the text was not screened, so the whole text is
-            // reported (and masked whole under `mask`).
-            out.truncate(base);
-            push(out, "url", 0, text.len(), 0.95);
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
         }
     }
-}
 
-impl Ssrf {
     /// Both passes over `s`. `decoded`: `s` has had its JSON escapes decoded, so a backslash in it is literal.
     /// Returns true when the finding cap was reached before the end of the text.
     fn scan_text(&self, s: &str, decoded: bool, out: &mut Vec<ModFinding>) -> bool {
@@ -995,21 +1036,52 @@ mod tests {
         // Escapes that decode to a public URL stay clean.
         let public = format!(r#"{{"url":"http://{u}0065xample.com/"}}"#);
         assert!(scan(public.as_bytes()).is_empty());
-        let (d, map) = unescape(&format!(r"a{u}0031\/\\b{u}d83d{u}de00{u}d800")).expect("escapes");
+        let raw = format!(r"a{u}0031\/\\b{u}d83d{u}de00{u}d800");
+        let d = unescape(&raw).expect("escapes");
         assert_eq!(d, "a1/\\b\u{1F600}\u{FFFD}");
-        assert_eq!(map.len(), d.len() + 1);
+        let runs = unescape_runs(&raw);
+        assert_eq!(
+            crate::json::raw_at_escapes(&runs, d.len() as u32),
+            raw.len() as u32
+        );
         assert!(unescape("no escapes").is_none());
     }
 
     #[test]
-    fn past_the_finding_cap_the_whole_text_is_reported() {
-        let mut t = "http://localhost/x ".repeat(MAX_FINDINGS);
-        t.push_str("http://169.254.169.254/latest/meta-data/");
-        let got = scan(t.as_bytes());
-        assert_eq!(got, [("url".to_owned(), t.clone())]);
-        // Under the cap, each target is its own finding.
+    fn past_the_finding_cap_keeps_findings_and_reports_budget_exhausted() {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let m = open(&OpenCx {
+            guardrail: "agent.ssrf",
+            params: &serde_json::Value::Null,
+            scope: &scope,
+        })
+        .expect("open");
+        let mut t = "file:///etc/passwd ".repeat(MAX_FINDINGS);
+        t.push_str("file:///etc/shadow");
+        let cx = ScanCx {
+            kind: SpanKind::ToolArgs,
+            direction: Direction::Send,
+            path: "/",
+            history: false,
+            decoded: t.as_bytes(),
+            continued: false,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            m.scan_with_host_checked(t.as_bytes(), &cx, None, false, &mut out),
+            ModuleOutcome::BudgetExhausted
+        );
+        assert_eq!(out.len(), MAX_FINDINGS);
+        assert!(out.iter().all(|f| f.variant == "scheme"));
+
+        // Under the cap, each target is its own finding and completes cleanly.
         let t = "http://localhost/x ".repeat(3);
-        assert_eq!(scan(t.as_bytes()).len(), 3);
+        let mut out3 = Vec::new();
+        assert_eq!(
+            m.scan_with_host_checked(t.as_bytes(), &cx, None, false, &mut out3),
+            ModuleOutcome::Complete
+        );
+        assert_eq!(out3.len(), 3);
     }
 
     #[test]

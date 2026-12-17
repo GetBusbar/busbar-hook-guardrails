@@ -427,21 +427,49 @@ fn cut_escape(r: &[u8]) -> bool {
         })
 }
 
-/// Decode the inside of a JSON string. Returns the text, the decoded→raw map (only when there were escapes),
-/// and how many raw bytes were consumed (a cut-off escape at the end is left out).
-pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[u32]>>, usize) {
+/// One JSON escape in a decoded string (`dec_start..dec_end` came from `raw_start..raw_end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EscRun {
+    /// Start offset in the decoded text.
+    pub dec_start: u32,
+    /// End offset in the decoded text.
+    pub dec_end: u32,
+    /// Start offset of the escape in the raw JSON string.
+    pub raw_start: u32,
+    /// End offset of the escape in the raw JSON string.
+    pub raw_end: u32,
+}
+
+/// Map decoded byte offset `i` back to raw offset using sorted sparse escape runs.
+#[inline]
+pub fn raw_at_escapes(escapes: &[EscRun], i: u32) -> u32 {
+    let idx = escapes.partition_point(|e| e.dec_end <= i);
+    if let Some(e) = escapes.get(idx) {
+        if i >= e.dec_start {
+            return e.raw_start;
+        }
+    }
+    match idx.checked_sub(1) {
+        Some(p) => escapes[p].raw_end + (i - escapes[p].dec_end),
+        None => i,
+    }
+}
+
+/// Decode the inside of a JSON string. Returns the text, the sparse decoded→raw escape map (only when at
+/// least one escape was decoded), and how many raw bytes were consumed (a cut-off escape at the end is left
+/// out).
+pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[EscRun]>>, usize) {
     if memchr::memchr(b'\\', raw).is_none() {
         return (raw.to_vec(), None, raw.len());
     }
     let mut out = Vec::with_capacity(raw.len());
-    let mut map: Vec<u32> = Vec::with_capacity(raw.len() + 1);
+    let mut escapes: Vec<EscRun> = Vec::new();
     let mut i = 0usize;
     let mut buf = [0u8; 4];
     while i < raw.len() {
         let b = raw[i];
         if b != b'\\' {
             out.push(b);
-            map.push(i as u32);
             i += 1;
             continue;
         }
@@ -461,15 +489,20 @@ pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[u32]>>, usize) {
             _ => None,
         };
         if let Some(c) = simple {
+            let dec_start = out.len() as u32;
             out.push(c);
-            map.push(i as u32);
+            escapes.push(EscRun {
+                dec_start,
+                dec_end: dec_start + 1,
+                raw_start: i as u32,
+                raw_end: (i + 2) as u32,
+            });
             i += 2;
             continue;
         }
         if e != b'u' {
             // Invalid escape: keep it literally.
             out.push(b);
-            map.push(i as u32);
             i += 1;
             continue;
         }
@@ -479,7 +512,6 @@ pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[u32]>>, usize) {
             }
             // Invalid `\u` escape: keep it literally, like any other invalid escape.
             out.push(b);
-            map.push(i as u32);
             i += 1;
             continue;
         };
@@ -500,14 +532,19 @@ pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[u32]>>, usize) {
             }
         }
         let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
-        for &x in c.encode_utf8(&mut buf).as_bytes() {
-            out.push(x);
-            map.push(i as u32);
-        }
+        let dec_start = out.len() as u32;
+        let enc_bytes = c.encode_utf8(&mut buf).as_bytes();
+        out.extend_from_slice(enc_bytes);
+        escapes.push(EscRun {
+            dec_start,
+            dec_end: dec_start + enc_bytes.len() as u32,
+            raw_start: i as u32,
+            raw_end: (i + len) as u32,
+        });
         i += len;
     }
-    map.push(i as u32);
-    (out, Some(map.into_boxed_slice()), i)
+    let map = (!escapes.is_empty()).then(|| escapes.into_boxed_slice());
+    (out, map, i)
 }
 
 fn hex4(raw: &[u8], at: usize) -> Option<u16> {
@@ -570,7 +607,25 @@ mod tests {
         let (text, map, consumed) = decode(raw);
         assert_eq!(text, raw.to_vec());
         assert_eq!(consumed, raw.len());
-        assert_eq!(map.expect("map").len(), raw.len() + 1);
+        assert!(map.is_none());
+    }
+
+    #[test]
+    fn sparse_escape_map_maps_offsets_accurately() {
+        let raw = br#"ab\ncd\ud83d\ude00!"#;
+        let (text, map, consumed) = decode(raw);
+        assert_eq!(text, b"ab\ncd\xF0\x9F\x98\x80!".to_vec());
+        assert_eq!(consumed, raw.len());
+        let runs = map.expect("escape runs");
+        // Only 2 escape runs instead of a dense per-byte vector.
+        assert_eq!(runs.len(), 2);
+        assert_eq!(raw_at_escapes(&runs, 0), 0);
+        assert_eq!(raw_at_escapes(&runs, 2), 2);
+        assert_eq!(raw_at_escapes(&runs, 3), 4);
+        assert_eq!(raw_at_escapes(&runs, 5), 6);
+        assert_eq!(raw_at_escapes(&runs, 8), 6);
+        assert_eq!(raw_at_escapes(&runs, 9), 18);
+        assert_eq!(raw_at_escapes(&runs, text.len() as u32), raw.len() as u32);
     }
 
     #[test]
