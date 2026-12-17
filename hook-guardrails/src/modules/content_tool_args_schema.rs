@@ -1029,17 +1029,23 @@ impl Instance {
                     break;
                 }
                 let rest = &cx.bytes[i..];
-                let mut de = serde_json::Deserializer::from_slice(rest);
+                let off = match super::next_json_slice(rest) {
+                    Ok(Some(off)) if off > 0 => off,
+                    Ok(_) => break,
+                    Err(e) => {
+                        if json_fail(&e, rest, false, true) == JsonFail::Unread {
+                            out.push(finding("args-invalid"));
+                        }
+                        break;
+                    }
+                };
+                let mut de = serde_json::Deserializer::from_slice(&rest[..off]);
                 match (BoundedValueSeed {
                     remaining: &mut remaining_nodes,
                 })
                 .deserialize(&mut de)
                 {
                     Ok(v) => {
-                        let off = de.byte_offset();
-                        if off == 0 {
-                            break;
-                        }
                         i += off;
                         if i > cx.prefix_len {
                             self.event(&v, cx.direction, out, &mut exhausted);
@@ -1048,7 +1054,7 @@ impl Instance {
                     Err(e) => {
                         if remaining_nodes == 0 {
                             exhausted = true;
-                        } else if json_fail(&e, rest, false, true) == JsonFail::Unread {
+                        } else if json_fail(&e, &rest[..off], false, true) == JsonFail::Unread {
                             out.push(finding("args-invalid"));
                         }
                         break;

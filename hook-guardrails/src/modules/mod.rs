@@ -332,6 +332,18 @@ fn value_end(b: &[u8]) -> Option<usize> {
     None
 }
 
+/// Find the byte end offset of the next JSON value at the start of `rest` without allocating.
+/// Returns `Ok(None)` when `rest` contains only whitespace.
+fn next_json_slice(rest: &[u8]) -> Result<Option<usize>, serde_json::Error> {
+    let mut stream =
+        serde_json::Deserializer::from_slice(rest).into_iter::<serde::de::IgnoredAny>();
+    match stream.next() {
+        Some(Ok(_)) => Ok(Some(stream.byte_offset())),
+        Some(Err(e)) => Err(e),
+        None => Ok(None),
+    }
+}
+
 /// Zero-allocation `serde` seed/visitor that validates and skips any JSON subtree.
 #[derive(Clone, Copy)]
 struct SkipJson;
@@ -735,9 +747,9 @@ mod generated {
     #[cfg(test)]
     use super::value_end;
     use super::{
-        json_fail, BoundedValueSeed, CallCx, CowStrSeed, Inert, JsonFail, ModFinding,
-        ModuleInstance, ModuleOutcome, OpenCx, OptStringSeed, ScanCx, Sha256Fn, SkipJson,
-        StreamIndex, StreamIndexSeed, ToolCallKey, ToolCallKeys,
+        json_fail, next_json_slice, BoundedValueSeed, CallCx, CowStrSeed, Inert, JsonFail,
+        ModFinding, ModuleInstance, ModuleOutcome, OpenCx, OptStringSeed, ScanCx, Sha256Fn,
+        SkipJson, StreamIndex, StreamIndexSeed, ToolCallKey, ToolCallKeys,
     };
     include!(concat!(env!("OUT_DIR"), "/modules_gen.rs"));
 }

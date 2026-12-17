@@ -258,7 +258,7 @@ impl<'de> serde::de::Visitor<'de> for ParamsValOrObjSeed<'_> {
     fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
         Ok((false, false, false, ParamVal::Num(v)))
     }
-    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
         Ok((false, false, false, ParamValSeed.visit_str(s)?))
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
@@ -371,13 +371,17 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     Ok(Box::new(ParamsLimit { max, deny }))
 }
 
+impl Param {
+    fn matches(&self, nested: bool, key: &str) -> bool {
+        let keys = if nested { &self.nested } else { &self.top };
+        keys.iter().any(|k| k == key)
+    }
+}
+
 impl ParamsLimit {
     fn wants_key(&self, key: &str, nested: bool) -> bool {
-        let keys = |p: &Param| if nested { &p.nested } else { &p.top };
-        self.max
-            .iter()
-            .any(|(p, _)| keys(p).iter().any(|k| k == key))
-            || self.deny.iter().any(|p| keys(p).iter().any(|k| k == key))
+        self.max.iter().any(|(p, _)| p.matches(nested, key))
+            || self.deny.iter().any(|p| p.matches(nested, key))
     }
 
     fn check_key(
@@ -391,17 +395,16 @@ impl ParamsLimit {
         if matches!(pv, ParamVal::Null) {
             return;
         }
-        let keys = |p: &Param| if nested { &p.nested } else { &p.top };
         if let ParamVal::Num(n) = *pv {
             if self
                 .max
                 .iter()
-                .any(|(p, limit)| (n.is_nan() || n > *limit) && keys(p).iter().any(|k| k == key))
+                .any(|(p, limit)| (n.is_nan() || n > *limit) && p.matches(nested, key))
             {
                 *over = true;
             }
         }
-        if self.deny.iter().any(|p| keys(p).iter().any(|k| k == key)) {
+        if self.deny.iter().any(|p| p.matches(nested, key)) {
             *denied = true;
         }
     }

@@ -351,28 +351,26 @@ fn array(b: &[u8], from: usize, state: &mut AclState<'_>) {
             return;
         }
         let rest = &b[i..];
-        if i < from {
-            let mut de = serde_json::Deserializer::from_slice(rest);
-            match SkipJson.deserialize(&mut de) {
-                Ok(()) => {
-                    let consumed = de.byte_offset();
-                    if consumed == 0 {
-                        return;
-                    }
-                    if i + consumed <= from {
-                        i += consumed;
-                        continue;
-                    }
-                }
-                Err(e) => {
-                    if json_fail(&e, rest, false, true) == JsonFail::Unread {
-                        state.unread = true;
-                    }
+        let consumed = match super::next_json_slice(rest) {
+            Ok(Some(off)) => {
+                if off == 0 {
                     return;
                 }
+                off
             }
+            Ok(None) => return,
+            Err(e) => {
+                if json_fail(&e, rest, false, true) == JsonFail::Unread {
+                    state.unread = true;
+                }
+                return;
+            }
+        };
+        if i + consumed <= from {
+            i += consumed;
+            continue;
         }
-        let mut de = serde_json::Deserializer::from_slice(rest);
+        let mut de = serde_json::Deserializer::from_slice(&rest[..consumed]);
         let res = match state.dir {
             Direction::Send => McpSeed { state }.deserialize(&mut de),
             Direction::Output => LlmSeed {
@@ -385,14 +383,10 @@ fn array(b: &[u8], from: usize, state: &mut AclState<'_>) {
         };
         match res {
             Ok(()) => {
-                let consumed = de.byte_offset();
-                if consumed == 0 {
-                    return;
-                }
                 i += consumed;
             }
             Err(e) => {
-                if json_fail(&e, rest, false, true) == JsonFail::Unread {
+                if json_fail(&e, &rest[..consumed], false, true) == JsonFail::Unread {
                     state.unread = true;
                 }
                 return;
@@ -436,7 +430,23 @@ fn document(cx: &CallCx<'_>, state: &mut AclState<'_>) {
         if rest.trim_ascii().is_empty() || state.exhausted {
             return;
         }
-        let mut de = serde_json::Deserializer::from_slice(rest);
+        let off = match super::next_json_slice(rest) {
+            Ok(Some(off)) if off > 0 => off,
+            Ok(_) => return,
+            Err(e) => {
+                match json_fail(&e, rest, false, strict) {
+                    JsonFail::Unread => state.unread = true,
+                    JsonFail::Cut => {
+                        if cx.direction == Direction::Output && !cx.is_final && json_type {
+                            state.unread = true;
+                        }
+                    }
+                    JsonFail::NotJson => lines(rest, strict, state),
+                }
+                return;
+            }
+        };
+        let mut de = serde_json::Deserializer::from_slice(&rest[..off]);
         let res = match state.dir {
             Direction::Send => McpSeed { state }.deserialize(&mut de),
             Direction::Output => LlmSeed {
@@ -449,14 +459,10 @@ fn document(cx: &CallCx<'_>, state: &mut AclState<'_>) {
         };
         match res {
             Ok(()) => {
-                let off = de.byte_offset();
-                if off == 0 {
-                    return;
-                }
                 rest = &rest[off..];
             }
             Err(e) => {
-                match json_fail(&e, rest, false, strict) {
+                match json_fail(&e, &rest[..off], false, strict) {
                     JsonFail::Unread => state.unread = true,
                     JsonFail::Cut => {
                         if cx.direction == Direction::Output && !cx.is_final && json_type {

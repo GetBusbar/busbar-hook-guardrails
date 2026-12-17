@@ -252,7 +252,8 @@ mod tests {
 
     #[test]
     fn requires_whole_is_true_for_output_when_configured() {
-        let scope = Scope::resolve(&crate::settings::ScopeSettings::default(), None);
+        let scope =
+            crate::settings::Scope::resolve(&crate::settings::ScopeSettings::default(), None);
         let configured = open(&OpenCx {
             guardrail: "content.json-schema",
             params: &serde_json::json!({"default": {"type": "object"}}),
