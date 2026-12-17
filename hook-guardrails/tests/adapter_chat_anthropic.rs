@@ -959,11 +959,11 @@ fn anthropic_stream_unknown_delta_is_screened_and_stop_reason_ignored() {
 #[test]
 fn opaque_reject_and_pass_end_to_end_on_gate_and_tap() {
     let g_reject = Guardrails::open(
-        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"mode": "enforce"}, "pii.email": {"mode": "monitor", "action": "log"}}}"#,
     )
     .expect("open");
     let g_pass = Guardrails::open(
-        br#"{"opaque": "pass", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        br#"{"opaque": "pass", "rules": {"pii.payment-card": {"mode": "enforce"}, "pii.email": {"mode": "monitor", "action": "log"}}}"#,
     )
     .expect("open");
 
