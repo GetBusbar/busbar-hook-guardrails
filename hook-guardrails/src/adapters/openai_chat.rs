@@ -66,6 +66,9 @@ struct Req<'b> {
     input: Vec<JStr>,
     logprobs: bool,
     opaque: u32,
+    /// Last opaque token-ID array slot counted under `prompt`/`input`
+    /// (`(is_input, outer_array_idx_or_none)`), counting consecutive numbers in each array once in O(1).
+    last_opaque_token_array: Option<(bool, Option<u32>)>,
     /// A top-level key this adapter reads was seen.
     known: bool,
 }
@@ -160,6 +163,30 @@ impl<'a> Visitor<'a> for Req<'a> {
         {
             self.logprobs = true;
         }
+        // Completions/Embeddings token-ID arrays (`prompt: [1734, ...]` or `prompt: [[1734, ...]]`,
+        // and the same under `input`) cannot be screened as text: count each array once as opaque.
+        let is_number = raw
+            .first()
+            .is_some_and(|&b| b.is_ascii_digit() || b == b'-');
+        if is_number {
+            let slot = if path_is(p, &["prompt", "*"]) {
+                Some((false, None))
+            } else if path_is(p, &["prompt", "*", "*"]) {
+                Some((false, index_at(p, 1)))
+            } else if path_is(p, &["input", "*"]) {
+                Some((true, None))
+            } else if path_is(p, &["input", "*", "*"]) {
+                Some((true, index_at(p, 1)))
+            } else {
+                None
+            };
+            if let Some(slot) = slot {
+                if self.last_opaque_token_array != Some(slot) {
+                    self.last_opaque_token_array = Some(slot);
+                    self.opaque += 1;
+                }
+            }
+        }
     }
 }
 
@@ -182,6 +209,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         input: Vec::new(),
         logprobs: false,
         opaque: 0,
+        last_opaque_token_array: None,
         known: false,
     };
     if walk_one(buf, 0, &mut v).map_err(|_| ParseError::Malformed("openai_chat request"))? {

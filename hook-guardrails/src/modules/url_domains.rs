@@ -551,6 +551,9 @@ fn known_tld(label: &str) -> bool {
 }
 
 impl ModuleInstance for UrlDomains {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         if !self.deny.any && !self.allow.any {
             return;

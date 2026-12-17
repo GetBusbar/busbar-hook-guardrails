@@ -120,6 +120,12 @@ pub trait ModuleInstance: Send + Sync {
     fn requires_structured(&self, _dir: Direction) -> bool {
         false
     }
+    /// Whether `scan` should run an additional pass over the inner-unescaped view of a structured tool call's
+    /// arguments. Text-matching modules override this to `true`; modules that already decode JSON escapes or
+    /// inspect `ScanCx::decoded` leave it `false` so unescaped quotes do not break JSON tokenisers.
+    fn scans_unescaped_tool_call(&self) -> bool {
+        false
+    }
     /// Scan one stream's text.
     fn scan(&self, _text: &[u8], _cx: &ScanCx<'_>, _out: &mut Vec<ModFinding>) {}
     /// Scan one stream's text with an optional host SHA-256 digester and whether the span came from a

@@ -278,8 +278,10 @@ impl Ssrf {
     }
 
     /// Is the authority (`[user@]host[:port]`) an internal target? `bare` relaxes URL syntax but tightens which
-    /// numeric forms count (so that "10.5" or "2130706433" in prose are left alone).
-    fn flagged(&self, auth: &str, bare: bool) -> bool {
+    /// numeric forms count (so that "10.5" or "2130706433" in prose are left alone); `single_label` permits
+    /// bare cloud-metadata aliases (`metadata`, `instance-data`) when followed by `/<path>` or standing alone
+    /// as an entire field value.
+    fn flagged(&self, auth: &str, bare: bool, single_label: bool) -> bool {
         let hp = match auth.rfind('@') {
             Some(i) => &auth[i + 1..],
             None => auth,
@@ -342,12 +344,24 @@ impl Ssrf {
             return false;
         };
         if bare {
-            if let Host::Ipv4(_) = h {
-                let parts = t.split('.').count();
-                let hex = t.len() > 2 && t.as_bytes()[..2].eq_ignore_ascii_case(b"0x");
-                if !(parts == 4 || has_port || hex) {
-                    return false;
+            match &h {
+                Host::Ipv4(_) => {
+                    let parts = t.split('.').count();
+                    let hex = t.len() > 2 && t.as_bytes()[..2].eq_ignore_ascii_case(b"0x");
+                    if !(parts == 4 || has_port || hex) {
+                        return false;
+                    }
                 }
+                Host::Domain(d) => {
+                    // Single-label cloud metadata aliases (`metadata`, `instance-data`) are common English
+                    // words in prose, so flag them only inside URL authorities, with an explicit port, with a
+                    // trailing `/<path>`, or when the token is the entire standalone JSON string/input value.
+                    let lower = d.trim_end_matches('.').to_ascii_lowercase();
+                    if !has_port && !single_label && !lower.contains('.') && lower != "localhost" {
+                        return false;
+                    }
+                }
+                Host::Ipv6(_) => {}
             }
         }
         host_blocked(&h) && !self.allowed(&canon(&h))
@@ -378,7 +392,7 @@ impl Ssrf {
         while he < n_end && !ends_auth(b[he]) {
             he += 1;
         }
-        self.flagged(&s[hs..he], false)
+        self.flagged(&s[hs..he], false, false)
     }
 }
 
@@ -555,7 +569,7 @@ impl Ssrf {
             }
             let bad_scheme = scheme_in(BAD_SCHEMES, &s[st..at]);
             let hit = bad_scheme
-                || self.flagged(&s[h_start..a_end], false)
+                || self.flagged(&s[h_start..a_end], false, false)
                 || self.flagged_netloc(s, a_start, h_start);
             if !hit {
                 continue;
@@ -606,27 +620,27 @@ impl Ssrf {
             if memchr::memmem::find(tok.as_bytes(), b"://").is_some() {
                 // A token holding a clean URL: only a bare host at its start (`10.0.0.5:6379/?u=http://a`); the
                 // values in its query are the URL's.
-                self.bare(ts, tok, out);
+                self.bare(s, ts, tok, out);
                 continue;
             }
             // `key=value`: a host before the `=` (`10.0.0.5:6379/?a=b`), else the value.
             match tok.find('=') {
                 Some(p) => {
-                    if !self.bare(ts, tok, out) {
-                        self.bare(ts + p + 1, &tok[p + 1..], out);
+                    if !self.bare(s, ts, tok, out) {
+                        self.bare(s, ts + p + 1, &tok[p + 1..], out);
                     }
                 }
                 None => {
-                    self.bare(ts, tok, out);
+                    self.bare(s, ts, tok, out);
                 }
             }
         }
         out.len() - base >= MAX_FINDINGS
     }
 
-    /// A bare `host[:port]` at the start of `cand` (at `cs` in the text), after an optional `//`: reported, and
+    /// A bare `host[:port]` at the start of `cand` (at `cs` in `s`), after an optional `//`: reported, and
     /// true, when it is an internal target.
-    fn bare(&self, cs: usize, cand: &str, out: &mut Vec<ModFinding>) -> bool {
+    fn bare(&self, s: &str, cs: usize, cand: &str, out: &mut Vec<ModFinding>) -> bool {
         let (mut cs, mut cand) = (cs, cand);
         if let Some(rest) = cand.strip_prefix("//") {
             cs += 2;
@@ -637,7 +651,20 @@ impl Ssrf {
             return false;
         }
         let auth_len = c.find(['/', '?', '#', '\\']).unwrap_or(c.len());
-        if auth_len == 0 || !self.flagged(&c[..auth_len], true) {
+        let has_slash_path = c.as_bytes().get(auth_len) == Some(&b'/') && auth_len + 1 < c.len();
+        let sb = s.as_bytes();
+        let tok_end = cs + cand.len();
+        let json_value = cs > 0
+            && tok_end < sb.len()
+            && sb[cs - 1] == b'"'
+            && sb[tok_end] == b'"'
+            && sb[tok_end + 1..]
+                .iter()
+                .find(|&&b| !b.is_ascii_whitespace())
+                .is_none_or(|&b| b != b':');
+        let standalone =
+            (cs == 0 && tok_end == sb.len()) || json_value || (cs > 0 && sb[cs - 1] == b'=');
+        if auth_len == 0 || !self.flagged(&c[..auth_len], true, has_slash_path || standalone) {
             return false;
         }
         push(out, "host", cs, cs + c.len(), 0.9);
@@ -689,7 +716,7 @@ impl Ssrf {
                 a_end += 1;
             }
             from = from.max(a_end);
-            if a_end > a && self.flagged(&s[a..a_end], false) {
+            if a_end > a && self.flagged(&s[a..a_end], false, false) {
                 push(out, "url", st, te, 0.95);
                 return true;
             }

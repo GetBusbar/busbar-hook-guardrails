@@ -342,6 +342,9 @@ fn confidence(variant: &str) -> f32 {
 }
 
 impl ModuleInstance for ExfilShape {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         // Every URL is examined, whole: the scan is linear (each byte belongs to at most one URL), so there is
         // no count or length cap. A cap would leave the rest of a long URL unscreened (the scan resumes past

@@ -73,6 +73,9 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
 }
 
 impl ModuleInstance for Instance {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         // Invalid UTF-8 (a stray byte, a window cut mid-character) is not a reason to skip the text: the
         // parsing below works on bytes, and an invalid byte in a URL is read as U+FFFD, as renderers do.

@@ -156,6 +156,9 @@ fn finding(start: usize, end: usize) -> ModFinding {
 }
 
 impl ModuleInstance for Custom {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         for p in &self.pats {
             if let Some(ks) = &p.kinds {

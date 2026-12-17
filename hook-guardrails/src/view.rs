@@ -519,6 +519,43 @@ pub(crate) fn build_tool_unescaped_norm(text: &[u8]) -> Option<Norm> {
     let second = build_norm(&unescaped.text);
     let mut composed = Vec::with_capacity(second.runs.len());
     for r in &second.runs {
+        if r.identity && r.norm_len == r.src_len {
+            let r_lo = r.src_start;
+            let r_hi = r.src_start + r.src_len;
+            let idx = unescaped
+                .runs
+                .partition_point(|u| u.norm_start + u.norm_len <= r_lo);
+            let mut pushed = false;
+            for u in &unescaped.runs[idx..] {
+                if u.norm_start >= r_hi {
+                    break;
+                }
+                let sub_lo = r_lo.max(u.norm_start);
+                let sub_hi = r_hi.min(u.norm_start + u.norm_len);
+                if sub_lo >= sub_hi {
+                    continue;
+                }
+                let norm_start = r.norm_start + (sub_lo - r_lo);
+                let norm_len = sub_hi - sub_lo;
+                let (src_start, src_len, identity) = if u.identity && u.norm_len == u.src_len {
+                    let off = sub_lo - u.norm_start;
+                    (u.src_start + off, norm_len, true)
+                } else {
+                    (u.src_start, u.src_len, false)
+                };
+                composed.push(NormRun {
+                    norm_start,
+                    src_start,
+                    norm_len,
+                    src_len,
+                    identity,
+                });
+                pushed = true;
+            }
+            if pushed {
+                continue;
+            }
+        }
         let (ds, de) =
             unescaped.to_decoded(r.src_start as usize, (r.src_start + r.src_len) as usize);
         composed.push(NormRun {

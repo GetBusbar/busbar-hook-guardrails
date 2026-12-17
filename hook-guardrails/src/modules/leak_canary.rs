@@ -167,6 +167,9 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
 }
 
 impl ModuleInstance for Canary {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         // The offset map is only built when a canary is there.
         let reduced = reduce(text, None);

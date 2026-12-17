@@ -170,6 +170,9 @@ fn fold(text: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
 }
 
 impl ModuleInstance for Refusal {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         // A continued window's text starts mid-response (at a resync point): its start is not the answer's, which
         // an earlier window held.
