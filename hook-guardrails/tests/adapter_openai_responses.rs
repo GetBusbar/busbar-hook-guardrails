@@ -496,10 +496,10 @@ fn responses_search_call_queries_are_tool_calls() {
     // Request replay and SSE output_item.done read `file_search_call.results[]` as `tool_result` too.
     let req = br#"{"model":"m","input":[{"type":"file_search_call","id":"fs","queries":["q"],"results":[{"filename":"doc.md","text":"postgres://u:S3cretPw9@db/x"}]}]}"#;
     let pt = texts(&parse(req, Direction::Send, "application/json"));
-    assert!(pt.contains(&(SpanKind::ToolResult, true, "doc.md".to_string())));
+    assert!(pt.contains(&(SpanKind::ToolResult, false, "doc.md".to_string())));
     assert!(pt.contains(&(
         SpanKind::ToolResult,
-        true,
+        false,
         "postgres://u:S3cretPw9@db/x".to_string()
     )));
 
