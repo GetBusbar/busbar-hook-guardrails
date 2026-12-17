@@ -436,11 +436,18 @@ pub(crate) fn is_text_media(m: &[u8]) -> bool {
     m.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"text/"))
 }
 
-/// Tag the streams pushed since `from` with request message `msg`, so a message's parts and blocks are counted
-/// as one message (`content.size`).
+/// Tag the streams pushed since `from` with message `msg`, so a message's parts and blocks count as one message
+/// (`content.size`) and a reply's parts validate as one text (`content.json-schema`).
 pub(crate) fn tag_msg(out: &mut Parsed, from: usize, msg: Option<u32>) {
     for st in out.streams.iter_mut().skip(from) {
         st.msg = msg;
+    }
+}
+
+/// Mark the streams pushed since `from` as reply metadata (`Stream::meta`).
+pub(crate) fn mark_meta(out: &mut Parsed, from: usize) {
+    for st in out.streams.iter_mut().skip(from) {
+        st.meta = true;
     }
 }
 

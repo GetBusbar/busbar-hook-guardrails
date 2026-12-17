@@ -40,9 +40,10 @@
 //!   joined deltas, citation `cited_text` (`citations_delta`, `content_block.citations[]`), strings inside a
 //!   `content_block.input`, server tool results in `content_block.content` (with search result titles and a
 //!   text editor replace's diff `lines`), and the text, thinking and tool input of blocks in a `message_start`
-//!   `message.content` are read as single read-only spans (nested base64 media there is opaque). A chunk whose bytes don't decode (base64, then JSON) is
-//!   counted opaque. A chunk cut off by the end of the window is read as far as its whole base64 quanta go (its
-//!   message's start may not be in the next window's `PRIOR_TAIL`); in the last window, one too short to show
+//!   `message.content` are read as single read-only spans (nested base64 media there is opaque). A complete
+//!   chunk whose bytes don't decode (base64, then JSON) fails the call as malformed. A chunk cut off by the
+//!   end of the window is read as far as its whole base64 quanta go (its message's start may not be in the
+//!   next window's `PRIOR_TAIL`); in the last window, one too short to show
 //!   what it is counts opaque. A decoded event without an Anthropic `type` that
 //!   is Converse-shaped (`{"contentBlockDelta": {...}}`, as Amazon Nova streams) is read by the ConverseStream
 //!   rules into the same read-only streams; any other event (another model family's body) is counted opaque.
@@ -52,12 +53,12 @@ use std::borrow::Cow;
 use base64::Engine;
 
 use super::{
-    anthropic, is_schema_desc, key, last_role, push_base64_single, push_single, role_at, set_index,
-    tag_msg, value, walk_one, Adapter, Cx, Joiner, ParseError, Parsed,
+    anthropic, is_schema_desc, key, last_role, mark_meta, push_base64_single, push_single, role_at,
+    set_index, tag_msg, value, walk_one, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
-use crate::view::{Enc, Stream};
+use crate::view::{Enc, Stream, SYSTEM_MSG};
 
 /// The adapter.
 pub struct Bedrock;
@@ -516,7 +517,13 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         };
         let from = out.streams.len();
         push_single(out, buf, s, kind, new, signed);
-        tag_msg(out, from, m);
+        // A multipart system prompt is one message; a response is one reply.
+        let msg = match cat {
+            Cat::System => Some(SYSTEM_MSG),
+            _ if !request => Some(0),
+            _ => m,
+        };
+        tag_msg(out, from, msg);
     }
     for d in &v.docs {
         let kind = if d.tool_result {
@@ -939,14 +946,22 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
         // next window carries the message whole only if its start is still in `PRIOR_TAIL`.
         b64.truncate(b64.len() - b64.len() % 4);
     }
-    // Bytes that don't decode can't be screened: counted, like any other unreadable part.
+    // A complete chunk that doesn't decode to a JSON event is not the stated format: fail the call (as
+    // `push_base64_single` does). A cut-off one can't be judged yet and is counted unreadable.
+    let unreadable = |out: &mut Parsed| {
+        if c.complete {
+            out.malformed_text = true;
+        } else {
+            out.opaque_parts += 1;
+        }
+    };
     let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(&b64) else {
-        out.opaque_parts += 1;
+        unreadable(out);
         return;
     };
     let mut v = anthropic::StreamEv::new(&dec, true);
     if walk_one(&dec, 0, &mut v).is_err() || v.bad_index {
-        out.opaque_parts += 1;
+        unreadable(out);
         return;
     }
     if v.ty.is_none() {
@@ -960,6 +975,11 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
     }
     for &(kind, _, s) in &v.singles {
         emit_whole(c, &dec, kind, s, out);
+    }
+    for &s in &v.cites {
+        let at = out.streams.len();
+        emit_whole(c, &dec, SpanKind::Assistant, s, out);
+        mark_meta(out, at);
     }
     for &(f, s) in &v.block.texts {
         if f == anthropic::Field::Data {

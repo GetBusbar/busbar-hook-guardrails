@@ -63,6 +63,9 @@ impl Seg {
 /// decoded offsets relative to the segment.
 pub type RawPiece = (usize, u32, u32, u32, u32);
 
+/// `Stream::msg` of a request's system instruction: all its parts are one message, apart from the others.
+pub const SYSTEM_MSG: u32 = u32::MAX;
+
 /// One logical piece of text.
 #[derive(Clone, Debug)]
 pub struct Stream {
@@ -80,10 +83,12 @@ pub struct Stream {
     /// streaming event. Taps compare this against `prefix_len` so a deferred finding is counted once when
     /// the current window closes the stream without adding text.
     pub closed_at: Option<usize>,
-    /// The request message this text belongs to (its index in the request's message list), when the adapter
-    /// knows it: a message's parts and blocks share it. `None`: the stream stands alone (system text, tool
-    /// definitions, output).
+    /// The message this text belongs to, when the adapter knows it: a request message's index (`SYSTEM_MSG`
+    /// for the system instruction), or an output reply's choice/candidate/item index. A message's parts and
+    /// blocks share it. `None`: the stream stands alone (tool definitions, single-part text).
     pub msg: Option<u32>,
+    /// Metadata attached to reply text (citation titles, URLs, quoted sources), not the reply itself.
+    pub meta: bool,
     /// Extracted from a structured JSON tool definition (`tools[]`), so pinning verifies the whole canonical
     /// tool object by name in `check_call` rather than matching standalone description text.
     pub from_structured_tool: bool,
@@ -176,6 +181,7 @@ impl Stream {
             open: false,
             closed_at: None,
             msg: None,
+            meta: false,
             from_structured_tool: false,
             text: Vec::new(),
             segs: SmallVec::new(),

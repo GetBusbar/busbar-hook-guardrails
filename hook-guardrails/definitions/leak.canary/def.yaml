@@ -25,6 +25,7 @@ guarantee: >
   are removed by normalisation first. Not detected: canaries that are encoded (base64, hex, ROT13),
   translated, paraphrased, spelled with inserted punctuation or letters, or split across separate streamed
   deltas beyond the stream holdback.
-  Params without canaries are refused at open; with no params at all the guardrail opens inactive and reports
-  nothing until the operator sets them.
+  Params without canaries are refused at open. Naming the guardrail in `rules` without params is refused at
+  open; enabled only through a pack or a broad selector with no params, it opens inactive and reports nothing
+  until the operator sets them.
 corpus: corpus/leak.canary/

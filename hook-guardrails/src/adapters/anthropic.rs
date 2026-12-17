@@ -15,12 +15,13 @@
 use std::borrow::Cow;
 
 use super::{
-    ensure_sse_events, is_schema_desc, is_text_media, is_top_key, key, last_role,
+    ensure_sse_events, is_schema_desc, is_text_media, is_top_key, key, last_role, mark_meta,
     push_base64_single, push_single, role_at, set_index, sse_events, tag_msg, value, walk_one,
     walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
+use crate::view::SYSTEM_MSG;
 
 /// The adapter.
 pub struct Anthropic;
@@ -356,7 +357,13 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         let kind = if k == SpanKind::System { k } else { role(m) };
         let from = out.streams.len();
         push_single(out, buf, s, kind, is_new(m), false);
-        tag_msg(out, from, m);
+        // A multipart system prompt is one message (`content.size`).
+        let msg = if k == SpanKind::System {
+            Some(SYSTEM_MSG)
+        } else {
+            m
+        };
+        tag_msg(out, from, msg);
     }
     for b in &v.blocks {
         let new = is_new(b.msg);
@@ -367,7 +374,11 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                     match f {
                         Field::Text => push_single(out, buf, s, role(b.msg), new, false),
                         // Quoted source text is assistant text (GUARDRAILS §2).
-                        Field::Cited => push_single(out, buf, s, SpanKind::Assistant, new, false),
+                        Field::Cited => {
+                            let at = out.streams.len();
+                            push_single(out, buf, s, SpanKind::Assistant, new, false);
+                            mark_meta(out, at);
+                        }
                         _ => {}
                     }
                 }
@@ -432,7 +443,8 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             // An unknown type (`compaction`, or one added later) or no type at all: its text is still screened.
             _ => push_untyped(out, buf, b, role(b.msg), new),
         }
-        tag_msg(out, from, b.msg);
+        // A response is one reply: its blocks share message 0 (`content.json-schema` joins them).
+        tag_msg(out, from, if request { b.msg } else { Some(0) });
     }
     for &s in &v.tool_desc {
         push_single(out, buf, s, SpanKind::ToolDescription, true, false);
@@ -470,8 +482,10 @@ pub(crate) struct StreamEv<'b> {
     pub(crate) redacted: bool,
     /// Delta strings: `(family, kind, signed, string)`.
     pub(crate) deltas: Vec<(u32, SpanKind, bool, JStr)>,
-    /// Whole strings outside joined deltas: citations, `content_block.input`, and `message_start` blocks.
+    /// Whole strings outside joined deltas: `content_block.input` and `message_start` blocks.
     pub(crate) singles: Vec<(SpanKind, bool, JStr)>,
+    /// Citations' `cited_text`: assistant text, but metadata about the reply (`Stream::meta`).
+    pub(crate) cites: Vec<JStr>,
     /// A server tool result that arrives whole in `content_block_start` (`mcp_tool_result`, code execution,
     /// a fetched document).
     pub(crate) block: Block,
@@ -489,6 +503,7 @@ impl<'b> StreamEv<'b> {
             redacted: false,
             deltas: Vec::new(),
             singles: Vec::new(),
+            cites: Vec::new(),
             block: Block::default(),
             block_thinking,
         }
@@ -523,9 +538,7 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
                 [Key(b"text")] => self.deltas.push((F_TEXT, SpanKind::Assistant, false, s)),
                 [Key(b"thinking")] => self.deltas.push((F_THINKING, SpanKind::Reasoning, true, s)),
                 [Key(b"partial_json")] => self.deltas.push((F_JSON, SpanKind::ToolCall, false, s)),
-                [Key(b"citation"), Key(b"cited_text")] => {
-                    self.singles.push((SpanKind::Assistant, false, s))
-                }
+                [Key(b"citation"), Key(b"cited_text")] => self.cites.push(s),
                 [Key(b"citation"), Key(b"type")]
                 | [Key(b"type" | b"signature" | b"stop_reason")] => {}
                 _ => self.deltas.push((F_OTHER, SpanKind::Assistant, false, s)),
@@ -562,9 +575,7 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
                     self.redacted = true;
                 }
             }
-            [Key(b"citations"), Index(_), Key(b"cited_text")] => {
-                self.singles.push((SpanKind::Assistant, false, s))
-            }
+            [Key(b"citations"), Index(_), Key(b"cited_text")] => self.cites.push(s),
             [Key(b"input"), ..] => self.singles.push((SpanKind::ToolCall, false, s)),
             [Key(b"content")]
             | [Key(b"content"), Index(_), Key(b"text")]
@@ -603,6 +614,11 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         for &(kind, signed, s) in &v.singles {
             push_single(out, buf, s, kind, true, signed);
         }
+        for &s in &v.cites {
+            let at = out.streams.len();
+            push_single(out, buf, s, SpanKind::Assistant, true, false);
+            mark_meta(out, at);
+        }
         for &(f, s) in &v.block.texts {
             match f {
                 Field::Data => push_data(out, buf, &v.block, s, SpanKind::ToolResult, true),
@@ -613,6 +629,8 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             joiner.close_families(out, &F_ALL, idx, 0, ev.data_start);
         }
     }
+    // One stream carries one reply: its blocks share message 0 (`content.json-schema` joins them).
+    tag_msg(out, 0, Some(0));
     ensure_sse_events(
         buf,
         saw_event,

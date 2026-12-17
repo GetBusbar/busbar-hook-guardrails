@@ -14,6 +14,16 @@ fn all_enforced() -> Vec<u8> {
     let rules: Vec<String> = cat
         .definitions
         .iter()
+        // Explicitly enabling a params-only guardrail without params is refused at open.
+        .filter(|d| {
+            !matches!(
+                d.id.as_str(),
+                "leak.canary"
+                    | "content.custom-regex"
+                    | "content.size"
+                    | "content.tool-args-schema"
+            )
+        })
         .map(|d| format!("\"{}\": {{\"mode\": \"enforce\"}}", d.id))
         .collect();
     format!("{{\"rules\": {{{}}}}}", rules.join(",")).into_bytes()
