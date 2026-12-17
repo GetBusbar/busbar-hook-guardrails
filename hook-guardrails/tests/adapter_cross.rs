@@ -222,7 +222,10 @@ fn request_streams_carry_their_message_index() {
     assert_eq!(find(&out, "one").msg, Some(0));
     assert_eq!(find(&out, "two").msg, Some(0));
     assert_eq!(find(&out, "three").msg, Some(1));
-    assert_eq!(find(&out, "sys").msg, None);
+    assert_eq!(
+        find(&out, "sys").msg,
+        Some(busbar_hook_guardrails::view::SYSTEM_MSG)
+    );
 
     let body = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]}"#;
     let out = parse(

@@ -70,3 +70,24 @@ fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
     )
     .is_err());
 }
+
+/// L2: the schema has no nullable setting, so an explicit `null` is refused at open like a schema violation.
+#[test]
+fn explicit_null_settings_are_refused_like_the_schema() {
+    for doc in [
+        br#"{"pack":null}"#.as_slice(),
+        br#"{"default_mode":null}"#,
+        br#"{"rules":null}"#,
+        br#"{"opaque":null}"#,
+        br#"{"refuse_logprobs":null}"#,
+        br#"{"rules":{"pii.payment-card":{"mode":null}}}"#,
+        br#"{"rules":{"pii.payment-card":{"threshold":null}}}"#,
+    ] {
+        assert!(
+            Guardrails::open(doc).is_err(),
+            "{} must be refused",
+            String::from_utf8_lossy(doc)
+        );
+    }
+    assert!(Guardrails::open(br#"{"pack":"payment-cards"}"#).is_ok());
+}
