@@ -319,6 +319,17 @@ pub fn compile(
                             scope,
                         })
                         .map_err(|e| format!("{}/{}: module {m}: {e}", def.id, v.id))?;
+                        let explicitly_named = settings.rules.keys().any(|k| {
+                            k == &def.id
+                                || k.strip_prefix(&def.id)
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        });
+                        if instance.is_inert() && explicitly_named {
+                            return Err(format!(
+                                "{}: requires `params.{}` when explicitly enabled in `rules`",
+                                def.id, def.id
+                            ));
+                        }
                         modules_out.push(CModule {
                             name: m.clone(),
                             instance,

@@ -13,8 +13,11 @@ use regex_automata::{Input, PatternSet};
 use crate::compile::{CAllow, CVariant, Compiled};
 use crate::def::{Condition, RegexTarget};
 use crate::modules::{ModFinding, ModuleOutcome, ScanCx, Sha256Fn};
-use crate::types::Direction;
-use crate::view::Stream;
+use crate::types::{Direction, SpanKind};
+use crate::view::{build_tool_unescaped_norm, Norm, Stream};
+
+/// Maximum regex findings accepted per `scan_stream` call before recording `BudgetExhausted`.
+const MAX_REGEX_FINDINGS: usize = 1024;
 
 /// One finding, in scan-text coordinates.
 #[derive(Clone, Debug)]
@@ -40,6 +43,7 @@ pub struct Scratch {
     triggered: Vec<bool>,
     mod_out: Vec<ModFinding>,
     lower: Vec<u8>,
+    regex_budget_used: usize,
 }
 
 /// Why a module failed to complete screening.
@@ -79,6 +83,134 @@ pub struct StreamJob<'a> {
     pub sha256: Option<Sha256Fn<'a>>,
 }
 
+/// Run compiled regex variants over `text`. When `unesc_map` is `Some`, offsets are mapped through it back
+/// to decoded stream coordinates (`Finding::decoded = true`). Returns `false` if `deadline` expired.
+fn scan_regex_text(
+    c: &Compiled,
+    text: &[u8],
+    job: StreamJob<'_>,
+    scratch: &mut Scratch,
+    out: &mut Vec<Finding>,
+    errors: &mut Vec<ModuleError>,
+    unesc_map: Option<&Norm>,
+) -> bool {
+    if text.is_empty() || scratch.regex_budget_used >= MAX_REGEX_FINDINGS {
+        return true;
+    }
+    let kbit = job.st.kind.bit();
+    let si = job.si;
+    let deadline = job.deadline;
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+    let n = c.variants.len();
+    scratch.triggered.clear();
+    scratch.triggered.resize(n, false);
+
+    if let Some(ac) = &c.kw {
+        for m in ac.find_overlapping_iter(text) {
+            for &v in &c.kw_owner[m.pattern().as_usize()] {
+                scratch.triggered[v as usize] = true;
+            }
+        }
+    }
+    if let Some(re) = &c.unkeyed {
+        let ps = scratch
+            .patset
+            .get_or_insert_with(|| PatternSet::new(re.pattern_len()));
+        if ps.capacity() != re.pattern_len() {
+            *ps = PatternSet::new(re.pattern_len());
+        }
+        ps.clear();
+        re.which_overlapping_matches(&Input::new(text), ps);
+        for pid in ps.iter() {
+            scratch.triggered[c.unkeyed_ids[pid.as_usize()] as usize] = true;
+        }
+    }
+
+    for vi in 0..n {
+        if !scratch.triggered[vi] {
+            continue;
+        }
+        let v = &c.variants[vi];
+        if v.kinds & kbit == 0 {
+            continue;
+        }
+        let Some(re) = &v.regex else { continue };
+        if expired() {
+            return false;
+        }
+        // Leftmost-first matches, non-overlapping. A candidate a validator rejects (a short digit group
+        // absorbed in front of a card number) may hide a valid value starting inside it, so the search resumes
+        // one character after its start instead of at its end.
+        let mut caps = (v.secret_group != 0).then(|| re.create_captures());
+        let mut at = 0usize;
+        let mut steps = 0u32;
+        while at <= text.len() {
+            steps = steps.wrapping_add(1);
+            if steps & 63 == 0 && expired() {
+                return false;
+            }
+            let input = Input::new(text).range(at..);
+            let (m, sec) = match caps.as_mut() {
+                None => match re.find(input) {
+                    Some(m) => (m.range(), m.range()),
+                    None => break,
+                },
+                Some(caps) => {
+                    re.captures(input, caps);
+                    let Some(m) = caps.get_match() else { break };
+                    match caps.get_group(v.secret_group) {
+                        Some(sec) => (m.range(), sec.range()),
+                        None => {
+                            at = next_at(text, m.start(), m.end());
+                            continue;
+                        }
+                    }
+                }
+            };
+            match accept(
+                v,
+                text,
+                m.start,
+                m.end,
+                sec.start,
+                sec.end,
+                &mut scratch.lower,
+            ) {
+                Check::Accepted(conf) => {
+                    if scratch.regex_budget_used >= MAX_REGEX_FINDINGS {
+                        errors.push(ModuleError {
+                            gid: v.gid.clone(),
+                            kind: ModuleErrorKind::BudgetExhausted,
+                        });
+                        return true;
+                    }
+                    scratch.regex_budget_used += 1;
+                    let (start, end, decoded) = match unesc_map {
+                        Some(norm) => {
+                            let (a, b) = norm.to_decoded(sec.start, sec.end);
+                            (a, b, true)
+                        }
+                        None => (sec.start, sec.end, false),
+                    };
+                    // The secret is what gets masked.
+                    out.push(Finding {
+                        var: vi as u32,
+                        stream: si,
+                        start,
+                        end,
+                        confidence: conf,
+                        decoded,
+                    });
+                    at = next_at(text, m.start, m.end);
+                }
+                Check::FailedValidator => at = next_char(text, m.start),
+                Check::Rejected => at = next_at(text, m.start, m.end),
+            }
+        }
+    }
+    true
+}
+
 /// Scan one stream. Module panics are reported, not propagated. Returns `false` when the job's `deadline` passed
 /// before the scan finished (it is checked before each variant's regex, periodically inside match loops, and
 /// before each module).
@@ -91,7 +223,7 @@ pub fn scan_stream(
 ) -> bool {
     let StreamJob {
         st,
-        si,
+        si: _,
         direction,
         path,
         deadline,
@@ -101,99 +233,19 @@ pub fn scan_stream(
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let (text, _) = st.scan_text();
     let kbit = st.kind.bit();
+    scratch.regex_budget_used = 0;
     // Skip keyword and regex matching on empty scan text; modules still see `decoded` (including
     // explicit empty assistant replies for schema validation and invisible-only spans).
-    if !text.is_empty() {
-        let n = c.variants.len();
-        scratch.triggered.clear();
-        scratch.triggered.resize(n, false);
-
-        if let Some(ac) = &c.kw {
-            for m in ac.find_overlapping_iter(text) {
-                for &v in &c.kw_owner[m.pattern().as_usize()] {
-                    scratch.triggered[v as usize] = true;
-                }
-            }
-        }
-        if let Some(re) = &c.unkeyed {
-            let ps = scratch
-                .patset
-                .get_or_insert_with(|| PatternSet::new(re.pattern_len()));
-            if ps.capacity() != re.pattern_len() {
-                *ps = PatternSet::new(re.pattern_len());
-            }
-            ps.clear();
-            re.which_overlapping_matches(&Input::new(text), ps);
-            for pid in ps.iter() {
-                scratch.triggered[c.unkeyed_ids[pid.as_usize()] as usize] = true;
-            }
-        }
-
-        for vi in 0..n {
-            if !scratch.triggered[vi] {
-                continue;
-            }
-            let v = &c.variants[vi];
-            if v.kinds & kbit == 0 {
-                continue;
-            }
-            let Some(re) = &v.regex else { continue };
-            if expired() {
+    if !scan_regex_text(c, text, job, scratch, out, errors, None) {
+        return false;
+    }
+    // Tool-call arguments are JSON documents inside a JSON string; a single outer decode leaves inner escapes
+    // (`\uXXXX`, `\/`) intact. Run regex variants over an inner-unescaped normalised view so regex guardrails
+    // (`secrets.*`, `pii.*`, `url.*`, keywords) cannot be evaded with JSON string escapes.
+    if st.kind == SpanKind::ToolCall {
+        if let Some(unesc) = build_tool_unescaped_norm(&st.text) {
+            if !scan_regex_text(c, &unesc.text, job, scratch, out, errors, Some(&unesc)) {
                 return false;
-            }
-            // Leftmost-first matches, non-overlapping. A candidate a validator rejects (a short digit group
-            // absorbed in front of a card number) may hide a valid value starting inside it, so the search resumes
-            // one character after its start instead of at its end.
-            let mut caps = (v.secret_group != 0).then(|| re.create_captures());
-            let mut at = 0usize;
-            let mut steps = 0u32;
-            while at <= text.len() {
-                steps = steps.wrapping_add(1);
-                if steps & 63 == 0 && expired() {
-                    return false;
-                }
-                let input = Input::new(text).range(at..);
-                let (m, sec) = match caps.as_mut() {
-                    None => match re.find(input) {
-                        Some(m) => (m.range(), m.range()),
-                        None => break,
-                    },
-                    Some(caps) => {
-                        re.captures(input, caps);
-                        let Some(m) = caps.get_match() else { break };
-                        match caps.get_group(v.secret_group) {
-                            Some(sec) => (m.range(), sec.range()),
-                            None => {
-                                at = next_at(text, m.start(), m.end());
-                                continue;
-                            }
-                        }
-                    }
-                };
-                match accept(
-                    v,
-                    text,
-                    m.start,
-                    m.end,
-                    sec.start,
-                    sec.end,
-                    &mut scratch.lower,
-                ) {
-                    Check::Accepted(conf) => {
-                        // The secret is what gets masked.
-                        out.push(Finding {
-                            var: vi as u32,
-                            stream: si,
-                            start: sec.start,
-                            end: sec.end,
-                            confidence: conf,
-                            decoded: false,
-                        });
-                        at = next_at(text, m.start, m.end);
-                    }
-                    Check::FailedValidator => at = next_char(text, m.start),
-                    Check::Rejected => at = next_at(text, m.start, m.end),
-                }
             }
         }
     }

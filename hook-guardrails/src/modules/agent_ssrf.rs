@@ -37,6 +37,7 @@ const MAX_HOST: usize = 1024;
 
 /// Hostnames of cloud metadata services (exact match, lowercase).
 const METADATA_HOSTS: &[&str] = &[
+    "metadata",
     "metadata.google.internal",
     "metadata.goog",
     "metadata.azure.com",

@@ -891,7 +891,7 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
             None => v.saw_index && !v.has_delta && v.chunk.is_none(),
         };
         if stop {
-            joiner.close_families(out, &SLOTS, idx, 0);
+            joiner.close_families(out, &SLOTS, idx, 0, ps);
         }
         if let Some(c) = v.chunk {
             invoke_chunk(buf, c, is_final, &mut joiner, out);
@@ -942,7 +942,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
     let found = v.deltas.iter().map(|&(f, kind, _, s)| (f, kind, s));
     emit_invoke(c, &dec, v.index, found, joiner, out);
     if v.is_stop() {
-        close_invoke(v.index, joiner, out);
+        close_invoke(v.index, c.raw_start, joiner, out);
     }
 }
 
@@ -964,7 +964,7 @@ fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &
     let found = v.found.iter().map(|&(slot, kind, _, s)| (slot, kind, s));
     emit_invoke(c, dec, v.index, found, joiner, out);
     if v.wrapper == Some(&b"contentBlockStop"[..]) {
-        close_invoke(v.index, joiner, out);
+        close_invoke(v.index, c.raw_start, joiner, out);
     }
 }
 
@@ -1012,9 +1012,9 @@ fn emit_whole(c: JStr, dec: &[u8], kind: SpanKind, s: JStr, out: &mut Parsed) {
     out.streams.push(st);
 }
 
-/// Close every invoke stream of block `index`.
-fn close_invoke(index: u32, joiner: &mut Joiner, out: &mut Parsed) {
+/// Close every invoke stream of block `index` at wire offset `at`.
+fn close_invoke(index: u32, at: usize, joiner: &mut Joiner, out: &mut Parsed) {
     for t in SLOTS {
-        joiner.close(out, key(SLOT_INVOKE + t, index, 0));
+        joiner.close(out, key(SLOT_INVOKE + t, index, 0), at);
     }
 }

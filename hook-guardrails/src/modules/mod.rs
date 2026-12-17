@@ -108,6 +108,10 @@ pub enum ModuleOutcome {
 
 /// An opened module.
 pub trait ModuleInstance: Send + Sync {
+    /// Whether this module is an inert no-op placeholder (opened without required params).
+    fn is_inert(&self) -> bool {
+        false
+    }
     /// Whether this module requires whole-unit delivery (`prior_tail.is_empty() && is_final`) in `dir`.
     fn requires_whole(&self, _dir: Direction) -> bool {
         false
@@ -170,7 +174,11 @@ pub trait ModuleInstance: Send + Sync {
 /// set them yet (`params` is `null`), so a pack or a compile check can name the guardrail without failing.
 pub struct Inert;
 
-impl ModuleInstance for Inert {}
+impl ModuleInstance for Inert {
+    fn is_inert(&self) -> bool {
+        true
+    }
+}
 
 /// `s` in the form the engine's scan text holds it (per-character NFKC, default-ignorable characters dropped,
 /// decimal digits folded to ASCII), so an operator term or canary compares equal to the text it should match.

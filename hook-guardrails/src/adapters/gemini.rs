@@ -796,8 +796,8 @@ impl Joined {
         i
     }
 
-    /// Fold one walked chunk into the output.
-    fn chunk(&mut self, out: &mut Parsed, buf: &[u8], w: &Walk<'_>) {
+    /// Fold one walked chunk into the output. `at` is the chunk's starting wire offset in `buf`.
+    fn chunk(&mut self, out: &mut Parsed, buf: &[u8], w: &Walk<'_>, at: usize) {
         out.has_logprobs |= w.has_logprobs;
         for part in &w.parts {
             let Owner::Cand(pos) = part.owner else {
@@ -859,7 +859,7 @@ impl Joined {
             let cand = w.cand_of(pos);
             for thought in [false, true] {
                 if let Some(&i) = self.by_cand.get(&(cand, thought)) {
-                    out.streams[i].open = false;
+                    out.streams[i].close_at(at);
                 }
             }
             for (_, &i) in self
@@ -867,7 +867,7 @@ impl Joined {
                 .range((cand, Vec::new())..)
                 .take_while(|((c, _), _)| *c == cand)
             {
-                out.streams[i].open = false;
+                out.streams[i].close_at(at);
             }
         }
         self.usage_seen |= w.usage_seen;
@@ -917,7 +917,7 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
             return Err(ParseError::Malformed("gemini stream event"));
         }
         w.finish();
-        j.chunk(out, buf, &w);
+        j.chunk(out, buf, &w, ev.data_start);
     }
     j.settle(out, cx);
     Ok(())
@@ -1058,14 +1058,14 @@ fn parse_elements(
             }
             Ok(End::Complete(end)) => {
                 w.finish();
-                j.chunk(out, buf, &w);
+                j.chunk(out, buf, &w, i);
                 saw_element = true;
                 i = end;
             }
             Ok(End::Truncated) => {
                 out.truncated = true;
                 w.finish();
-                j.chunk(out, buf, &w);
+                j.chunk(out, buf, &w, i);
                 break;
             }
             Err(_) => {
