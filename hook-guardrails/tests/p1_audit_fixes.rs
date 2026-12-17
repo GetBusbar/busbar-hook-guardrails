@@ -430,3 +430,147 @@ fn document_tail_at_start_parses_structurally_and_degraded_structured_gate_fails
     );
     assert!(has(&v_acl, Metric::Unscreened(Unscreened::Degraded)));
 }
+
+#[test]
+fn tool_call_inner_json_unicode_escape_is_blocked_by_regex_guardrails() {
+    let g = Guardrails::open(
+        br#"{"rules": {"secrets.gitleaks": {"mode": "enforce", "action": "block"}}}"#,
+    )
+    .expect("open");
+    // Escaped AWS access key id inside OpenAI chat tool_calls[].function.arguments JSON string.
+    let key_tail = concat!("KIA", "IOSFODNN7EXAMPLE");
+    let body = format!(
+        r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","tool_calls":[{{"id":"c1","type":"function","function":{{"name":"run","arguments":"{{\"k\":\"\\u0041{key_tail}\"}}"}}}}]}}}}]}}"#
+    );
+    let v = g.screen(
+        &ro(
+            body.as_bytes(),
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "secrets.gitleaks"),
+        "expected secrets.gitleaks block on inner-escaped tool arguments, got {v:?}"
+    );
+}
+
+#[test]
+fn text_base64_decodes_urlsafe_unpadded_and_fails_closed_on_malformed() {
+    let g = Guardrails::open(
+        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
+    )
+    .expect("open");
+    // URL-safe unpadded base64 of "card 4111-1111-1111-1111?": contains '-'/'_' or omits '=' padding.
+    use base64::Engine as _;
+    let unpadded =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"pay 4111 1111 1111 1111 now");
+    let ok_body = format!(
+        r#"{{"contents":[{{"role":"user","parts":[{{"inlineData":{{"mimeType":"text/plain","data":"{unpadded}"}}}}]}}]}}"#
+    );
+    let v_ok = g.screen(
+        &ro(
+            ok_body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "gemini",
+            JSON,
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v_ok.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"),
+        "expected URL-safe unpadded text/plain base64 to be decoded and blocked, got {v_ok:?}"
+    );
+
+    // Malformed base64 on a declared text/* part fails closed at a gate rather than abstaining opaque.
+    let bad_body = br#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"text/plain","data":"***not-base64***"}}]}]}"#;
+    let v_bad = g.screen(
+        &ro(bad_body, Direction::Send, Role::Gate, "gemini", JSON),
+        &mut Scratch::default(),
+    );
+    assert_eq!(
+        v_bad.decision,
+        Decision::Fail(FailReason::Malformed),
+        "malformed text/plain base64 must fail closed, got {v_bad:?}"
+    );
+}
+
+#[test]
+fn tap_counts_deferred_finding_when_next_window_only_closes_stream_and_with_door_tail_at_start_false(
+) {
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#).expect("open");
+    let w1: &[u8] =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pay 4111 1111 1111 1111\"}}]}\n\n";
+    let w2_finish_only: &[u8] =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    let mut i1 = ro(w1, Direction::Output, Role::Tap, "openai_chat", SSE);
+    i1.is_final = false;
+    let v1 = g.screen(&i1, &mut Scratch::default());
+    assert!(
+        !has(&v1, Metric::WouldMask),
+        "window 1 should defer card at stream end: {:?}",
+        v1.counts
+    );
+
+    // Real door sets `tail_at_start: false`; window 2 carries only finish_reason (no added text).
+    let mut i2 = ro(
+        w2_finish_only,
+        Direction::Output,
+        Role::Tap,
+        "openai_chat",
+        SSE,
+    );
+    i2.prior_tail = w1;
+    i2.tail_at_start = false;
+    let v2 = g.screen(&i2, &mut Scratch::default());
+    assert!(
+        has(&v2, Metric::WouldMask),
+        "window 2 must count deferred finding on close_at with tail_at_start=false: {:?}",
+        v2.counts
+    );
+}
+
+#[test]
+fn regex_scan_caps_runaway_findings_with_budget_exhausted() {
+    let g = Guardrails::open(br#"{"rules": {"pii.email": {"mode": "monitor"}}}"#).expect("open");
+    let body = "a@b.co ".repeat(1_200);
+    let mut scratch = Scratch::default();
+    let v = g.screen(
+        &ro(
+            body.as_bytes(),
+            Direction::Output,
+            Role::Tap,
+            "text",
+            "text/plain",
+        ),
+        &mut scratch,
+    );
+    assert!(
+        has(&v, Metric::Unscreened(Unscreened::BudgetExhausted)),
+        "expected BudgetExhausted past regex finding cap, got {:?}",
+        v.counts
+    );
+}
+
+#[test]
+fn explicit_params_required_rule_without_params_is_refused_and_content_type_params_normalize() {
+    assert!(
+        Guardrails::open(br#"{"rules": {"leak.canary": {"mode": "enforce", "action": "block"}}}"#)
+            .is_err(),
+        "explicitly enabling leak.canary without params must fail closed"
+    );
+    assert!(
+        Guardrails::open(br#"{"pack": "owasp-llm-top-10"}"#).is_ok(),
+        "pack-enabled guardrails without optional params must still open"
+    );
+    assert!(
+        busbar_hook_guardrails::adapters::for_format("Text/Plain; charset=utf-8").is_some(),
+        "for_format must strip media-type parameters and ignore ASCII case"
+    );
+}

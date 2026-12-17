@@ -996,34 +996,28 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
         v.counts
     );
 
-    // An output gate with a masking variant (`pii.payment-card` masks by default) refuses any response
-    // carrying logprobs before scanning: a masked value would still go out in the token strings. Structured
-    // full-reply schema validators (block only) still skip individual logprob token fragments.
+    // Without `refuse_logprobs`, an output gate scans the response normally (mask defaults enforce as block,
+    // never editing). A clean reply with logprobs abstains; a card in the reply blocks.
     let gate_card =
         Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
-    let v = gate_card.screen(
-        &output_input(body, Role::Gate, "openai_chat", "application/json", true),
-        &mut Scratch::default(),
-    );
-    assert_eq!(v.decision, Decision::Reject(RejectReason::Logprobs));
+    let clean_with_logprobs = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":{"content":[{"token":"hello","logprob":-0.1}]}}]}"#;
     let v = gate_card.screen(
         &output_input(
-            sse.as_bytes(),
+            clean_with_logprobs,
             Role::Gate,
             "openai_chat",
-            "text/event-stream",
+            "application/json",
             true,
         ),
         &mut Scratch::default(),
     );
-    assert_eq!(v.decision, Decision::Reject(RejectReason::Logprobs));
+    assert_eq!(v.decision, Decision::Abstain);
 
     // Under `refuse_logprobs: true`, output gates explicitly reject any response carrying logprobs.
     let gate_refuse = Guardrails::open(
         br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
     )
     .expect("open");
-    let clean_with_logprobs = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":{"content":[{"token":"hello","logprob":-0.1}]}}]}"#;
     let v = gate_refuse.screen(
         &output_input(
             clean_with_logprobs,

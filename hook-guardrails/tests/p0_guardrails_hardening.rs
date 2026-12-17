@@ -69,13 +69,16 @@ fn blocked_out(g: &Guardrails, wire: &str, ct: &str, body: &str) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Logprobs on an output gate that masks.
+// Logprobs refusal: 1.6.0 never edits (mask/strip enforce as block), so logprobs are refused only when
+// `refuse_logprobs: true` is set.
 
-/// A response carrying logprobs is refused by an output gate with a masking variant, before scanning, even
-/// when the reply itself is clean: the token strings are never edited.
+/// A response carrying logprobs is refused by an output gate when `refuse_logprobs: true`, before scanning.
 #[test]
 fn masking_output_gate_rejects_responses_carrying_logprobs() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let g = Guardrails::open(
+        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    )
+    .expect("open");
     let chat = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":{"content":[{"token":"hello","logprob":-0.1}]}}]}"#;
     let legacy = br#"{"choices":[{"index":0,"text":"hello","logprobs":{"tokens":["hello"],"token_logprobs":[-0.1],"text_offset":[0]}}]}"#;
     let sse = concat!(
@@ -100,11 +103,14 @@ fn masking_output_gate_rejects_responses_carrying_logprobs() {
     }
 }
 
-/// The refusal needs all of: an output gate, a masking variant, and logprobs data in the response.
+/// Without `refuse_logprobs`, clean responses carrying logprobs are scanned normally instead of blindly rejected.
 #[test]
 fn logprobs_are_refused_only_where_a_mask_could_leak() {
     let card = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let lp = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"{\"ok\":true}"},"logprobs":{"content":[{"token":"{\"ok\":true}","logprob":-0.1}]}}]}"#;
+
+    // Without `refuse_logprobs`, a clean response carrying logprobs abstains (mask defaults enforce as block).
+    assert_eq!(out_gate(&card, "openai_chat", JSON, lp), Decision::Abstain);
 
     // No logprobs data (`null`): screened as usual.
     let null_lp = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":null}]}"#;

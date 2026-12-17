@@ -24,6 +24,12 @@ cases:
     direction: output
     expect:
       - { variant: url, match: "http://metadata.google.internal/computeMetadata/v1/" }
+  - name: gcp short metadata hostname
+    text: '{"url":"http://metadata/computeMetadata/v1/instance/service-accounts/default/token"}'
+    kind: tool_args
+    direction: send
+    expect:
+      - { variant: url, match: "http://metadata/computeMetadata/v1/instance/service-accounts/default/token" }
   - name: azure metadata hostname
     text: "GET https://metadata.azure.com/metadata/instance"
     kind: tool_args
