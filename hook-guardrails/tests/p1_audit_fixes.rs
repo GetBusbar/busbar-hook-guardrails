@@ -438,7 +438,7 @@ fn tool_call_inner_json_unicode_escape_is_blocked_by_regex_guardrails() {
     )
     .expect("open");
     // Escaped AWS access key id inside OpenAI chat tool_calls[].function.arguments JSON string.
-    let key_tail = concat!("KIA", "IOSFODNN7EXAMPLE");
+    let key_tail = concat!("KIA", "LALEMEL33243OLIB");
     let body = format!(
         r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","tool_calls":[{{"id":"c1","type":"function","function":{{"name":"run","arguments":"{{\"k\":\"\\u0041{key_tail}\"}}"}}}}]}}}}]}}"#
     );
