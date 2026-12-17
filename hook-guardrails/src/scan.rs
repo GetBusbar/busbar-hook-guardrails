@@ -223,7 +223,7 @@ pub fn scan_stream(
 ) -> bool {
     let StreamJob {
         st,
-        si: _,
+        si,
         direction,
         path,
         deadline,
