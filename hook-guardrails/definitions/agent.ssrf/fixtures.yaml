@@ -247,6 +247,11 @@ cases:
     kind: tool_args
     direction: send
     expect: []
+  - name: single-label metadata words in prose are not bare hosts
+    text: '{"fields":"id,metadata","query":"update the instance-data and metadata field"}'
+    kind: tool_args
+    direction: send
+    expect: []
   - name: allow_hosts exact ip and wildcard
     text: "http://127.0.0.1/ http://api.localhost/"
     kind: tool_args

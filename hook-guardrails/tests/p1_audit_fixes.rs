@@ -574,3 +574,136 @@ fn explicit_params_required_rule_without_params_is_refused_and_content_type_para
         "for_format must strip media-type parameters and ignore ASCII case"
     );
 }
+
+#[test]
+fn prefix_glob_and_off_action_do_not_require_optional_params_while_metadata_path_flags() {
+    assert!(
+        Guardrails::open(br#"{"rules": {"leak.*": {"mode": "monitor"}}}"#).is_ok(),
+        "broad category prefix must not require params for inert optional modules"
+    );
+    assert!(
+        Guardrails::open(br#"{"rules": {"leak.canary": {"action": "off"}}}"#).is_ok(),
+        "disabling an inert optional module with action: off must not fail compile"
+    );
+
+    let g = Guardrails::open(
+        br#"{
+            "rules": {
+                "agent.ssrf": {"mode": "enforce", "action": "block"},
+                "agent.shell": {"mode": "enforce", "action": "block"},
+                "content.keywords": {"mode": "enforce", "action": "block"}
+            },
+            "params": {
+                "content.keywords": {"lists": {"l": ["secretword"]}}
+            }
+        }"#,
+    )
+    .expect("open");
+    let mut scratch = Scratch::default();
+
+    let ssrf_path = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"fetch","arguments":"{\"url\":\"metadata/computeMetadata/v1/\"}"}}]}}]}"#;
+    let v1 = g.screen(
+        &ro(
+            ssrf_path,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v1.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "scheme-less metadata path must be blocked: {v1:?}"
+    );
+
+    let ssrf_split_host = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1b","type":"function","function":{"name":"fetch","arguments":"{\"host\":\"metadata\",\"path\":\"/computeMetadata/v1/\"}"}}]}}]}"#;
+    let v1b = g.screen(
+        &ro(
+            ssrf_split_host,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v1b.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "standalone JSON metadata host field must be blocked: {v1b:?}"
+    );
+
+    let ssrf_prose_q = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1c","type":"function","function":{"name":"search","arguments":"{\"query\":\"where is the instance metadata?\",\"metadata\":{\"order_id\":1}}"}}]}}]}"#;
+    let v1c = g.screen(
+        &ro(
+            ssrf_prose_q,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v1c.decision, Decision::Abstain),
+        "prose metadata? and JSON key metadata must not be flagged: {v1c:?}"
+    );
+
+    let ssrf_fqdn_and_kv = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1d","type":"function","function":{"name":"fetch","arguments":"{\"host\":\"metadata.\"}"}}]}}]}"#;
+    let v1d = g.screen(
+        &ro(
+            ssrf_fqdn_and_kv,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v1d.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "trailing-dot metadata host value must still be blocked: {v1d:?}"
+    );
+
+    let ssrf_kv = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1e","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"curl host=metadata\"}"}}]}}]}"#;
+    let v1e = g.screen(
+        &ro(ssrf_kv, Direction::Output, Role::Gate, "openai_chat", JSON),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v1e.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "key=metadata value must still be blocked: {v1e:?}"
+    );
+
+    let escaped_kw = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"2","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"\\u0073ecretword\"}"}}]}}]}"#;
+    let v2 = g.screen(
+        &ro(
+            escaped_kw,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v2.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "inner-escaped keyword in structured tool call must be caught: {v2:?}"
+    );
+
+    let shell_cmd = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"3","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"rm -rf /\"}"}}]}}]}"#;
+    let v3 = g.screen(
+        &ro(
+            shell_cmd,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v3.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "structured tool-call shell command must still be caught cleanly: {v3:?}"
+    );
+}

@@ -357,6 +357,9 @@ fn push_fenced(f: &Fence, end: usize, out: &mut Vec<ModFinding>) {
 }
 
 impl ModuleInstance for Code {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         let mut pos = 0usize;
         let mut fence: Option<Fence> = None;

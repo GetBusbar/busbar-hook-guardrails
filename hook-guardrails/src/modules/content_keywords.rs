@@ -220,39 +220,62 @@ fn fold(c: char) -> impl Iterator<Item = char> {
         .map(|l| if l == '\u{3C2}' { '\u{3C3}' } else { l })
 }
 
-/// Lowered text and, per lowered byte, its source character's byte range.
-type Lowered = (Vec<u8>, Vec<(usize, usize)>);
-
-/// Lowercase `text` (not all ASCII), mapping each lowered byte to its source character's range. Invalid bytes
-/// (a character cut at the window edge) pass through unchanged, so the valid text around them is still folded.
-fn lower_with_map(text: &[u8]) -> Lowered {
+/// Lowercase `text` (not all ASCII) into `out` without allocating an offset map up front.
+/// Invalid bytes pass through unchanged so valid text around a cut boundary is still folded.
+fn lower_bytes(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
-    let mut map = Vec::with_capacity(text.len());
     let mut buf = [0u8; 4];
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            for lc in fold(c) {
+                out.extend_from_slice(lc.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        out.extend_from_slice(chunk.invalid());
+    }
+    out
+}
+
+/// Build the per-character `(lowered_start, src_start, src_end)` offset table lazily, only when at least one
+/// keyword matched on non-ASCII text. Lookup uses binary search so memory stays proportional to characters
+/// rather than 16 bytes per lowered byte on every clean scan.
+fn build_char_map(text: &[u8]) -> Vec<(usize, usize, usize)> {
+    let mut table = Vec::new();
+    let mut buf = [0u8; 4];
+    let mut low = 0usize;
     let mut src = 0usize;
     for chunk in text.utf8_chunks() {
         for c in chunk.valid().chars() {
-            let end = src + c.len_utf8();
+            let src_end = src + c.len_utf8();
+            let low_start = low;
             for lc in fold(c) {
-                for &b in lc.encode_utf8(&mut buf).as_bytes() {
-                    out.push(b);
-                    map.push((src, end));
-                }
+                low += lc.encode_utf8(&mut buf).len();
             }
-            src = end;
+            table.push((low_start, src, src_end));
+            src = src_end;
         }
-        for &b in chunk.invalid() {
-            out.push(b);
-            map.push((src, src + 1));
+        for _ in chunk.invalid() {
+            table.push((low, src, src + 1));
+            low += 1;
             src += 1;
         }
     }
-    (out, map)
+    table
+}
+
+fn map_lowered_byte(table: &[(usize, usize, usize)], pos: usize) -> Option<(usize, usize)> {
+    let idx = table.partition_point(|&(low_start, _, _)| low_start <= pos);
+    idx.checked_sub(1).map(|i| (table[i].1, table[i].2))
 }
 
 /// Whole-word matches of `ac` in `text`, as byte ranges of `text`, earliest-longest, non-overlapping. `lowered`
-/// is `lower_with_map(text)` when the text is not all ASCII.
-fn find_words(ac: &AhoCorasick, text: &[u8], lowered: Option<&Lowered>) -> Vec<(usize, usize)> {
+/// is `lower_bytes(text)` when the text is not all ASCII.
+fn find_words(
+    ac: &AhoCorasick,
+    text: &[u8],
+    lowered: Option<&[u8]>,
+    char_map: &mut Option<Vec<(usize, usize, usize)>>,
+) -> Vec<(usize, usize)> {
     let mut hits: Vec<(usize, usize)> = Vec::new();
     let mut check = |s: usize, e: usize| {
         if s >= e || e > text.len() {
@@ -269,10 +292,16 @@ fn find_words(ac: &AhoCorasick, text: &[u8], lowered: Option<&Lowered>) -> Vec<(
         hits.push((s, e));
     };
     match lowered {
-        Some((low, map)) => {
+        Some(low) => {
             for m in ac.find_overlapping_iter(low) {
-                if m.start() < m.end() && m.end() <= map.len() {
-                    check(map[m.start()].0, map[m.end() - 1].1);
+                if m.start() < m.end() && m.end() <= low.len() {
+                    let table = char_map.get_or_insert_with(|| build_char_map(text));
+                    if let (Some((s, _)), Some((_, e))) = (
+                        map_lowered_byte(table, m.start()),
+                        map_lowered_byte(table, m.end() - 1),
+                    ) {
+                        check(s, e);
+                    }
                 }
             }
         }
@@ -296,15 +325,19 @@ fn find_words(ac: &AhoCorasick, text: &[u8], lowered: Option<&Lowered>) -> Vec<(
 }
 
 impl ModuleInstance for Keywords {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         if self.operator.is_none() && self.starter.is_none() {
             return;
         }
-        // Lowered once, shared by both matchers.
-        let lowered = (!text.is_ascii()).then(|| lower_with_map(text));
+        // Lowered once, shared by both matchers; char map is built lazily only on match.
+        let lowered = (!text.is_ascii()).then(|| lower_bytes(text));
+        let mut char_map = None;
         for (variant, ac) in [("operator", &self.operator), ("starter", &self.starter)] {
             let Some(ac) = ac else { continue };
-            for (start, end) in find_words(ac, text, lowered.as_ref()) {
+            for (start, end) in find_words(ac, text, lowered.as_deref(), &mut char_map) {
                 out.push(ModFinding {
                     variant: variant.to_owned(),
                     start,

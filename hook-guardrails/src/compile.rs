@@ -306,6 +306,14 @@ pub fn compile(
                     .find(|cm| *cm.gid == *def.id && cm.name == *m)
                 {
                     Some(cm) => {
+                        if cm.instance.is_inert()
+                            && settings::operator_targets(&settings.rules, def, v)
+                        {
+                            return Err(format!(
+                                "{}: requires `params.{}` when explicitly enabled in `rules`",
+                                def.id, def.id
+                            ));
+                        }
                         cm.variants.push((vid, idx));
                         cm.kinds |= kinds;
                     }
@@ -319,11 +327,7 @@ pub fn compile(
                             scope,
                         })
                         .map_err(|e| format!("{}/{}: module {m}: {e}", def.id, v.id))?;
-                        let explicitly_named = settings.rules.keys().any(|k| {
-                            k == &def.id
-                                || k.strip_prefix(&def.id)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        });
+                        let explicitly_named = settings::operator_targets(&settings.rules, def, v);
                         if instance.is_inert() && explicitly_named {
                             return Err(format!(
                                 "{}: requires `params.{}` when explicitly enabled in `rules`",

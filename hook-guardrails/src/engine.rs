@@ -200,6 +200,9 @@ impl Guardrails {
             scratch.findings.clear();
             scratch.findings.shrink_to(1024);
         }
+        if scratch.buf.capacity() > 64 * 1024 {
+            scratch.buf = Vec::new();
+        }
         Verdict { decision, counts }
     }
 

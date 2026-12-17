@@ -23,12 +23,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     match cx.params {
         serde_json::Value::Null => {}
         serde_json::Value::Object(m) if m.is_empty() => {}
-        _ => {
-            return Err(format!(
-                "{}: this guardrail takes no params",
-                cx.guardrail
-            ))
-        }
+        _ => return Err(format!("{}: this guardrail takes no params", cx.guardrail)),
     }
     Ok(Box::new(HiddenText))
 }
@@ -165,7 +160,13 @@ impl ActiveRun {
 
     fn finish(self, out: &mut Vec<ModFinding>) {
         if self.mixed {
-            emit_sub(self.sub_class, self.sub_start, self.sub_end, self.sub_len, out);
+            emit_sub(
+                self.sub_class,
+                self.sub_start,
+                self.sub_end,
+                self.sub_len,
+                out,
+            );
         }
         let (variant, confidence) = match self.class {
             _ if self.mixed => {

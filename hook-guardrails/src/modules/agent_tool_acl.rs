@@ -992,7 +992,17 @@ mod tests {
         ));
         // Cohere v1 `tool_calls[].name`.
         let cohere = r#"{"tool_calls":[{"name":"delete_db","parameters":{"id":1}}]}"#;
-        assert!(blocked(deny(&["delete_*"]), Direction::Output, JSON, cohere));
-        assert!(!blocked(allow(&["delete_db"]), Direction::Output, JSON, cohere));
+        assert!(blocked(
+            deny(&["delete_*"]),
+            Direction::Output,
+            JSON,
+            cohere
+        ));
+        assert!(!blocked(
+            allow(&["delete_db"]),
+            Direction::Output,
+            JSON,
+            cohere
+        ));
     }
 }

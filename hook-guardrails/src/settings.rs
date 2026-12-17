@@ -325,6 +325,21 @@ pub fn named(
         || pack.is_some_and(|p| p.rules.keys().any(|k| key_matches(k, def, v).is_some()))
 }
 
+/// Whether an explicit operator rule key (`gid`, `gid/variant`, or `gid/prefix*`, excluding broad `category.*`,
+/// `@family`, `*`, and rules explicitly turned `off`) targets this variant.
+pub fn operator_targets(
+    op: &BTreeMap<String, RuleSettings>,
+    def: &Definition,
+    v: &VariantDef,
+) -> bool {
+    layer_keys(op, def, v).first().is_some_and(|(spec, r)| {
+        matches!(
+            spec,
+            Specificity::Variant | Specificity::Glob | Specificity::Guardrail
+        ) && r.action != Some(Action::Off)
+    })
+}
+
 /// The variant's confidence threshold: the first key in the chain (operator, then pack; most specific first)
 /// that sets one, else the definition's.
 pub fn threshold(

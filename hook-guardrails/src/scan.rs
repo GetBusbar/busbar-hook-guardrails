@@ -83,6 +83,80 @@ pub struct StreamJob<'a> {
     pub sha256: Option<Sha256Fn<'a>>,
 }
 
+/// Sorted, coalesced raw finding ranges in decoded stream coordinates for `O(log R)` dedup.
+struct RawRanges {
+    non_empty: Vec<(u32, usize, usize)>,
+    zero_len: Vec<(u32, usize)>,
+}
+
+impl RawRanges {
+    fn from_findings(raw: &[Finding], st: &Stream) -> Self {
+        let mut non_empty = Vec::new();
+        let mut zero_len = Vec::new();
+        for f in raw {
+            let (s, e) = if f.decoded {
+                (f.start, f.end)
+            } else {
+                st.to_decoded(f.start, f.end)
+            };
+            if s < e {
+                non_empty.push((f.var, s, e));
+            } else {
+                zero_len.push((f.var, s));
+            }
+        }
+        non_empty.sort();
+        let mut w = 0usize;
+        for r in 0..non_empty.len() {
+            let cur = non_empty[r];
+            if w > 0 && non_empty[w - 1].0 == cur.0 && cur.1 < non_empty[w - 1].2 {
+                non_empty[w - 1].2 = non_empty[w - 1].2.max(cur.2);
+            } else {
+                non_empty[w] = cur;
+                w += 1;
+            }
+        }
+        non_empty.truncate(w);
+        zero_len.sort();
+        zero_len.dedup();
+        Self {
+            non_empty,
+            zero_len,
+        }
+    }
+
+    fn overlaps(&self, var: u32, start: usize, end: usize) -> bool {
+        if start == end {
+            if self.zero_len.binary_search(&(var, start)).is_ok() {
+                return true;
+            }
+            let p = self
+                .non_empty
+                .partition_point(|&(v, _, ee)| v < var || (v == var && ee <= start));
+            return self
+                .non_empty
+                .get(p)
+                .is_some_and(|&(v, es, ee)| v == var && start < ee && es < end);
+        }
+        let zp = self
+            .zero_len
+            .partition_point(|&(v, pos)| (v, pos) <= (var, start));
+        if self
+            .zero_len
+            .get(zp)
+            .is_some_and(|&(v, pos)| v == var && pos < end)
+        {
+            return true;
+        }
+        let p = self
+            .non_empty
+            .partition_point(|&(v, _, ee)| v < var || (v == var && ee <= start));
+        self.non_empty
+            .get(p)
+            .is_some_and(|&(v, es, ee)| v == var && start < ee && es < end)
+    }
+}
+
 /// Run compiled regex variants over `text`. When `unesc_map` is `Some`, offsets are mapped through it back
 /// to decoded stream coordinates (`Finding::decoded = true`). Returns `false` if `deadline` expired.
 fn scan_regex_text(
@@ -92,9 +166,9 @@ fn scan_regex_text(
     scratch: &mut Scratch,
     out: &mut Vec<Finding>,
     errors: &mut Vec<ModuleError>,
-    unesc_map: Option<&Norm>,
+    unesc: Option<(&Norm, &RawRanges)>,
 ) -> bool {
-    if text.is_empty() || scratch.regex_budget_used >= MAX_REGEX_FINDINGS {
+    if text.is_empty() {
         return true;
     }
     let kbit = job.st.kind.bit();
@@ -177,6 +251,17 @@ fn scan_regex_text(
                 &mut scratch.lower,
             ) {
                 Check::Accepted(conf) => {
+                    let (start, end, decoded) = match unesc {
+                        Some((norm, _)) => {
+                            let (a, b) = norm.to_decoded(sec.start, sec.end);
+                            (a, b, true)
+                        }
+                        None => (sec.start, sec.end, false),
+                    };
+                    if unesc.is_some_and(|(_, r)| r.overlaps(vi as u32, start, end)) {
+                        at = next_at(text, m.start, m.end);
+                        continue;
+                    }
                     if scratch.regex_budget_used >= MAX_REGEX_FINDINGS {
                         errors.push(ModuleError {
                             gid: v.gid.clone(),
@@ -185,13 +270,6 @@ fn scan_regex_text(
                         return true;
                     }
                     scratch.regex_budget_used += 1;
-                    let (start, end, decoded) = match unesc_map {
-                        Some(norm) => {
-                            let (a, b) = norm.to_decoded(sec.start, sec.end);
-                            (a, b, true)
-                        }
-                        None => (sec.start, sec.end, false),
-                    };
                     // The secret is what gets masked.
                     out.push(Finding {
                         var: vi as u32,
@@ -234,19 +312,31 @@ pub fn scan_stream(
     let (text, _) = st.scan_text();
     let kbit = st.kind.bit();
     scratch.regex_budget_used = 0;
+    let reg_raw_start = out.len();
     // Skip keyword and regex matching on empty scan text; modules still see `decoded` (including
     // explicit empty assistant replies for schema validation and invisible-only spans).
     if !scan_regex_text(c, text, job, scratch, out, errors, None) {
         return false;
     }
+    let reg_raw_end = out.len();
     // Tool-call arguments are JSON documents inside a JSON string; a single outer decode leaves inner escapes
-    // (`\uXXXX`, `\/`) intact. Run regex variants over an inner-unescaped normalised view so regex guardrails
-    // (`secrets.*`, `pii.*`, `url.*`, keywords) cannot be evaded with JSON string escapes.
-    if st.kind == SpanKind::ToolCall {
-        if let Some(unesc) = build_tool_unescaped_norm(&st.text) {
-            if !scan_regex_text(c, &unesc.text, job, scratch, out, errors, Some(&unesc)) {
-                return false;
-            }
+    // (`\uXXXX`, `\/`) intact. Run regex variants and modules over an inner-unescaped normalised view so
+    // guardrails (`secrets.*`, `pii.*`, `url.*`, keywords, canaries) cannot be evaded with JSON string escapes.
+    let tool_unesc = (st.kind == SpanKind::ToolCall)
+        .then(|| build_tool_unescaped_norm(&st.text))
+        .flatten();
+    if let Some(ref unesc) = tool_unesc {
+        let reg_raw_ranges = RawRanges::from_findings(&out[reg_raw_start..reg_raw_end], st);
+        if !scan_regex_text(
+            c,
+            &unesc.text,
+            job,
+            scratch,
+            out,
+            errors,
+            Some((unesc, &reg_raw_ranges)),
+        ) {
+            return false;
         }
     }
 
@@ -258,6 +348,14 @@ pub fn scan_stream(
         decoded: &st.text,
         continued,
     };
+    let unesc_cx = tool_unesc.as_ref().map(|unesc| ScanCx {
+        kind: st.kind,
+        direction,
+        path,
+        history: !st.new,
+        decoded: &unesc.text,
+        continued,
+    });
     for cm in &c.modules {
         if cm.kinds & kbit == 0 {
             continue;
@@ -290,6 +388,7 @@ pub fn scan_stream(
             }
             Ok(ModuleOutcome::Complete) => {}
         }
+        let mod_raw_start = out.len();
         for f in scratch.mod_out.drain(..) {
             let Some(&(_, vi)) = cm.variants.iter().find(|(id, _)| **id == *f.variant) else {
                 continue;
@@ -310,6 +409,74 @@ pub fn scan_stream(
                 confidence: f.confidence,
                 decoded: f.decoded,
             });
+        }
+        let mod_raw_end = out.len();
+        if cm.instance.scans_unescaped_tool_call() {
+            if let (Some(ref unesc), Some(ref ucx)) = (&tool_unesc, &unesc_cx) {
+                if expired() {
+                    return false;
+                }
+                scratch.mod_out.clear();
+                let mod_out = &mut scratch.mod_out;
+                let r2 = catch_unwind(AssertUnwindSafe(|| {
+                    cm.instance.scan_with_host_checked(
+                        &unesc.text,
+                        ucx,
+                        sha256,
+                        st.from_structured_tool,
+                        mod_out,
+                    )
+                }));
+                match r2 {
+                    Err(_) => {
+                        errors.push(ModuleError {
+                            gid: cm.gid.clone(),
+                            kind: ModuleErrorKind::Panic,
+                        });
+                        continue;
+                    }
+                    Ok(ModuleOutcome::BudgetExhausted) => {
+                        errors.push(ModuleError {
+                            gid: cm.gid.clone(),
+                            kind: ModuleErrorKind::BudgetExhausted,
+                        });
+                    }
+                    Ok(ModuleOutcome::Complete) => {}
+                }
+                let mod_raw_ranges = RawRanges::from_findings(&out[mod_raw_start..mod_raw_end], st);
+                for (idx, f) in scratch.mod_out.drain(..).enumerate() {
+                    if idx & 63 == 0 && expired() {
+                        return false;
+                    }
+                    let Some(&(_, vi)) = cm.variants.iter().find(|(id, _)| **id == *f.variant)
+                    else {
+                        continue;
+                    };
+                    let v = &c.variants[vi as usize];
+                    if v.kinds & kbit == 0
+                        || f.confidence < v.threshold
+                        || f.end > unesc.text.len()
+                        || f.start > f.end
+                    {
+                        continue;
+                    }
+                    let (start, end) = unesc.to_decoded(f.start, f.end);
+                    if end > st.text.len() || start > end {
+                        continue;
+                    }
+                    if mod_raw_ranges.overlaps(vi, start, end) {
+                        continue;
+                    }
+                    out.push(Finding {
+                        var: vi,
+                        stream: si,
+                        start,
+                        end,
+                        confidence: f.confidence,
+                        decoded: true,
+                    });
+                }
+            }
         }
     }
     true
@@ -525,5 +692,65 @@ mod tests {
         };
         assert!(scan_stream(&c, job, &mut s, &mut out, &mut errs));
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn unescaped_tool_call_dedup_aligns_decoded_coordinates_across_non_ascii() {
+        let cat = registry::catalogue().expect("catalogue");
+        let settings: Settings =
+            serde_json::from_str(r#"{"rules": {"secrets.gitleaks": {"mode": "enforce"}}}"#)
+                .expect("settings");
+        let scope = Scope::resolve(&settings.scope, None);
+        let c = compile(
+            &cat.definitions,
+            &settings,
+            None,
+            &scope,
+            Role::Gate,
+            Direction::Send,
+        )
+        .expect("compile");
+
+        // Zero-width padding shifts raw normalised coordinates left relative to decoded coordinates.
+        // An escaped key before a raw key must still be emitted distinctly (2 findings, not collapsed),
+        // and a single raw key alongside a harmless backslash must be emitted once (not duplicated).
+        let zw = "\u{200B}".repeat(10);
+        let raw_key = concat!("ghp_", "E6kjING0w94etFuwPYI1i6G10KaX8AWFdOkQ");
+        let escaped_and_raw =
+            format!(r#"{{"z":"{zw}","b":"\u0041KIALALEMEL33243OLIB","k":"{raw_key}"}}"#);
+        let mut st = Stream::new(SpanKind::ToolCall, true, false);
+        st.push(
+            0,
+            escaped_and_raw.len(),
+            Enc::Raw,
+            escaped_and_raw.as_bytes(),
+            None,
+        );
+        st.normalise();
+        let (mut s, mut out, mut errs) = (Scratch::default(), Vec::new(), Vec::new());
+        let job = StreamJob {
+            st: &st,
+            si: 0,
+            direction: Direction::Send,
+            path: "/",
+            deadline: None,
+            continued: false,
+            sha256: None,
+        };
+        assert!(scan_stream(&c, job, &mut s, &mut out, &mut errs));
+        assert_eq!(out.len(), 2, "expected escaped + raw findings: {out:?}");
+
+        let single_raw = format!(r#"{{"z":"{zw}\n","k":"{raw_key}"}}"#);
+        let mut st2 = Stream::new(SpanKind::ToolCall, true, false);
+        st2.push(0, single_raw.len(), Enc::Raw, single_raw.as_bytes(), None);
+        st2.normalise();
+        out.clear();
+        let job2 = StreamJob { st: &st2, ..job };
+        assert!(scan_stream(&c, job2, &mut s, &mut out, &mut errs));
+        assert_eq!(
+            out.len(),
+            1,
+            "expected single deduplicated finding: {out:?}"
+        );
     }
 }

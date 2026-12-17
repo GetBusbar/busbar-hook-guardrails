@@ -720,13 +720,7 @@ impl Instance {
     }
 
     /// Walk one parsed document or streamed event.
-    fn event(
-        &self,
-        v: &Value,
-        dir: Direction,
-        out: &mut Vec<ModFinding>,
-        exhausted: &mut bool,
-    ) {
+    fn event(&self, v: &Value, dir: Direction, out: &mut Vec<ModFinding>, exhausted: &mut bool) {
         // Start events are a model-stream shape; at send a caller could add a `type` member to relax the check.
         self.walk(
             v,
@@ -851,7 +845,8 @@ impl Instance {
                 i += 1;
             }
             loop {
-                while i < cx.bytes.len() && (cx.bytes[i].is_ascii_whitespace() || cx.bytes[i] == b',')
+                while i < cx.bytes.len()
+                    && (cx.bytes[i].is_ascii_whitespace() || cx.bytes[i] == b',')
                 {
                     i += 1;
                 }

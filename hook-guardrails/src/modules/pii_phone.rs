@@ -367,6 +367,9 @@ impl Phone {
 }
 
 impl ModuleInstance for Phone {
+    fn scans_unescaped_tool_call(&self) -> bool {
+        true
+    }
     fn scan(&self, text: &[u8], _cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         let n = text.len();
         let mut i = 0usize;
