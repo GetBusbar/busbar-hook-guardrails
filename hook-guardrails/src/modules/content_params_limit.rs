@@ -21,9 +21,12 @@
 //! accept, or a JSON Lines body with more than `MAX_LINES` requests) is reported under every configured variant
 //! (fail closed).
 
+use serde::de::DeserializeSeed;
 use serde_json::Value;
 
-use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx};
+use super::{
+    json_fail, CallCx, CowStrSeed, JsonFail, ModFinding, ModuleInstance, OpenCx, SkipJson,
+};
 
 /// The module name used by `module:` in the definition.
 pub const NAME: &str = "content_params_limit";
@@ -139,31 +142,10 @@ fn nested_keys(name: &str) -> Vec<String> {
     keys
 }
 
-/// Does any non-null value of a parameter in one request object satisfy `f`?
-fn any_value(obj: &serde_json::Map<String, Value>, p: &Param, f: impl Fn(&Value) -> bool) -> bool {
-    if p.top
-        .iter()
-        .any(|k| obj.get(k).is_some_and(|v| !v.is_null() && f(v)))
-    {
-        return true;
-    }
-    CONTAINERS.iter().any(|c| match obj.get(*c) {
-        Some(Value::Object(inner)) => p
-            .nested
-            .iter()
-            .any(|k| inner.get(k).is_some_and(|v| !v.is_null() && f(v))),
-        _ => false,
-    })
-}
-
-/// A `max` parameter's value as a number: a JSON number, or a string holding one (protobuf JSON accepts a string
-/// for a numeric field).
-fn number(v: &Value) -> Option<f64> {
-    match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    }
+enum ParamVal {
+    Null,
+    Num(f64),
+    OtherNonNull,
 }
 
 /// serde_json refused a document that is JSON this module could not read: valid JSON nested deeper than its
@@ -173,15 +155,152 @@ fn unreadable(e: &serde_json::Error, doc: &[u8]) -> bool {
     json_fail(e, doc, true, true) == JsonFail::Unread
 }
 
-/// The JSON object at the start of `doc` when more follows it (serde_json's `trailing characters`): a reader that
-/// decodes one value and stops (Go's `json.Decoder`) uses it. Only an object can be a request, so a line that
-/// merely starts with a number (`1,2,3`) is not one.
-fn leading_value(doc: &[u8]) -> Option<Value> {
-    serde_json::Deserializer::from_slice(doc)
-        .into_iter::<Value>()
-        .next()?
-        .ok()
-        .filter(Value::is_object)
+struct ParamValSeed;
+
+impl<'de> DeserializeSeed<'de> for ParamValSeed {
+    type Value = ParamVal;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ParamValSeed {
+    type Value = ParamVal;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a parameter value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(ParamVal::Null)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(ParamVal::Null)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ParamVal::OtherNonNull)
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(ParamVal::Num(v as f64))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(ParamVal::Num(v as f64))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(ParamVal::Num(v))
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(match s.trim().parse::<f64>() {
+            Ok(n) => ParamVal::Num(n),
+            Err(_) => ParamVal::OtherNonNull,
+        })
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_seq(seq)?;
+        Ok(ParamVal::OtherNonNull)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_map(map)?;
+        Ok(ParamVal::OtherNonNull)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjMode {
+    Root,
+    Body,
+    Container,
+}
+
+struct ParamsValOrObjSeed<'a> {
+    limit: &'a ParamsLimit,
+    mode: ObjMode,
+}
+
+impl<'de> DeserializeSeed<'de> for ParamsValOrObjSeed<'_> {
+    /// `(is_object, over_max, denied, val_for_parent)`
+    type Value = (bool, bool, bool, ParamVal);
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ParamsValOrObjSeed<'_> {
+    type Value = (bool, bool, bool, ParamVal);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object or parameter value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok((false, false, false, ParamVal::Null))
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok((false, false, false, ParamVal::Null))
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok((false, false, false, ParamVal::OtherNonNull))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok((false, false, false, ParamVal::Num(v as f64)))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok((false, false, false, ParamVal::Num(v as f64)))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok((false, false, false, ParamVal::Num(v)))
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+        Ok((false, false, false, ParamValSeed.visit_str(s)?))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_seq(seq)?;
+        Ok((false, false, false, ParamVal::OtherNonNull))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut over = false;
+        let mut denied = false;
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            let key = k.as_ref();
+            if self.mode == ObjMode::Root && key == "body" {
+                let (_, sub_over, sub_denied, pv) = map.next_value_seed(ParamsValOrObjSeed {
+                    limit: self.limit,
+                    mode: ObjMode::Body,
+                })?;
+                over |= sub_over;
+                denied |= sub_denied;
+                self.limit
+                    .check_key(key, false, &pv, &mut over, &mut denied);
+            } else if self.mode != ObjMode::Container && CONTAINERS.contains(&key) {
+                let (_, sub_over, sub_denied, pv) = map.next_value_seed(ParamsValOrObjSeed {
+                    limit: self.limit,
+                    mode: ObjMode::Container,
+                })?;
+                over |= sub_over;
+                denied |= sub_denied;
+                self.limit
+                    .check_key(key, false, &pv, &mut over, &mut denied);
+            } else {
+                let nested = self.mode == ObjMode::Container;
+                if self.limit.wants_key(key, nested) {
+                    let pv = map.next_value_seed(ParamValSeed)?;
+                    self.limit
+                        .check_key(key, nested, &pv, &mut over, &mut denied);
+                } else {
+                    map.next_value_seed(SkipJson)?;
+                }
+            }
+        }
+        Ok((true, over, denied, ParamVal::OtherNonNull))
+    }
 }
 
 fn name_list(g: &str, v: &Value) -> Result<Vec<Param>, String> {
@@ -253,32 +372,63 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
 }
 
 impl ParamsLimit {
-    /// Check one request object; returns (over_max, denied).
-    fn check_obj(&self, obj: &serde_json::Map<String, Value>) -> (bool, bool) {
-        let over = self
-            .max
+    fn wants_key(&self, key: &str, nested: bool) -> bool {
+        let keys = |p: &Param| if nested { &p.nested } else { &p.top };
+        self.max
             .iter()
-            // A `NaN` string (protobuf JSON accepts it for a float field) is never within a limit.
-            .any(|(p, limit)| {
-                any_value(obj, p, |v| {
-                    number(v).is_some_and(|n| n.is_nan() || n > *limit)
-                })
-            });
-        let denied = self.deny.iter().any(|p| any_value(obj, p, |_| true));
-        (over, denied)
+            .any(|(p, _)| keys(p).iter().any(|k| k == key))
+            || self.deny.iter().any(|p| keys(p).iter().any(|k| k == key))
     }
 
-    fn check_value(&self, v: &Value) -> (bool, bool) {
-        let Some(obj) = v.as_object() else {
-            return (false, false);
-        };
-        let (mut over, mut denied) = self.check_obj(obj);
-        if let Some(Value::Object(body)) = obj.get("body") {
-            let (o, d) = self.check_obj(body);
-            over |= o;
-            denied |= d;
+    fn check_key(
+        &self,
+        key: &str,
+        nested: bool,
+        pv: &ParamVal,
+        over: &mut bool,
+        denied: &mut bool,
+    ) {
+        if matches!(pv, ParamVal::Null) {
+            return;
         }
-        (over, denied)
+        let keys = |p: &Param| if nested { &p.nested } else { &p.top };
+        if let ParamVal::Num(n) = *pv {
+            if self
+                .max
+                .iter()
+                .any(|(p, limit)| (n.is_nan() || n > *limit) && keys(p).iter().any(|k| k == key))
+            {
+                *over = true;
+            }
+        }
+        if self.deny.iter().any(|p| keys(p).iter().any(|k| k == key)) {
+            *denied = true;
+        }
+    }
+
+    /// Stream-parse one JSON document without allocating a DOM; on error returns `(err, leading_over, leading_denied)`
+    /// where `leading_*` are populated when a leading JSON object parsed cleanly before trailing bytes.
+    fn eval_doc(&self, doc: &[u8]) -> Result<(bool, bool), (serde_json::Error, bool, bool)> {
+        let mut de = serde_json::Deserializer::from_slice(doc);
+        match (ParamsValOrObjSeed {
+            limit: self,
+            mode: ObjMode::Root,
+        })
+        .deserialize(&mut de)
+        {
+            Ok((is_obj, over, denied, _)) => match de.end() {
+                Ok(()) => Ok((over, denied)),
+                Err(e) => {
+                    let (lo, ld) = if is_obj {
+                        (over, denied)
+                    } else {
+                        (false, false)
+                    };
+                    Err((e, lo, ld))
+                }
+            },
+            Err(e) => Err((e, false, false)),
+        }
     }
 }
 
@@ -295,29 +445,28 @@ impl ModuleInstance for ParamsLimit {
         // order mark is dropped, as a server that decodes the body as text drops it (RFC 8259 section 8.1).
         let body = cx.window();
         let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-        let (over, denied) = match serde_json::from_slice::<Value>(body) {
-            Ok(v) => self.check_value(&v),
-            Err(e) => {
+        let (over, denied) = match self.eval_doc(body) {
+            Ok(res) => res,
+            Err((e, lo, ld)) => {
                 // Content that could not be screened: JSON this module could not read (nested too deeply, or
                 // refused by serde_json although other parsers accept it), or JSON Lines past the line cap.
                 let mut unscreened = unreadable(&e, body);
                 // A value with more after it (on its line or below) is checked too.
-                let (mut over, mut denied) =
-                    leading_value(body).map_or((false, false), |v| self.check_value(&v));
+                let (mut over, mut denied) = (lo, ld);
                 // Only lines that are JSON count toward the cap: a long non-JSON body is not JSON Lines.
                 let mut lines = 0usize;
                 for line in body.split(|&b| b == b'\n') {
                     if line.iter().all(|b| b.is_ascii_whitespace()) {
                         continue;
                     }
-                    let v = match serde_json::from_slice::<Value>(line) {
-                        Ok(v) => v,
-                        Err(e) => {
+                    let (o, d) = match self.eval_doc(line) {
+                        Ok(res) => res,
+                        Err((e, line_o, line_d)) => {
                             unscreened |= unreadable(&e, line);
-                            match leading_value(line) {
-                                Some(v) => v,
-                                None => continue,
+                            if !line_o && !line_d {
+                                continue;
                             }
+                            (line_o, line_d)
                         }
                     };
                     if lines == MAX_LINES {
@@ -325,7 +474,6 @@ impl ModuleInstance for ParamsLimit {
                         break;
                     }
                     lines += 1;
-                    let (o, d) = self.check_value(&v);
                     over |= o;
                     denied |= d;
                 }
@@ -733,5 +881,19 @@ mod tests {
         );
         assert!(run(p.clone(), r#"{"max_completion_tokens": 500}"#).is_empty());
         assert!(run(p, r#"{"max_output_tokens": 1000}"#).is_empty());
+    }
+
+    #[test]
+    fn large_ignored_array_streams_without_dom() {
+        let p = json!({"max": {"max_tokens": 1000}});
+        let mut body = String::from(r#"{"messages":["#);
+        for i in 0..10_000 {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(r#"{"":0}"#);
+        }
+        body.push_str(r#"],"max_tokens":2000}"#);
+        assert_eq!(run(p, &body), ["over-max"]);
     }
 }

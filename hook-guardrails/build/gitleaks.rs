@@ -8,8 +8,8 @@
 //! * 222 rules in, 220 rows out: `generic-api-key` moves to `secrets.entropy`, `pkcs12-file` (path only) is dropped.
 //! * The four rules that also need a path match are kept regex-only and default to `log`.
 //! * Regexes are translated from Go RE2 syntax to regex-automata: ASCII Perl classes (`\s` without `\v`, as in Go),
-//!   ASCII `\b`, positive ASCII classes compiled as `(?-u:[..])`, literal braces escaped, and every unbounded
-//!   repeat capped (see [`cap_for`]).
+//!   ASCII `\b`, positive ASCII classes compiled as `(?-u:[..])`, literal braces escaped, and huge finite
+//!   repeats collapsed to `{n,}` (see [`max_unroll_for`]).
 //! * Per-rule allowlists keep `regexTarget` (differing targets fold to `match`); path entries are dropped, and so
 //!   is an `AND` allowlist with paths (the build fails on one without), so every row's allowlist is `OR`. The
 //!   global allowlist's stopwords are folded into every rule's allowlist (they are checked against the secret,
@@ -610,7 +610,7 @@ fn translate(src: &str, cap: bool) -> Translated {
                     if cap {
                         // Keep unbounded repeats (`*`, `+`, `{n,}`) un-unrolled: regex-automata executes them
                         // in linear time with O(1) NFA states. Collapse huge finite spans (`{n,m}` where
-                        // `m - n > MAX_FINITE_REPEAT_SPAN`) into `{n,}` so they never explode the NFA.
+                        // `m - n > max_unroll_for(last)`) into `{n,}` so they never explode the NFA.
                         match max {
                             Some(m) if m.saturating_sub(min) > max_unroll_for(last) => {
                                 let _ = write!(out, "{{{min},}}");

@@ -22,9 +22,13 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use base64::Engine;
+use serde::de::DeserializeSeed;
 use serde_json::Value;
 
-use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx};
+use super::{
+    json_fail, CallCx, CowStrSeed, JsonFail, ModFinding, ModuleInstance, ModuleOutcome, OpenCx,
+    OptStringSeed, Sha256Fn, SkipJson, StreamIndex, StreamIndexSeed, ToolCallKey, ToolCallKeys,
+};
 use crate::adapters::sse_events;
 use crate::framing::{first_frame, Framing};
 use crate::types::Direction;
@@ -35,9 +39,11 @@ pub const NAME: &str = "agent_tool_acl";
 /// The variant id reported.
 const VARIANT: &str = "denied-tool";
 
-/// Limits on operator input.
+/// Limits on operator input and streaming call assembly.
 const MAX_GLOBS: usize = 4096;
 const MAX_GLOB_LEN: usize = 256;
+const MAX_CALLS: usize = 4096;
+const MAX_JOINED_NAME_LEN: usize = 65_536;
 
 /// Keys whose subtree holds arguments or definitions, never calls.
 const SKIP_KEYS: [&str; 5] = ["input", "arguments", "args", "parameters", "tools"];
@@ -142,55 +148,158 @@ impl Policy {
     }
 }
 
-/// Parse the body into JSON values by its framing. The flag is set when the body holds JSON this module could not
-/// read (see the module doc), so its tool names could not be checked. In a resynced stream, an event, element or
-/// frame that ends within the released context (`cx.prefix_len`) was read whole with an earlier window and is
-/// skipped; one straddling the window start is read whole here.
-fn values(cx: &CallCx<'_>) -> (Vec<Value>, bool) {
-    let mut out = Vec::new();
-    let b = cx.bytes;
-    // The body is read as the engine framed it (`CallCx::framing`), as the adapters read it.
-    let unread = match cx.framing {
-        Framing::Sse => sse(b, cx.prefix_len, &mut out),
-        Framing::JsonArray => array(b, cx.prefix_len, &mut out),
-        Framing::EventStream => event_stream(b, cx.prefix_len, &mut out),
-        Framing::Document => document(cx, &mut out),
-    };
-    (out, unread)
+struct AclState<'a> {
+    policy: &'a Policy,
+    dir: Direction,
+    blocked: bool,
+    unread: bool,
+    exhausted: bool,
+    keys: ToolCallKeys,
+    joined: BTreeMap<(u32, ToolCallKey), String>,
+    func_call_joined: BTreeMap<u32, String>,
 }
 
-/// One complete payload (an SSE event's data, an event-stream payload). True when it is JSON this module could
-/// not read.
-fn payload(p: &[u8], out: &mut Vec<Value>) -> bool {
+impl<'a> AclState<'a> {
+    fn new(policy: &'a Policy, dir: Direction) -> Self {
+        Self {
+            policy,
+            dir,
+            blocked: false,
+            unread: false,
+            exhausted: false,
+            keys: ToolCallKeys::new(MAX_CALLS),
+            joined: BTreeMap::new(),
+            func_call_joined: BTreeMap::new(),
+        }
+    }
+
+    fn check_name(&mut self, name: &str) {
+        if !self.policy.permits(name) {
+            self.blocked = true;
+        }
+    }
+
+    fn push_joined(&mut self, choice: u32, key: ToolCallKey, fragment: &str) {
+        if !self.joined.contains_key(&(choice, key)) && self.joined.len() >= MAX_CALLS {
+            self.exhausted = true;
+            return;
+        }
+        let entry = self.joined.entry((choice, key)).or_default();
+        if entry.len().saturating_add(fragment.len()) > MAX_JOINED_NAME_LEN {
+            self.exhausted = true;
+            return;
+        }
+        entry.push_str(fragment);
+    }
+
+    fn push_func_call(&mut self, choice: u32, fragment: &str) {
+        if !self.func_call_joined.contains_key(&choice) && self.func_call_joined.len() >= MAX_CALLS
+        {
+            self.exhausted = true;
+            return;
+        }
+        let entry = self.func_call_joined.entry(choice).or_default();
+        if entry.len().saturating_add(fragment.len()) > MAX_JOINED_NAME_LEN {
+            self.exhausted = true;
+            return;
+        }
+        entry.push_str(fragment);
+    }
+
+    fn has_finding(&self) -> bool {
+        self.blocked
+            || self.unread
+            || self
+                .joined
+                .values()
+                .any(|n| !n.is_empty() && !self.policy.permits(n))
+            || self
+                .func_call_joined
+                .values()
+                .any(|n| !n.is_empty() && !self.policy.permits(n))
+    }
+}
+
+/// Stream-scan the body by its framing without materialising `Value` DOMs.
+fn scan_body(cx: &CallCx<'_>, state: &mut AclState<'_>) {
+    let b = cx.bytes;
+    match cx.framing {
+        Framing::Sse => sse(b, cx.prefix_len, state),
+        Framing::JsonArray => array(b, cx.prefix_len, state),
+        Framing::EventStream => event_stream(b, cx.prefix_len, state),
+        Framing::Document => document(cx, state),
+    }
+}
+
+/// Parse one complete payload (an SSE event's data, an event-stream payload) in streaming mode.
+fn payload(p: &[u8], strict: bool, state: &mut AclState<'_>) {
     let p = p.trim_ascii();
     if p.is_empty() || p == b"[DONE]" {
-        return false;
+        return;
     }
-    match serde_json::from_slice::<Value>(p) {
-        Ok(v) => {
-            out.push(v);
-            false
+    let mut de = serde_json::Deserializer::from_slice(p);
+    let res = match state.dir {
+        Direction::Send => McpSeed { state }.deserialize(&mut de).map(|()| None),
+        Direction::Output => LlmSeed {
+            state,
+            capture_bytes: true,
+            in_tool_call_item: false,
         }
-        Err(e) => json_fail(&e, p, true, true) == JsonFail::Unread,
+        .deserialize(&mut de)
+        .map(|(_, bytes)| bytes),
+    };
+    match res.and_then(|bytes| de.end().map(|()| bytes)) {
+        Ok(Some(b64)) => {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                payload_no_bytes(&decoded, true, state);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if json_fail(&e, p, true, strict) == JsonFail::Unread {
+                state.unread = true;
+            }
+        }
     }
 }
 
-/// Server-sent events, split as `adapters::sse_events` splits them (LF, CRLF or bare CR line ends). The last event
-/// may be cut off at the end of a non-final window; the holdback carries it into the next.
-fn sse(b: &[u8], from: usize, out: &mut Vec<Value>) -> bool {
-    let mut unread = false;
+fn payload_no_bytes(p: &[u8], strict: bool, state: &mut AclState<'_>) {
+    let p = p.trim_ascii();
+    if p.is_empty() || p == b"[DONE]" {
+        return;
+    }
+    let mut de = serde_json::Deserializer::from_slice(p);
+    let res = match state.dir {
+        Direction::Send => McpSeed { state }.deserialize(&mut de),
+        Direction::Output => LlmSeed {
+            state,
+            capture_bytes: false,
+            in_tool_call_item: false,
+        }
+        .deserialize(&mut de)
+        .map(|_| ()),
+    };
+    if let Err(e) = res.and_then(|()| de.end()) {
+        if json_fail(&e, p, true, strict) == JsonFail::Unread {
+            state.unread = true;
+        }
+    }
+}
+
+/// Server-sent events, split as `adapters::sse_events` splits them (LF, CRLF or bare CR line ends).
+fn sse(b: &[u8], from: usize, state: &mut AclState<'_>) {
     for ev in sse_events(b, 0) {
         if ev.data_end <= from {
             continue;
         }
-        unread |= payload(&event_data(&b[ev.data_start..ev.data_end]), out);
+        payload(&event_data(&b[ev.data_start..ev.data_end]), true, state);
+        if state.exhausted {
+            return;
+        }
     }
-    unread
 }
 
-/// The data of one SSE event. `raw` runs from its first `data:` payload to the end of its last `data:` line, so
-/// with several `data:` lines it holds their line ends and prefixes (and any other field line between them). A
-/// client joins the payloads with LF (WHATWG SSE); so does this.
+/// The data of one SSE event.
 fn event_data(raw: &[u8]) -> Cow<'_, [u8]> {
     if memchr::memchr2(b'\n', b'\r', raw).is_none() {
         return Cow::Borrowed(raw);
@@ -225,9 +334,8 @@ fn event_data(raw: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-/// A JSON array streamed element by element (`streamGenerateContent` without `alt=sse`): each complete element.
-/// The last one may be cut off at the end of a non-final window; the holdback carries it into the next.
-fn array(b: &[u8], from: usize, out: &mut Vec<Value>) -> bool {
+/// A JSON array streamed element by element (`streamGenerateContent` without `alt=sse`).
+fn array(b: &[u8], from: usize, state: &mut AclState<'_>) {
     let mut i = b
         .iter()
         .position(|c| !c.is_ascii_whitespace())
@@ -239,93 +347,132 @@ fn array(b: &[u8], from: usize, out: &mut Vec<Value>) -> bool {
         while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
             i += 1;
         }
-        if i >= b.len() || b[i] == b']' {
-            return false;
+        if i >= b.len() || b[i] == b']' || state.exhausted {
+            return;
         }
         let rest = &b[i..];
-        let mut it = serde_json::Deserializer::from_slice(rest).into_iter::<Value>();
-        match it.next() {
-            Some(Ok(v)) => {
-                i += it.byte_offset();
-                if i > from {
-                    out.push(v);
+        if i < from {
+            let mut de = serde_json::Deserializer::from_slice(rest);
+            match SkipJson.deserialize(&mut de) {
+                Ok(()) => {
+                    let consumed = de.byte_offset();
+                    if consumed == 0 {
+                        return;
+                    }
+                    if i + consumed <= from {
+                        i += consumed;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    if json_fail(&e, rest, false, true) == JsonFail::Unread {
+                        state.unread = true;
+                    }
+                    return;
                 }
             }
-            Some(Err(e)) => return json_fail(&e, rest, false, true) == JsonFail::Unread,
-            None => return false,
+        }
+        let mut de = serde_json::Deserializer::from_slice(rest);
+        let res = match state.dir {
+            Direction::Send => McpSeed { state }.deserialize(&mut de),
+            Direction::Output => LlmSeed {
+                state,
+                capture_bytes: false,
+                in_tool_call_item: false,
+            }
+            .deserialize(&mut de)
+            .map(|_| ()),
+        };
+        match res {
+            Ok(()) => {
+                let consumed = de.byte_offset();
+                if consumed == 0 {
+                    return;
+                }
+                i += consumed;
+            }
+            Err(e) => {
+                if json_fail(&e, rest, false, true) == JsonFail::Unread {
+                    state.unread = true;
+                }
+                return;
+            }
         }
     }
 }
 
-/// AWS event-stream frames (Bedrock ConverseStream and InvokeModel streams): each whole frame's JSON payload, and
-/// the model event an InvokeModel chunk carries base64-encoded in `bytes`. A frame cut off by the window is
-/// skipped; the holdback carries it into the next.
-fn event_stream(b: &[u8], from: usize, out: &mut Vec<Value>) -> bool {
-    let mut unread = false;
+/// AWS event-stream frames (Bedrock ConverseStream and InvokeModel streams).
+fn event_stream(b: &[u8], from: usize, state: &mut AclState<'_>) {
     let mut i = 0usize;
     while let Some(s) = first_frame(b, i) {
-        // `first_frame` checked the prelude: total >= 16, headers <= total - 16, and the frame fits in `b`.
         let total = u32::from_be_bytes([b[s], b[s + 1], b[s + 2], b[s + 3]]) as usize;
         let headers = u32::from_be_bytes([b[s + 4], b[s + 5], b[s + 6], b[s + 7]]) as usize;
         if s + total <= from {
             i = s + total;
             continue;
         }
-        let n = out.len();
-        unread |= payload(&b[s + 12 + headers..s + total - 4], out);
-        let chunk = out
-            .get(n)
-            .and_then(|v| v.get("bytes"))
-            .and_then(Value::as_str)
-            .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok());
-        if let Some(d) = chunk {
-            unread |= payload(&d, out);
+        payload(&b[s + 12 + headers..s + total - 4], true, state);
+        if state.exhausted {
+            return;
         }
         i = s + total;
     }
-    unread
 }
 
 /// A single document, or JSON values one after another (JSON Lines), possibly among lines that are not JSON.
-fn document(cx: &CallCx<'_>, out: &mut Vec<Value>) -> bool {
+fn document(cx: &CallCx<'_>, state: &mut AclState<'_>) {
     let ct = cx.content_type.trim().to_ascii_lowercase();
-    // A `text/*` body that fails to parse is text, whatever it starts with.
     let strict = !ct.starts_with("text/");
-    // No content type, or a generic one, may still carry a JSON document: a cut one fails closed whatever the
-    // header says. Only a `text/*` type without "json" in it is taken as text.
     let json_type = ct.contains("json") || strict;
     if cx.parsed.degraded {
-        // The window continues a JSON document from an earlier window: its structure, and the tool names in it,
-        // can't be followed.
-        return json_type;
+        if json_type {
+            state.unread = true;
+        }
+        return;
     }
-    // The window alone: a document has no resynced context. A leading UTF-8 byte order mark is dropped, as a
-    // server that decodes the body as text drops it (RFC 8259 section 8.1).
     let b = cx.window();
-    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
-    let mut it = serde_json::Deserializer::from_slice(b).into_iter::<Value>();
+    let mut rest = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
     loop {
-        match it.next() {
-            None => return false,
-            Some(Ok(v)) => out.push(v),
-            Some(Err(e)) => {
-                let rest = &b[it.byte_offset()..];
-                return match json_fail(&e, rest, false, strict) {
-                    JsonFail::Unread => true,
-                    // An output document longer than this window: the rest of it, and any tool call there, comes
-                    // in later windows that can't be followed structurally.
-                    JsonFail::Cut => cx.direction == Direction::Output && !cx.is_final && json_type,
-                    // Not JSON from here on: read any JSON lines that follow.
-                    JsonFail::NotJson => lines(rest, strict, out),
-                };
+        if rest.trim_ascii().is_empty() || state.exhausted {
+            return;
+        }
+        let mut de = serde_json::Deserializer::from_slice(rest);
+        let res = match state.dir {
+            Direction::Send => McpSeed { state }.deserialize(&mut de),
+            Direction::Output => LlmSeed {
+                state,
+                capture_bytes: false,
+                in_tool_call_item: false,
+            }
+            .deserialize(&mut de)
+            .map(|_| ()),
+        };
+        match res {
+            Ok(()) => {
+                let off = de.byte_offset();
+                if off == 0 {
+                    return;
+                }
+                rest = &rest[off..];
+            }
+            Err(e) => {
+                match json_fail(&e, rest, false, strict) {
+                    JsonFail::Unread => state.unread = true,
+                    JsonFail::Cut => {
+                        if cx.direction == Direction::Output && !cx.is_final && json_type {
+                            state.unread = true;
+                        }
+                    }
+                    JsonFail::NotJson => lines(rest, strict, state),
+                }
+                return;
             }
         }
     }
 }
 
 /// JSON values one per line, among lines that are not JSON (a `data:` prefix is dropped).
-fn lines(b: &[u8], strict: bool, out: &mut Vec<Value>) -> bool {
-    let mut unread = false;
+fn lines(b: &[u8], strict: bool, state: &mut AclState<'_>) {
     for line in b.split(|c| *c == b'\n') {
         let mut l = line.trim_ascii();
         if let Some(rest) = l.strip_prefix(b"data:") {
@@ -334,136 +481,749 @@ fn lines(b: &[u8], strict: bool, out: &mut Vec<Value>) -> bool {
         if l.is_empty() || l == b"[DONE]" {
             continue;
         }
-        match serde_json::from_slice::<Value>(l) {
-            Ok(v) => out.push(v),
-            Err(e) => unread |= json_fail(&e, l, true, strict) == JsonFail::Unread,
+        payload_no_bytes(l, strict, state);
+        if state.exhausted {
+            return;
         }
     }
-    unread
 }
 
-fn name_of(v: &Value) -> Option<&str> {
-    v.get("name").and_then(Value::as_str)
+/// Streaming visitor for MCP `tools/call` (`Direction::Send`).
+struct McpSeed<'a, 'b> {
+    state: &'a mut AclState<'b>,
 }
 
-/// Collect tool names from an LLM response, joining streamed OpenAI `delta.tool_calls` / `delta.function_call`
-/// name chunks across events into `joined` so split names (`"del"` + `"ete_db"`) cannot bypass ACL policies.
-fn collect_llm<'a>(
-    v: &'a Value,
-    out: &mut Vec<&'a str>,
-    joined: &mut BTreeMap<(u32, u32), String>,
-) {
-    match v {
-        Value::Array(a) => {
-            for e in a {
-                collect_llm(e, out, joined);
+impl<'de> DeserializeSeed<'de> for McpSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for McpSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an MCP JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(McpSeed { state: self.state })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut is_tools_call = false;
+        let mut params_name: Option<String> = None;
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            if k == "method" {
+                is_tools_call = map
+                    .next_value_seed(OptStringSeed)?
+                    .is_some_and(|m| m == "tools/call");
+            } else if k == "params" {
+                params_name = map.next_value_seed(McpParamsNameSeed)?;
+            } else {
+                map.next_value_seed(SkipJson)?;
             }
         }
-        Value::Object(m) => {
-            // Streamed OpenAI Chat choices[].delta.{tool_calls, function_call}: join name fragments by
-            // `(choice_index, tool_call_index)` across events.
-            if let Some(Value::Array(choices)) = m.get("choices") {
-                for (pos, choice) in choices.iter().enumerate() {
-                    let Some(cobj) = choice.as_object() else {
-                        continue;
-                    };
-                    let ci = cobj
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or(pos as u32);
-                    if let Some(delta) = cobj.get("delta").and_then(Value::as_object) {
-                        if let Some(Value::Array(calls)) = delta.get("tool_calls") {
-                            for (tpos, call) in calls.iter().enumerate() {
-                                let Some(call_obj) = call.as_object() else {
-                                    continue;
-                                };
-                                let ti = call_obj
-                                    .get("index")
-                                    .and_then(Value::as_u64)
-                                    .and_then(|n| u32::try_from(n).ok())
-                                    .unwrap_or(tpos as u32);
-                                if let Some(n) = call_obj.get("function").and_then(name_of) {
-                                    joined.entry((ci, ti)).or_default().push_str(n);
-                                }
-                                if let Some(n) = call_obj.get("custom").and_then(name_of) {
-                                    joined.entry((ci, ti)).or_default().push_str(n);
-                                }
-                            }
-                        }
-                        if let Some(n) = delta.get("function_call").and_then(name_of) {
-                            joined.entry((ci, u32::MAX)).or_default().push_str(n);
-                        }
-                    }
-                }
+        if is_tools_call {
+            if let Some(name) = params_name {
+                self.state.check_name(&name);
             }
-            if matches!(
-                m.get("type").and_then(Value::as_str),
-                Some(
-                    "tool_use"
-                        | "server_tool_use"
-                        | "mcp_tool_use"
-                        | "function_call"
-                        | "custom_tool_call"
-                        | "mcp_call"
-                )
+        }
+        Ok(())
+    }
+}
+
+struct McpParamsNameSeed;
+
+impl<'de> DeserializeSeed<'de> for McpParamsNameSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for McpParamsNameSeed {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP params object")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_seq(seq)?;
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut name: Option<String> = None;
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            if k == "name" {
+                name = map.next_value_seed(OptStringSeed)?;
+            } else {
+                map.next_value_seed(SkipJson)?;
+            }
+        }
+        Ok(name)
+    }
+}
+
+/// Streaming visitor for LLM output tool calls (`Direction::Output`).
+struct LlmSeed<'a, 'b> {
+    state: &'a mut AclState<'b>,
+    capture_bytes: bool,
+    in_tool_call_item: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for LlmSeed<'_, '_> {
+    type Value = (Option<String>, Option<String>);
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
+    type Value = (Option<String>, Option<String>);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an LLM JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok((None, None))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok((None, None))
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok((None, None))
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok((None, None))
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok((None, None))
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok((None, None))
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok((None, None))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq
+            .next_element_seed(LlmSeed {
+                state: self.state,
+                capture_bytes: false,
+                in_tool_call_item: false,
+            })?
+            .is_some()
+        {}
+        Ok((None, None))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut ty: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut bytes: Option<String> = None;
+        let mut has_func_or_custom = false;
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            if SKIP_KEYS.contains(&k.as_ref()) {
+                map.next_value_seed(SkipJson)?;
+            } else if k == "type" {
+                ty = map.next_value_seed(OptStringSeed)?;
+            } else if k == "name" {
+                name = map.next_value_seed(OptStringSeed)?;
+            } else if self.capture_bytes && k == "bytes" {
+                bytes = map.next_value_seed(OptStringSeed)?;
+            } else if k == "choices" {
+                map.next_value_seed(ChoicesSeed { state: self.state })?;
+            } else if k == "tool_calls" {
+                map.next_value_seed(ToolCallsArraySeed { state: self.state })?;
+            } else if matches!(
+                k.as_ref(),
+                "function" | "function_call" | "functionCall" | "toolUse" | "custom"
             ) {
-                if let Some(n) = name_of(v) {
-                    out.push(n);
+                if self.in_tool_call_item && (k == "function" || k == "custom") {
+                    has_func_or_custom = true;
                 }
-            }
-            if let Some(n) = m.get("function").and_then(name_of) {
-                out.push(n);
-            }
-            // `custom`: an OpenAI chat custom tool call (`{"type": "custom", "custom": {"name", "input"}}`).
-            for key in ["function_call", "functionCall", "toolUse", "custom"] {
-                if let Some(n) = m.get(key).and_then(name_of) {
-                    out.push(n);
+                let (child_name, _) = map.next_value_seed(LlmSeed {
+                    state: self.state,
+                    capture_bytes: false,
+                    in_tool_call_item: false,
+                })?;
+                if let Some(cn) = child_name {
+                    self.state.check_name(&cn);
                 }
-            }
-            // Cohere v1 `tool_calls: [{"name": "...", "parameters": {...}}]` (no nested `function`/`custom`).
-            if let Some(Value::Array(calls)) = m.get("tool_calls") {
-                for c in calls {
-                    if let Some(co) = c.as_object() {
-                        if !co.contains_key("function") && !co.contains_key("custom") {
-                            if let Some(n) = name_of(c) {
-                                out.push(n);
-                            }
-                        }
-                    }
-                }
-            }
-            for (k, child) in m {
-                if k == "delta"
-                    && child.as_object().is_some_and(|d| {
-                        d.contains_key("tool_calls") || d.contains_key("function_call")
-                    })
-                {
-                    continue;
-                }
-                if !SKIP_KEYS.contains(&k.as_str()) {
-                    collect_llm(child, out, joined);
-                }
+            } else {
+                map.next_value_seed(LlmSeed {
+                    state: self.state,
+                    capture_bytes: false,
+                    in_tool_call_item: false,
+                })?;
             }
         }
-        _ => {}
+        if matches!(
+            ty.as_deref(),
+            Some(
+                "tool_use"
+                    | "server_tool_use"
+                    | "mcp_tool_use"
+                    | "function_call"
+                    | "custom_tool_call"
+                    | "mcp_call"
+            )
+        ) {
+            if let Some(ref n) = name {
+                self.state.check_name(n);
+            }
+        }
+        if self.in_tool_call_item && !has_func_or_custom {
+            if let Some(ref n) = name {
+                self.state.check_name(n);
+            }
+        }
+        Ok((name, bytes))
     }
 }
 
-/// Collect the tool names of MCP `tools/call` requests (a single request or a JSON-RPC batch).
-fn collect_mcp<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
-    match v {
-        Value::Array(a) => {
-            for e in a {
-                collect_mcp(e, out);
+struct ToolCallsArraySeed<'a, 'b> {
+    state: &'a mut AclState<'b>,
+}
+
+impl<'de> DeserializeSeed<'de> for ToolCallsArraySeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ToolCallsArraySeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a tool_calls value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(LlmSeed {
+                state: self.state,
+                capture_bytes: false,
+                in_tool_call_item: true,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        LlmSeed {
+            state: self.state,
+            capture_bytes: false,
+            in_tool_call_item: false,
+        }
+        .visit_map(map)?;
+        Ok(())
+    }
+}
+
+struct ChoicesSeed<'a, 'b> {
+    state: &'a mut AclState<'b>,
+}
+
+impl<'de> DeserializeSeed<'de> for ChoicesSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ChoicesSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("choices array")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut pos = 0u32;
+        while seq
+            .next_element_seed(ChoiceSeed {
+                state: self.state,
+                pos,
+            })?
+            .is_some()
+        {
+            pos = pos.saturating_add(1);
+        }
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        LlmSeed {
+            state: self.state,
+            capture_bytes: false,
+            in_tool_call_item: false,
+        }
+        .visit_map(map)?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct DeltaToolCall {
+    index: StreamIndex,
+    id: Option<String>,
+    func_name: Option<String>,
+    custom_name: Option<String>,
+}
+
+struct ChoiceSeed<'a, 'b> {
+    state: &'a mut AclState<'b>,
+    pos: u32,
+}
+
+impl<'de> DeserializeSeed<'de> for ChoiceSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a choice object")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        LlmSeed {
+            state: self.state,
+            capture_bytes: false,
+            in_tool_call_item: false,
+        }
+        .visit_seq(seq)?;
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut choice_idx = StreamIndex::Absent;
+        let mut delta_calls: Vec<DeltaToolCall> = Vec::new();
+        let mut delta_func_name: Option<String> = None;
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            if SKIP_KEYS.contains(&k.as_ref()) {
+                map.next_value_seed(SkipJson)?;
+            } else if k == "index" {
+                choice_idx = map.next_value_seed(StreamIndexSeed)?;
+            } else if k == "delta" {
+                map.next_value_seed(DeltaSeed {
+                    state: self.state,
+                    calls: &mut delta_calls,
+                    func_name: &mut delta_func_name,
+                })?;
+            } else if matches!(
+                k.as_ref(),
+                "function" | "function_call" | "functionCall" | "toolUse" | "custom"
+            ) {
+                let (child_name, _) = map.next_value_seed(LlmSeed {
+                    state: self.state,
+                    capture_bytes: false,
+                    in_tool_call_item: false,
+                })?;
+                if let Some(cn) = child_name {
+                    self.state.check_name(&cn);
+                }
+            } else if k == "tool_calls" {
+                map.next_value_seed(ToolCallsArraySeed { state: self.state })?;
+            } else {
+                map.next_value_seed(LlmSeed {
+                    state: self.state,
+                    capture_bytes: false,
+                    in_tool_call_item: false,
+                })?;
             }
         }
-        Value::Object(_) if v.get("method").and_then(Value::as_str) == Some("tools/call") => {
-            if let Some(n) = v.get("params").and_then(name_of) {
-                out.push(n);
+        let ci = match choice_idx {
+            StreamIndex::Valid(n) => n,
+            StreamIndex::Absent => self.pos,
+            StreamIndex::Invalid => {
+                self.state.unread = true;
+                self.pos
+            }
+        };
+        for dc in delta_calls {
+            let has_name = dc.func_name.as_deref().is_some_and(|s| !s.is_empty())
+                || dc.custom_name.as_deref().is_some_and(|s| !s.is_empty());
+            if dc.index == StreamIndex::Absent {
+                if let Some(ref n) = dc.func_name {
+                    self.state.check_name(n);
+                }
+                if let Some(ref n) = dc.custom_name {
+                    self.state.check_name(n);
+                }
+            }
+            match self
+                .state
+                .keys
+                .resolve(ci, dc.index, dc.id.as_deref(), has_name)
+            {
+                Ok(key) => {
+                    if let Some(ref n) = dc.func_name {
+                        self.state.push_joined(ci, key, n);
+                    }
+                    if let Some(ref n) = dc.custom_name {
+                        self.state.push_joined(ci, key, n);
+                    }
+                }
+                Err(()) => {
+                    if dc.index == StreamIndex::Invalid {
+                        self.state.unread = true;
+                    } else if dc.id.as_deref().is_some_and(|s| !s.is_empty()) || has_name {
+                        self.state.exhausted = true;
+                    }
+                }
             }
         }
-        _ => {}
+        if let Some(ref n) = delta_func_name {
+            self.state.push_func_call(ci, n);
+        }
+        Ok(())
+    }
+}
+
+struct DeltaSeed<'a, 'b> {
+    state: &'a mut AclState<'b>,
+    calls: &'a mut Vec<DeltaToolCall>,
+    func_name: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for DeltaSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for DeltaSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a delta object")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        LlmSeed {
+            state: self.state,
+            capture_bytes: false,
+            in_tool_call_item: false,
+        }
+        .visit_seq(seq)?;
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            if SKIP_KEYS.contains(&k.as_ref()) {
+                map.next_value_seed(SkipJson)?;
+            } else if k == "tool_calls" {
+                map.next_value_seed(DeltaToolCallsSeed {
+                    state: self.state,
+                    calls: self.calls,
+                })?;
+            } else if k == "function_call" {
+                let (fn_name, _) = map.next_value_seed(LlmSeed {
+                    state: self.state,
+                    capture_bytes: false,
+                    in_tool_call_item: false,
+                })?;
+                if let Some(n) = fn_name {
+                    *self.func_name = Some(n);
+                }
+            } else if matches!(
+                k.as_ref(),
+                "function" | "functionCall" | "toolUse" | "custom"
+            ) {
+                let (child_name, _) = map.next_value_seed(LlmSeed {
+                    state: self.state,
+                    capture_bytes: false,
+                    in_tool_call_item: false,
+                })?;
+                if let Some(cn) = child_name {
+                    self.state.check_name(&cn);
+                }
+            } else {
+                map.next_value_seed(LlmSeed {
+                    state: self.state,
+                    capture_bytes: false,
+                    in_tool_call_item: false,
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DeltaToolCallsSeed<'a, 'b> {
+    state: &'a mut AclState<'b>,
+    calls: &'a mut Vec<DeltaToolCall>,
+}
+
+impl<'de> DeserializeSeed<'de> for DeltaToolCallsSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for DeltaToolCallsSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("delta.tool_calls array")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(dc) = seq.next_element_seed(DeltaToolCallSeed)? {
+            if self.calls.len() < MAX_CALLS {
+                self.calls.push(dc);
+            } else {
+                self.state.exhausted = true;
+            }
+        }
+        Ok(())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        LlmSeed {
+            state: self.state,
+            capture_bytes: false,
+            in_tool_call_item: false,
+        }
+        .visit_map(map)?;
+        Ok(())
+    }
+}
+
+struct DeltaToolCallSeed;
+
+impl<'de> DeserializeSeed<'de> for DeltaToolCallSeed {
+    type Value = DeltaToolCall;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for DeltaToolCallSeed {
+    type Value = DeltaToolCall;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a delta.tool_calls entry")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        SkipJson.visit_seq(seq)?;
+        Ok(DeltaToolCall::default())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut dc = DeltaToolCall::default();
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            if k == "index" {
+                dc.index = map.next_value_seed(StreamIndexSeed)?;
+            } else if k == "id" {
+                dc.id = map.next_value_seed(OptStringSeed)?;
+            } else if k == "function" {
+                dc.func_name = map.next_value_seed(McpParamsNameSeed)?;
+            } else if k == "custom" {
+                dc.custom_name = map.next_value_seed(McpParamsNameSeed)?;
+            } else {
+                map.next_value_seed(SkipJson)?;
+            }
+        }
+        Ok(dc)
     }
 }
 
@@ -473,25 +1233,27 @@ impl ModuleInstance for ToolAcl {
     }
 
     fn check_call(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) {
+        let _ = self.check_call_checked(cx, out);
+    }
+
+    fn check_call_with_sha256_checked(
+        &self,
+        cx: &CallCx<'_>,
+        _sha256: Option<Sha256Fn<'_>>,
+        out: &mut Vec<ModFinding>,
+    ) -> ModuleOutcome {
+        self.check_call_checked(cx, out)
+    }
+}
+
+impl ToolAcl {
+    fn check_call_checked(&self, cx: &CallCx<'_>, out: &mut Vec<ModFinding>) -> ModuleOutcome {
         if matches!(self.policy, Policy::None) {
-            return;
+            return ModuleOutcome::Complete;
         }
-        let (vals, unread) = values(cx);
-        let mut names: Vec<&str> = Vec::new();
-        let mut joined: BTreeMap<(u32, u32), String> = BTreeMap::new();
-        for v in &vals {
-            match cx.direction {
-                Direction::Output => collect_llm(v, &mut names, &mut joined),
-                Direction::Send => collect_mcp(v, &mut names),
-            }
-        }
-        // JSON this module could not read could not be screened: fail closed.
-        if unread
-            || names.iter().any(|n| !self.policy.permits(n))
-            || joined
-                .values()
-                .any(|n| !n.is_empty() && !self.policy.permits(n))
-        {
+        let mut state = AclState::new(&self.policy, cx.direction);
+        scan_body(cx, &mut state);
+        if state.has_finding() {
             out.push(ModFinding {
                 variant: VARIANT.to_owned(),
                 start: 0,
@@ -499,6 +1261,11 @@ impl ModuleInstance for ToolAcl {
                 confidence: 1.0,
                 decoded: false,
             });
+        }
+        if state.exhausted {
+            ModuleOutcome::BudgetExhausted
+        } else {
+            ModuleOutcome::Complete
         }
     }
 }
@@ -1004,5 +1771,98 @@ mod tests {
             JSON,
             cohere
         ));
+    }
+
+    #[test]
+    fn missing_and_invalid_tool_call_indexes_are_isolated_and_fail_closed() {
+        // Gemini OpenAI-compat endpoint omitting `index`: separate events must NOT concatenate names.
+        let unindexed = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"delete_db\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(blocked(
+            deny(&["delete_db"]),
+            Direction::Output,
+            SSE,
+            unindexed
+        ));
+        assert!(blocked(
+            allow(&["read_*"]),
+            Direction::Output,
+            SSE,
+            unindexed
+        ));
+        assert!(!blocked(
+            allow(&["read_*", "delete_db"]),
+            Direction::Output,
+            SSE,
+            unindexed
+        ));
+
+        // Fresh `id` without `index` stays isolated; same `id` with two names checks each fragment too.
+        let reused_id = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read_file\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"delete_db\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(blocked(
+            deny(&["delete_db"]),
+            Direction::Output,
+            SSE,
+            reused_id
+        ));
+        assert!(blocked(
+            allow(&["read_*"]),
+            Direction::Output,
+            SSE,
+            reused_id
+        ));
+
+        // Integral float index (`0.0`, `1e0`) joins per adapter `index_num` rule.
+        let float_idx = concat!(
+            "data: {\"choices\":[{\"index\":0.0,\"delta\":{\"tool_calls\":[{\"index\":1e0,\"function\":{\"name\":\"del\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"ete_db\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(blocked(
+            deny(&["delete_db"]),
+            Direction::Output,
+            SSE,
+            float_idx
+        ));
+        assert!(!blocked(
+            allow(&["delete_db"]),
+            Direction::Output,
+            SSE,
+            float_idx
+        ));
+
+        // Invalid index (`-1`, `1.5`, `"0"`) fails closed as unread.
+        for bad in [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"function\":{\"name\":\"read_file\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1.5,\"function\":{\"name\":\"read_file\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":\"0\",\"function\":{\"name\":\"read_file\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":\"bad\",\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read_file\"}}]}}]}\n\n",
+        ] {
+            assert!(
+                blocked(allow(&["*"]), Direction::Output, SSE, bad),
+                "expected unread block for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_ignored_array_streams_without_value_tree() {
+        let mut body =
+            String::from(r#"{"method":"tools/call","params":{"name":"ok_tool","arguments":["#);
+        for i in 0..10_000 {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(r#"{"":0}"#);
+        }
+        body.push_str(r#"]}}"#);
+        assert!(!blocked(deny(&["rm"]), Direction::Send, JSON, &body));
     }
 }

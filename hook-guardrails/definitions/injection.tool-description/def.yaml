@@ -5,8 +5,9 @@ title: Tool poisoning in MCP tool descriptions
 description: >
   Instructions aimed at the model hidden inside an MCP tool description (tool poisoning). The heuristics
   variant looks for model-directed instructions, secrecy requests, reads of credential files, references to
-  other tools and hidden Unicode. The pinning variant compares the SHA-256 of each description with hashes the
-  operator pinned (`params."injection.tool-description".pins`) and reports any description that is not pinned.
+  other tools and hidden Unicode. The pinning variant compares the SHA-256 of each tool definition against
+  hashes the operator pinned (`params."injection.tool-description".pins`, keyed by tool name) and reports
+  any tool that is not pinned or whose definition changed.
 applies_to:
   directions: [output]
   kinds: [tool_description]
@@ -26,9 +27,12 @@ mask:
 guarantee: >
   Heuristics are phrase and character checks, not semantic detection: a poisoned description worded in
   ways the lists do not cover is not found. A weak signal (a reference to other tools, a precondition on the
-  tool) only counts together with a second, different signal. Pinning is exact: any change to a pinned
-  description, including whitespace, is reported, and so is every description when the pin set is empty.
-  Pinning is inactive until the operator configures `pins`, and needs enforce mode and a `whole` scope to
-  act on a complete description. It hashes the description text only, not the tool's title, annotations or
-  schema descriptions.
+  tool) only counts together with a second, different signal. Pinning is exact: `pins` is keyed by tool name
+  (`{"<tool name>": "<64-char sha256 hex>"}`) and, for structured tool definitions in JSON bodies, hashes the
+  canonical JSON of the whole tool object (compact JSON with no extra whitespace and all object keys sorted
+  lexicographically, equivalent to `jq -cS .` on each tool object, then SHA-256 hex). Any change to the tool's
+  name, description, title, annotations, input schema or other fields is reported, and so is every tool when
+  `pins` is empty or the tool name is absent. For standalone raw-text spans outside JSON tool definitions, the
+  digest is computed over the raw description text instead. Pinning is inactive until the operator configures
+  `pins`, and needs enforce mode and a `whole` scope to act on a complete body.
 corpus: corpus/injection.tool-description/

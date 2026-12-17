@@ -93,6 +93,7 @@ impl ModuleInstance for Instance {
             defs,
             stops,
             tails: HashMap::new(),
+            title_closers: None,
             dest_angles: HashSet::new(),
         };
         // Img tags are not restarted inside an earlier tag, so each byte is scanned by at most one tag.
@@ -125,9 +126,61 @@ struct Doc<'a> {
     stops: HashMap<usize, usize>,
     /// The end of an inline image or link by the position its destination ends at (see `inline_tail`).
     tails: HashMap<usize, Option<usize>>,
+    /// Lazily precomputed positions of unescaped title closers (`"`, `'`, `)`).
+    title_closers: Option<TitleClosers>,
     /// Each `<` that opens the angle-bracket destination of a parsed image or link: part of that
     /// destination, not an autolink or a tag.
     dest_angles: HashSet<usize>,
+}
+
+struct TitleClosers {
+    dquote: Vec<usize>,
+    squote: Vec<usize>,
+    rparen: Vec<usize>,
+}
+
+impl TitleClosers {
+    fn build(t: &[u8]) -> Self {
+        let mut dquote = Vec::new();
+        let mut squote = Vec::new();
+        let mut rparen = Vec::new();
+        let mut k = 0usize;
+        while k < t.len() {
+            work(1);
+            match t[k] {
+                b'\\' => k += 2,
+                b'"' => {
+                    dquote.push(k);
+                    k += 1;
+                }
+                b'\'' => {
+                    squote.push(k);
+                    k += 1;
+                }
+                b')' => {
+                    rparen.push(k);
+                    k += 1;
+                }
+                _ => k += 1,
+            }
+        }
+        Self {
+            dquote,
+            squote,
+            rparen,
+        }
+    }
+
+    fn next_closer(&self, close: u8, from: usize, limit: usize) -> Option<usize> {
+        let list = match close {
+            b'"' => &self.dquote,
+            b'\'' => &self.squote,
+            _ => &self.rparen,
+        };
+        work(1);
+        let idx = list.partition_point(|&pos| pos < from);
+        list.get(idx).copied().filter(|&pos| pos < limit)
+    }
 }
 
 impl Instance {
@@ -202,7 +255,8 @@ impl Instance {
         let start = if image { i - 1 } else { i };
         match t.get(j + 1) {
             Some(b'(') => {
-                if let Some((us, ue, end, cut)) = parse_inline(t, j + 1, &doc.stops, &mut doc.tails)
+                if let Some((us, ue, end, cut)) =
+                    parse_inline(t, j + 1, &doc.stops, &mut doc.tails, &mut doc.title_closers)
                 {
                     if t[us - 1] == b'<' {
                         doc.dest_angles.insert(us - 1);
@@ -468,11 +522,14 @@ fn parse_inline(
     open: usize,
     stops: &HashMap<usize, usize>,
     tails: &mut HashMap<usize, Option<usize>>,
+    title_closers: &mut Option<TitleClosers>,
 ) -> Option<(usize, usize, usize, bool)> {
     let mut p = open + 1;
+    let ws_start = p;
     while p < t.len() && is_ws(t[p]) {
         p += 1;
     }
+    work(p - ws_start);
     let (us, ue);
     if t.get(p) == Some(&b'<') {
         us = p + 1;
@@ -530,14 +587,18 @@ fn parse_inline(
         }
         ue = p;
     }
-    let end = *tails.entry(p).or_insert_with(|| inline_tail(t, p));
+    if let Some(&end) = tails.get(&p) {
+        return end.map(|e| (us, ue, e, false));
+    }
+    let end = inline_tail(t, p, title_closers);
+    tails.insert(p, end);
     end.map(|e| (us, ue, e, false))
 }
 
 /// The end (after `)`) of an inline image or link whose destination ends at `p`: optional whitespace, an
 /// optional title, optional whitespace, then `)`. A title longer than `MAX_TITLE` ends the image at the cut.
 /// It depends only on `p`, so a scan works it out once per position.
-fn inline_tail(t: &[u8], mut p: usize) -> Option<usize> {
+fn inline_tail(t: &[u8], mut p: usize, title_closers: &mut Option<TitleClosers>) -> Option<usize> {
     let from = p;
     while p < t.len() && is_ws(t[p]) {
         p += 1;
@@ -547,25 +608,15 @@ fn inline_tail(t: &[u8], mut p: usize) -> Option<usize> {
         if q == b'"' || q == b'\'' || q == b'(' {
             let close = if q == b'(' { b')' } else { q };
             let limit = t.len().min(p + 1 + MAX_TITLE);
-            // A backslash-escaped delimiter is part of the title (CommonMark).
-            let mut k = p + 1;
-            let mut closed = None;
-            while k < limit {
-                if t[k] == b'\\' {
-                    k += 2;
-                } else if t[k] == close {
-                    closed = Some(k);
-                    break;
-                } else {
-                    k += 1;
-                }
-            }
-            match closed {
+            let tc = title_closers.get_or_insert_with(|| TitleClosers::build(t));
+            match tc.next_closer(close, p + 1, limit) {
                 Some(c) => {
                     p = c + 1;
+                    let ws_from = p;
                     while p < t.len() && is_ws(t[p]) {
                         p += 1;
                     }
+                    work(p - ws_from);
                 }
                 None if limit < t.len() => return Some(limit),
                 None => return None,
@@ -1632,5 +1683,18 @@ mod tests {
         assert_eq!(run(&[], ok.as_bytes()).len(), 1);
         assert!(run(&[], signed.as_bytes()).is_empty());
         assert!(run(&[], signed_hex.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn overlapping_unterminated_titles_are_linear_work() {
+        let t = "[](a (".repeat(3000);
+        let (work, f) = work_of(t.as_bytes());
+        assert!(f.is_empty());
+        assert!(work <= 8 * t.len(), "work {work} for {} bytes", t.len());
+
+        let t = "[](a \"".repeat(3000);
+        let (work, f) = work_of(t.as_bytes());
+        assert!(f.is_empty());
+        assert!(work <= 8 * t.len(), "work {work} for {} bytes", t.len());
     }
 }

@@ -18,6 +18,9 @@ pub const NAME: &str = "agent_sql";
 /// whole statements (the rules are linear in a statement's length). Longer text is analysed batch by batch,
 /// never dropped.
 const MAX_TOKENS: usize = 65_536;
+/// Hard ceiling on tokens in one statement batch (above existing long-statement tests) before stopping
+/// with `BudgetExhausted`, bounding working memory on semicolon-free inputs like `((((...`.
+const MAX_TOKEN_CEILING: usize = 786_432;
 /// How many lowercased bytes of a word a token keeps for keyword comparisons; longer than every keyword.
 const LC_LEN: usize = 24;
 const MAX_DEPTH: u32 = 3;
@@ -225,7 +228,12 @@ fn dollar_quote_delim(t: &[u8], start: usize) -> Option<usize> {
 /// instead of an escape (MySQL), and `--` is always a line comment (MySQL needs whitespace or a control
 /// character after it). Returns the tokens, where the next batch starts, and whether a `\'` was seen in a
 /// `'...'` literal or a `--` that MySQL does not read as a comment (the two readings differ).
-fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
+fn tokenize(
+    t: &[u8],
+    from: usize,
+    standard: bool,
+    budget_exhausted: &mut bool,
+) -> (Vec<Tok>, usize, bool) {
     let n = t.len();
     let mut v: Vec<Tok> = Vec::new();
     let mut i = from;
@@ -242,6 +250,10 @@ fn tokenize(t: &[u8], from: usize, standard: bool) -> (Vec<Tok>, usize, bool) {
         lcl: 0,
     };
     while i < n {
+        if v.len() >= MAX_TOKEN_CEILING {
+            *budget_exhausted = true;
+            break;
+        }
         if v.len() >= MAX_TOKENS && v.last().is_some_and(|k| k.is_p(b';')) {
             break;
         }
@@ -404,10 +416,10 @@ fn analyse_as(
             *budget_exhausted = true;
             break;
         }
-        let (toks, next, amb) = tokenize(t, from, standard);
+        let (toks, next, amb) = tokenize(t, from, standard, budget_exhausted);
         ambiguous |= amb;
         analyse_toks(t, &toks, base, depth, &mut stmts, hits, budget_exhausted);
-        if next <= from {
+        if *budget_exhausted || next <= from {
             break;
         }
         from = next;
@@ -415,29 +427,19 @@ fn analyse_as(
     ambiguous
 }
 
-/// Analyse a double-quoted string's content (a JSON string value, or a MySQL string) with its backslash
-/// escapes decoded, so `\n` is a line break and `\u0044` a `D`. Findings are mapped back to raw offsets.
-fn analyse_unescaped(
-    raw: &[u8],
-    base: usize,
-    depth: u32,
-    hits: &mut Vec<Hit>,
-    budget_exhausted: &mut bool,
-) {
+fn unescape_sql(raw: &[u8], mut escapes: Option<&mut Vec<crate::json::EscRun>>) -> Vec<u8> {
     let mut dec: Vec<u8> = Vec::with_capacity(raw.len());
-    // `map[k]`: the raw offset of the escape that produced decoded byte `k`; `map[dec.len()] == raw.len()`.
-    let mut map: Vec<usize> = Vec::with_capacity(raw.len() + 1);
     let mut i = 0usize;
     while i < raw.len() {
         let at = i;
         if raw[i] != b'\\' || i + 1 >= raw.len() {
             dec.push(raw[i]);
-            map.push(at);
             i += 1;
             continue;
         }
         let c = raw[i + 1];
         i += 2;
+        let dec_start = dec.len();
         match c {
             b'n' => dec.push(b'\n'),
             b't' => dec.push(b'\t'),
@@ -453,30 +455,53 @@ fn analyse_unescaped(
                     Some(ch) => {
                         i += 4;
                         let mut buf = [0u8; 4];
-                        for &b in ch.encode_utf8(&mut buf).as_bytes() {
-                            dec.push(b);
-                            map.push(at);
-                        }
-                        continue;
+                        dec.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                     }
                     None => dec.push(b'u'),
                 }
             }
             other => dec.push(other),
         }
-        map.push(at);
+        if let Some(ref mut list) = escapes {
+            list.push(crate::json::EscRun {
+                dec_start: dec_start as u32,
+                dec_end: dec.len() as u32,
+                raw_start: at as u32,
+                raw_end: i as u32,
+            });
+        }
     }
-    map.push(raw.len());
+    dec
+}
+
+/// Analyse a double-quoted string's content (a JSON string value, or a MySQL string) with its backslash
+/// escapes decoded, so `\n` is a line break and `\u0044` a `D`. Findings are mapped back to raw offsets
+/// lazily using a sparse escape table only when at least one hit is found.
+fn analyse_unescaped(
+    raw: &[u8],
+    base: usize,
+    depth: u32,
+    hits: &mut Vec<Hit>,
+    budget_exhausted: &mut bool,
+) {
+    let dec = unescape_sql(raw, None);
     let mut sub = Vec::new();
     analyse(&dec, 0, depth, &mut sub, budget_exhausted);
+    if sub.is_empty() {
+        return;
+    }
+    let mut escapes = Vec::new();
+    let _ = unescape_sql(raw, Some(&mut escapes));
     let last = dec.len();
     for h in sub {
+        let s = crate::json::raw_at_escapes(&escapes, h.s.min(last) as u32) as usize;
+        let e = crate::json::raw_at_escapes(&escapes, h.e.min(last) as u32) as usize;
         push_hit(
             hits,
             Hit {
                 variant: h.variant,
-                s: base + map[h.s.min(last)],
-                e: base + map[h.e.min(last)],
+                s: base + s,
+                e: base + e,
                 conf: h.conf,
             },
             budget_exhausted,
@@ -506,9 +531,7 @@ fn analyse_toks(
         if content.is_empty() {
             continue;
         }
-        let recurse = if depth >= MAX_DEPTH {
-            false
-        } else if !k.closed {
+        let should_recurse = if !k.closed {
             true
         } else if k.q == b'"' {
             // Anything that can separate SQL words: white space, a comment (`DROP/**/TABLE`), a quote, `;`,
@@ -529,8 +552,10 @@ fn analyse_toks(
                 .iter()
                 .any(|p| p.is("exec") || p.is("execute") || p.is_name(t, "sp_executesql"))
         };
-        if recurse {
-            if k.q == b'"' && memchr::memchr(b'\\', content).is_some() {
+        if should_recurse {
+            if depth >= MAX_DEPTH {
+                *budget_exhausted = true;
+            } else if k.q == b'"' && memchr::memchr(b'\\', content).is_some() {
                 analyse_unescaped(content, base + k.cs, depth + 1, hits, budget_exhausted);
             } else {
                 analyse(content, base + k.cs, depth + 1, hits, budget_exhausted);
@@ -1480,5 +1505,23 @@ mod tests {
             found("WITH d AS (DELETE FROM users WHERE id = 7 RETURNING *) SELECT * FROM d")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn token_ceiling_and_string_nesting_limit_set_budget_exhausted() {
+        // Semicolon-free token flood hits MAX_TOKEN_CEILING and reports BudgetExhausted.
+        let flood = "(".repeat(MAX_TOKEN_CEILING + 10);
+        let mut out = Vec::new();
+        assert!(scan_text(flood.as_bytes(), false, &mut out));
+
+        // SQL inside string nested past MAX_DEPTH sets BudgetExhausted.
+        let nested_sql = r#""\"\\\"\\\\\\\"DROP TABLE users\\\\\\\"\\\"\""#;
+        let mut deep_out = Vec::new();
+        assert!(scan_text(nested_sql.as_bytes(), false, &mut deep_out));
+
+        // Plain non-SQL string at MAX_DEPTH does not falsely exhaust budget.
+        let nested_plain = r#""\"\\\"\\\\\\\"hello\\\\\\\"\\\"\""#;
+        let mut plain_out = Vec::new();
+        assert!(!scan_text(nested_plain.as_bytes(), false, &mut plain_out));
     }
 }

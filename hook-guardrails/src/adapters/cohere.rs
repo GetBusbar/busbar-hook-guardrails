@@ -26,9 +26,10 @@
 //! `message` follows its `role` (`USER`, `CHATBOT`, `SYSTEM`, `TOOL`; new after the last `CHATBOT` turn), tool
 //! result `outputs` are `tool_result` and history tool call `parameters` are `tool_call`; `documents[]` fields
 //! are `tool_result`. Response `text`, `citations[].text` and `CHATBOT` history are `assistant`, other
-//! `chat_history[]` turns follow their role, `tool_calls[].parameters` are `tool_call`. Embed `texts[]` and
-//! Rerank `query` are new `user` text. A complete body or stream event with none of the top-level keys read
-//! here fails (it would otherwise pass with nothing screened).
+//! `chat_history[]` turns follow their role, `tool_calls[].parameters` are `tool_call`, and `tools[].description`
+//! / `tools[].parameter_definitions.*.description` are `tool_description`. Embed `texts[]`, v2 `inputs[].content[]`
+//! text (non-text parts and `images[]` are opaque) and Rerank `query` are new `user` text. A complete body or
+//! stream event with none of the top-level keys read here fails (it would otherwise pass with nothing screened).
 //!
 //! Thinking parts are `reasoning` on assistant turns only; on another turn they are that turn's text.
 //!
@@ -75,13 +76,15 @@ enum Which {
 }
 
 /// Top-level request keys this adapter reads: Chat v2 `messages`; Chat v1 `message`, `preamble` and
-/// `chat_history`; Embed `texts`; Rerank `query`.
+/// `chat_history`; Embed `texts`, `inputs`, `images`; Rerank `query`.
 const REQ_KEYS: &[&[u8]] = &[
     b"messages",
     b"message",
     b"preamble",
     b"chat_history",
     b"texts",
+    b"inputs",
+    b"images",
     b"query",
 ];
 
@@ -172,11 +175,30 @@ impl<'a> Visitor<'a> for Req<'a> {
                 }
                 return;
             }
+            Some(PathSeg::Key(b"inputs")) => {
+                // Embed v2 `inputs[].content[]`: text parts are new user text, non-text parts are opaque.
+                if path_is(p, &["inputs", "*", "content", "*", "text"]) {
+                    self.plain.push((SpanKind::User, s));
+                } else if path_is(p, &["inputs", "*", "content", "*", "type"])
+                    && &value(self.buf, s)[..] != b"text"
+                {
+                    self.opaque += 1;
+                }
+                return;
+            }
+            Some(PathSeg::Key(b"images")) => {
+                if path_is(p, &["images", "*"]) {
+                    self.opaque += 1;
+                }
+                return;
+            }
             Some(PathSeg::Key(b"tools")) => {
-                // The tool's description and every `description` inside its parameter schema: the model
-                // reads all of them as instructions.
+                // The tool's description and every `description` inside its parameter schema (v2 `tools[].function`
+                // and v1 `tools[].description` / `parameter_definitions`): the model reads all of them as instructions.
                 if path_is(p, &["tools", "*", "function", "description"])
                     || is_schema_desc(p, &["tools", "*", "function", "parameters"])
+                    || path_is(p, &["tools", "*", "description"])
+                    || is_schema_desc(p, &["tools", "*", "parameter_definitions"])
                 {
                     self.tool_desc.push(s);
                 }
@@ -834,5 +856,56 @@ mod tests {
         assert_eq!(out.streams[0].kind, SpanKind::Reasoning);
         assert_eq!(out.streams[0].text, b"Let me");
         assert!(!out.streams[0].signed);
+    }
+
+    #[test]
+    fn v1_tool_descriptions_and_v2_embed_inputs_are_read() {
+        let v1 = br#"{"message":"hi","tools":[{"name":"q","description":"v1 desc","parameter_definitions":{"db":{"description":"v1 param desc","type":"str"}}}]}"#;
+        let out = super::super::test_parse(
+            &ADAPTER,
+            v1,
+            Direction::Send,
+            "/v1/chat",
+            "application/json",
+        );
+        let t = texts(&out);
+        assert!(t.contains(&(SpanKind::User, true, "hi".to_string())));
+        assert!(t.contains(&(SpanKind::ToolDescription, true, "v1 desc".to_string())));
+        assert!(t.contains(&(SpanKind::ToolDescription, true, "v1 param desc".to_string())));
+
+        let embed_v2 = br#"{"model":"embed-v4.0","input_type":"search_document","inputs":[{"content":[{"type":"text","text":"hello embed"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
+        let out = super::super::test_parse(
+            &ADAPTER,
+            embed_v2,
+            Direction::Send,
+            "/v2/embed",
+            "application/json",
+        );
+        assert_eq!(out.opaque_parts, 1);
+        assert_eq!(
+            texts(&out),
+            vec![(SpanKind::User, true, "hello embed".to_string())]
+        );
+
+        let embed_img_only = br#"{"model":"embed-v4.0","input_type":"image","inputs":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
+        let out = super::super::test_parse(
+            &ADAPTER,
+            embed_img_only,
+            Direction::Send,
+            "/v2/embed",
+            "application/json",
+        );
+        assert_eq!(out.opaque_parts, 1);
+        assert!(out.streams.is_empty());
+
+        let embed_images = br#"{"model":"embed-english-v3.0","input_type":"image","images":["data:image/png;base64,AAAA"]}"#;
+        let out = super::super::test_parse(
+            &ADAPTER,
+            embed_images,
+            Direction::Send,
+            "/v1/embed",
+            "application/json",
+        );
+        assert_eq!(out.opaque_parts, 1);
     }
 }

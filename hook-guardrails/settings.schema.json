@@ -32,7 +32,7 @@
     "signed_finding": {
       "type": "string",
       "enum": ["log", "block"],
-      "description": "A finding inside a signed span, which is never edited: count only (default) or refuse."
+      "description": "An enforcing finding inside a signed span, which is never edited: no special handling (`log`, default — a `block` action still blocks) or refuse as signed (`block`)."
     },
     "split_finding": {
       "type": "string",
@@ -60,7 +60,7 @@
     },
     "params": {
       "type": "object",
-      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Guardrails that take them report nothing until they are set."
+      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`); list-, schema-, or limit-driven guardrails stay inactive until they are set."
     }
   },
   "$defs": {
@@ -81,7 +81,7 @@
         "action": { "$ref": "#/$defs/action" },
         "action_by_kind": {
           "type": "object",
-          "description": "Per span kind actions; beat `action` inside the same layer.",
+          "description": "Per span kind actions; beat `action` on the same key (a more specific key setting either one still wins).",
           "propertyNames": {
             "enum": [
               "system",

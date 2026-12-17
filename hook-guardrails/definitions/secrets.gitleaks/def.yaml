@@ -23,9 +23,9 @@ mask:
   placeholder: '[SECRET]'
 guarantee: >
   Every Gitleaks v8.30.1 default rule except generic-api-key (secrets.entropy) and pkcs12-file (path only) runs
-  on decoded text with Gitleaks' keywords, entropy minimums and allowlists. Unbounded repeats are capped
-  (whitespace 64 characters, token bodies 4096, any-character runs 256, key bodies with a minimum of 64 or more
-  8192), so a value longer than its cap is not matched. Four rules that Gitleaks also limits by file path match
+  on decoded text with Gitleaks' keywords, entropy minimums and allowlists. Unbounded repeats are kept
+  unbounded (linear-time NFA), and large finite repeats `{n,m}` are collapsed to `{n,}` so NFA compilation
+  stays compact. Four rules that Gitleaks also limits by file path match
   anywhere and default to log. Rules whose secret is not one fixed capture group (curl-auth-header,
   atlassian-api-token, kubernetes-secret-yaml, jwt-base64, microsoft-teams-webhook) report and mask the whole
   match. Masked whole when the value fits the holdback (streamed) or the body (non-streamed). Secrets split

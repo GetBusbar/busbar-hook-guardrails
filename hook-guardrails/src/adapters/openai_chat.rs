@@ -511,6 +511,7 @@ const K_REASONING: u32 = 2;
 const K_TOOL: u32 = 3;
 const K_FUNCTION: u32 = 4;
 const K_AUDIO: u32 = 5;
+const SMALL_SET: usize = 64;
 
 /// One SSE event. A choice's strings are keyed when its object closes (or the event ends), so a `choices[].index`
 /// or `tool_calls[].index` member that follows `delta` still applies (JSON member order is not significant).
@@ -606,7 +607,11 @@ impl<'a> Visitor<'a> for Ev<'_> {
             self.finish = false;
             self.seen_delta_content = false;
             self.in_delta_content_arr = false;
-            self.seen_delta_part_text.clear();
+            if self.seen_delta_part_text.capacity() > SMALL_SET {
+                self.seen_delta_part_text = HashSet::new();
+            } else {
+                self.seen_delta_part_text.clear();
+            }
         }
         if is_obj && path_is(p, &["choices", "*", "delta", "tool_calls", "*"]) {
             self.tool = index_at(p, 4).unwrap_or(0);

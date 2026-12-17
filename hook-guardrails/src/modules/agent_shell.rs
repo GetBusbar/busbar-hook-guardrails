@@ -40,6 +40,8 @@ const MAX_FLAT_DEPTH: u8 = MAX_DEPTH + 4;
 /// A token batch ends at the first separator after this many tokens, never inside a pipeline, so every rule
 /// sees whole commands and whole pipelines. Longer text is analysed batch by batch, never dropped.
 const MAX_TOKENS: usize = 8192;
+/// Hard ceiling on tokens in one separator-free batch before stopping with `BudgetExhausted`.
+const MAX_TOKEN_CEILING: usize = 131_072;
 /// How far the direct search for a closing `)` reads (`scan_close`, for an opener the paren index did not
 /// record). A pair the index recorded is used at any distance.
 const MAX_SUB_SCAN: usize = 4096;
@@ -901,11 +903,20 @@ fn scan_word(src: &[u8], start: usize, closers: &mut Closers) -> (Word, usize) {
 /// Tokens from `from`, one batch: up to the first separator after `MAX_TOKENS` tokens. A batch is never cut
 /// inside a pipeline, so one very long command stays whole (the rules are linear in its length). Returns the
 /// tokens and where the next batch starts (`src.len()` when done).
-fn tokenize(src: &[u8], from: usize, closers: &mut Closers) -> (Vec<Tok>, usize) {
+fn tokenize(
+    src: &[u8],
+    from: usize,
+    closers: &mut Closers,
+    budget: &mut Budget,
+) -> (Vec<Tok>, usize) {
     let n = src.len();
     let mut toks = Vec::new();
     let mut i = from;
     while i < n {
+        if toks.len() >= MAX_TOKEN_CEILING {
+            budget.exhausted = true;
+            break;
+        }
         if toks.len() >= MAX_TOKENS && matches!(toks.last(), Some(Tok::Sep)) {
             break;
         }
@@ -1209,8 +1220,8 @@ fn is_sink(c: &Cmd) -> bool {
     is_interpreter(name) && c.words[i + 1..].iter().all(|w| w.text == "-")
 }
 
-fn contains_fetcher(src: &[u8], depth: u8) -> bool {
-    if depth > MAX_DEPTH + 1 {
+fn contains_fetcher(src: &[u8], depth: u8, budget: &mut Budget) -> bool {
+    if depth > MAX_DEPTH + 1 || budget.exhausted {
         return false;
     }
     let flat: Vec<u8>;
@@ -1220,30 +1231,50 @@ fn contains_fetcher(src: &[u8], depth: u8) -> bool {
     } else {
         src
     };
-    let mut closers = Closers::new();
+    let mut closers = Closers::with_budget(budget.close_scan);
     let mut pos = 0;
-    while pos < src.len() {
-        let (toks, next) = tokenize(src, pos, &mut closers);
+    let mut found_fetcher = false;
+    while pos < src.len() && !budget.exhausted {
+        let (toks, next) = tokenize(src, pos, &mut closers, budget);
+        if closers.budget_exhausted {
+            budget.exhausted = true;
+        }
         for pl in pipelines(toks) {
             for c in &pl {
                 if is_fetcher(c) {
-                    return true;
+                    found_fetcher = true;
+                    break;
                 }
                 for w in &c.words {
                     for &(s, e) in &w.subs {
-                        if s <= e && e <= src.len() && contains_fetcher(&src[s..e], depth + 1) {
-                            return true;
+                        if s <= e
+                            && e <= src.len()
+                            && contains_fetcher(&src[s..e], depth + 1, budget)
+                        {
+                            found_fetcher = true;
+                            break;
                         }
                     }
+                    if found_fetcher || budget.exhausted {
+                        break;
+                    }
+                }
+                if found_fetcher || budget.exhausted {
+                    break;
                 }
             }
+            if found_fetcher || budget.exhausted {
+                break;
+            }
         }
-        if next <= pos {
+        if found_fetcher || budget.exhausted || next <= pos {
             break;
         }
         pos = next;
     }
-    false
+    budget.close_scan = closers.scan_budget;
+    budget.exhausted |= closers.budget_exhausted;
+    found_fetcher
 }
 
 /// Past `MAX_DEPTH`, substitutions are not recursed into: their openers (`$(`, `<(`, `>(`, a backtick) become
@@ -1581,11 +1612,12 @@ fn analyze_string(
     );
 }
 
-fn fetcher_subs(src: &[u8], args: &[Word]) -> bool {
+fn fetcher_subs(src: &[u8], args: &[Word], budget: &mut Budget) -> bool {
     args.iter().any(|w| {
-        w.subs
-            .iter()
-            .any(|&(s, e)| s <= e && e <= src.len() && contains_fetcher(&src[s..e], 0))
+        !budget.exhausted
+            && w.subs
+                .iter()
+                .any(|&(s, e)| s <= e && e <= src.len() && contains_fetcher(&src[s..e], 0, budget))
     })
 }
 
@@ -1762,7 +1794,7 @@ fn check_cmd(
             }
         }
         n if SHELLS.contains(&n) => {
-            if fetcher_subs(src, args) {
+            if fetcher_subs(src, args, budget) {
                 emit(out, budget, a, REMOTE, s, e);
             }
             let script = args.iter().position(|w| {
@@ -1787,7 +1819,7 @@ fn check_cmd(
             }
         }
         "eval" => {
-            if fetcher_subs(src, args) {
+            if fetcher_subs(src, args, budget) {
                 emit(out, budget, a, REMOTE, s, e);
             }
             // A run of `eval eval ...` is one level, not one per word.
@@ -1796,7 +1828,7 @@ fn check_cmd(
             analyze_string(&joined.join(" "), a, (s, e), depth, out, budget);
         }
         "source" | "." => {
-            if fetcher_subs(src, args) {
+            if fetcher_subs(src, args, budget) {
                 emit(out, budget, a, REMOTE, s, e);
             }
         }
@@ -1853,10 +1885,9 @@ fn analyze(src: &[u8], a: Anchor, depth: u8, out: &mut Vec<ModFinding>, budget: 
     let mut closers = Closers::with_budget(budget.close_scan);
     let mut pos = 0;
     while pos < src.len() && !budget.exhausted {
-        let (toks, next) = tokenize(src, pos, &mut closers);
+        let (toks, next) = tokenize(src, pos, &mut closers, budget);
         if closers.budget_exhausted {
             budget.exhausted = true;
-            break;
         }
         for pl in pipelines(toks) {
             for c in &pl {
@@ -2484,5 +2515,12 @@ mod tests {
         long_num.push_str(r#",["rm","-rf","/"]]"#);
         let hits = found(&long_num);
         assert!(hits.iter().any(|(v, _)| v == DESTRUCTIVE), "{hits:?}");
+    }
+
+    #[test]
+    fn token_ceiling_without_separator_sets_budget_exhausted() {
+        let payload = "a ".repeat(MAX_TOKEN_CEILING + 10);
+        let mut out = Vec::new();
+        assert!(scan_text(payload.as_bytes(), false, &mut out));
     }
 }
