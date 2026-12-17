@@ -53,8 +53,10 @@ impl Adapter for Mcp {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         let send = cx.direction == Direction::Send;
-        if cx.is_sse(buf) {
+        if !send && cx.is_sse(buf) {
+            let mut saw_event = false;
             for ev in sse_events(buf, 0) {
+                saw_event = true;
                 // An event whose data is not JSON (the legacy SSE transport's `endpoint` URI) carries no message
                 // and is skipped. A JSON event that is malformed can't be screened, so the body fails; one cut
                 // off at the end of the window is read as far as it goes. Only the first `data:` line decides:
@@ -72,6 +74,14 @@ impl Adapter for Mcp {
                     continue;
                 }
                 parse_body(buf, ev.data_start, ev.data_end, send, ev.complete, out)?;
+            }
+            if !saw_event {
+                let trimmed = buf.trim_ascii();
+                if !trimmed.is_empty() && !trimmed.starts_with(b":") {
+                    return Err(ParseError::Malformed(
+                        "mcp sse: non-empty body produced no events",
+                    ));
+                }
             }
             return Ok(());
         }
