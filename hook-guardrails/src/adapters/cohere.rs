@@ -528,8 +528,9 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         out.has_logprobs |= v.has_logprobs;
         let ty: &[u8] = v.ty.as_deref().or(ev.event).unwrap_or(&b""[..]);
         let idx = v.index;
+        let at = ev.data_start;
         if matches!(ty, b"content-start" | b"tool-call-start") {
-            joiner.close(out, PLAN_KEY);
+            joiner.close(out, PLAN_KEY, at);
         }
         for &(d, s) in &v.found {
             let (k, kind) = match d {
@@ -548,13 +549,13 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             }
         }
         match ty {
-            b"content-end" => joiner.close_families(out, &[F_TEXT, F_THINKING], idx, 0),
-            b"tool-call-end" => joiner.close(out, key(F_TOOL_ARGS, idx, 0)),
+            b"content-end" => joiner.close_families(out, &[F_TEXT, F_THINKING], idx, 0, at),
+            b"tool-call-end" => joiner.close(out, key(F_TOOL_ARGS, idx, 0), at),
             // Only joined streams are ever open (citations are whole), and each is in `opened`.
             b"message-end" => {
                 for i in opened.drain(..) {
                     work(1);
-                    out.streams[i].open = false;
+                    out.streams[i].close_at(at);
                 }
             }
             _ => {}

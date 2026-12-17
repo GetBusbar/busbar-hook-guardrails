@@ -16,6 +16,15 @@ fn engine() -> &'static Guardrails {
         let rules: Vec<String> = cat
             .definitions
             .iter()
+            .filter(|d| {
+                !matches!(
+                    d.id.as_str(),
+                    "leak.canary"
+                        | "content.custom-regex"
+                        | "content.size"
+                        | "content.tool-args-schema"
+                )
+            })
             .map(|d| format!("\"{}\": {{\"mode\": \"enforce\"}}", d.id))
             .collect();
         Guardrails::open(format!("{{\"rules\": {{{}}}}}", rules.join(",")).as_bytes())
@@ -25,17 +34,18 @@ fn engine() -> &'static Guardrails {
 
 fuzz_target!(|data: &[u8]| {
     let mut s = Scratch::default();
+    let g = engine();
     for (fmt, ct) in [
         ("openai_chat", "application/json"),
         ("openai_chat", "text/event-stream"),
         ("anthropic_messages", "application/json"),
         ("mcp", "application/json"),
     ] {
-        let input = Input {
+        let gate_input = Input {
             bytes: data,
             direction: Direction::Output,
             role: Role::Gate,
-            grant: Grant::Rw,
+            grant: Grant::Ro,
             wire_format: fmt,
             content_type: ct,
             path: "/v1/chat/completions",
@@ -45,16 +55,22 @@ fuzz_target!(|data: &[u8]| {
             is_final: true,
             deadline: None,
         };
-        if let Decision::Rewrite(x) = engine().screen(&input, &mut s).decision {
-            if ct == "application/json" && serde_json_valid(data) {
-                assert!(serde_json_valid(&x), "a rewrite broke valid JSON");
-            }
-        }
+        let d1 = g.screen(&gate_input, &mut s).decision;
+        let d2 = g.screen(&gate_input, &mut s).decision;
+        assert_eq!(d1, d2, "gate decision must be deterministic");
+        assert!(
+            !matches!(d1, Decision::Rewrite(_)),
+            "1.6.0 never emits Decision::Rewrite"
+        );
+
+        let tap_input = Input {
+            role: Role::Tap,
+            ..gate_input
+        };
+        assert_eq!(
+            g.screen(&tap_input, &mut s).decision,
+            Decision::Abstain,
+            "tap must always abstain"
+        );
     }
 });
-
-/// Strict RFC 8259 JSON (serde_json), so the oracle is independent of the crate's own lenient walker: it also
-/// rejects invalid UTF-8, raw control characters in strings and malformed escapes.
-fn serde_json_valid(b: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(b).is_ok()
-}

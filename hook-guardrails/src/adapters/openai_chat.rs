@@ -493,6 +493,8 @@ struct Ev<'j> {
     /// Tool-call streams opened in this parse, by choice, closed when their choice finishes. A map, not a
     /// list: the number of distinct tool indexes is the wire's to choose.
     tools: &'j mut HashMap<u32, HashSet<u128>>,
+    /// Wire offset where this SSE event starts in `buf`.
+    ev_at: usize,
     choice: u32,
     tool: u32,
     finish: bool,
@@ -550,10 +552,11 @@ impl Ev<'_> {
                 &[K_CONTENT, K_REFUSAL, K_REASONING, K_FUNCTION, K_AUDIO],
                 c,
                 0,
+                self.ev_at,
             );
             if let Some(keys) = self.tools.remove(&c) {
                 for k in keys {
-                    self.joiner.close(self.out, k);
+                    self.joiner.close(self.out, k, self.ev_at);
                 }
             }
         }
@@ -691,6 +694,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             out: &mut *out,
             buf,
             tools: &mut tools,
+            ev_at: ev.data_start,
             choice: 0,
             tool: 0,
             finish: false,

@@ -35,13 +35,23 @@ fn catalogue_loads() {
 fn every_definition_compiles_alone_in_both_directions() {
     let cat = registry::catalogue().expect("catalogue");
     for d in &cat.definitions {
-        // Guardrails that need operator params (canaries, patterns, lists) open with their fixtures' first params.
+        // Guardrails that need operator params (canaries, patterns, lists) open with their fixtures' first params,
+        // or a minimal valid sample for whole-call modules whose fixtures live in unit tests.
         let params = std::fs::read_to_string(defs_dir().join(&d.id).join("fixtures.yaml"))
             .ok()
             .and_then(|y| serde_saphyr::from_str::<testkit::Fixtures>(&y).ok())
             .and_then(|f| f.cases.into_iter().find_map(|c| c.params))
             .map(|p| format!(r#", "params": {{"{}": {}}}"#, d.id, p))
-            .unwrap_or_default();
+            .unwrap_or_else(|| match d.id.as_str() {
+                "content.size" => {
+                    r#", "params": {"content.size": {"max_body_bytes": 1024}}"#.to_owned()
+                }
+                "content.tool-args-schema" => {
+                    r#", "params": {"content.tool-args-schema": {"tools": {"ping": {"type": "object"}}}}"#
+                        .to_owned()
+                }
+                _ => String::new(),
+            });
         let settings = format!(
             r#"{{"rules": {{"{}": {{"mode": "enforce"}}}}{params}}}"#,
             d.id

@@ -72,6 +72,8 @@ pub struct Parsed {
     pub degraded: bool,
     /// A JSON document, event payload, or array stream was cut off before completion.
     pub truncated: bool,
+    /// A declared `text/*` base64 part failed to decode (malformed content, fails closed at a gate).
+    pub malformed_text: bool,
 }
 
 /// Why a parse failed.
@@ -89,46 +91,83 @@ pub trait Adapter: Sync {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError>;
 }
 
+/// Normalize a wire format or content-type fallback value: drop `;params` and trim ASCII whitespace.
+#[inline]
+fn normalize_format_token(raw: &str) -> &str {
+    raw.split(';').next().unwrap_or("").trim()
+}
+
+fn is_openai_chat_alias(fmt: &str) -> bool {
+    fmt.eq_ignore_ascii_case("openai")
+        || fmt.eq_ignore_ascii_case("openai-chat")
+        || fmt.eq_ignore_ascii_case("openai_chat")
+        || fmt.eq_ignore_ascii_case("openai.chat")
+        || fmt.eq_ignore_ascii_case("openai_compatible")
+        || fmt.eq_ignore_ascii_case("openai-compatible")
+}
+
 /// The adapter for a wire format (`S_WIRE_FORMAT`).
 pub fn for_format(wire_format: &str) -> Option<&'static dyn Adapter> {
-    Some(match wire_format {
-        "openai" | "openai-chat" | "openai_chat" | "openai.chat" | "openai_compatible"
-        | "openai-compatible" => &openai_chat::ADAPTER,
-        "anthropic_messages" | "anthropic-messages" | "anthropic" | "anthropic.messages" => {
-            &anthropic::ADAPTER
-        }
-        "responses" | "openai-responses" | "openai_responses" | "openai.responses" => {
-            &openai_responses::ADAPTER
-        }
-        "gemini" | "google_gemini" | "google-gemini" | "vertex_gemini" | "vertex-gemini" => {
-            &gemini::ADAPTER
-        }
-        "bedrock_converse" | "bedrock-converse" | "bedrock" | "bedrock_invoke"
-        | "bedrock-invoke" => &bedrock::ADAPTER,
-        "cohere" | "cohere_chat" | "cohere-chat" => &cohere::ADAPTER,
-        "mcp" => &mcp::ADAPTER,
-        "a2a" => &a2a::ADAPTER,
-        "text" | "text/plain" => &text::ADAPTER,
-        _ => return None,
-    })
+    let fmt = normalize_format_token(wire_format);
+    if is_openai_chat_alias(fmt) {
+        return Some(&openai_chat::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("anthropic_messages")
+        || fmt.eq_ignore_ascii_case("anthropic-messages")
+        || fmt.eq_ignore_ascii_case("anthropic")
+        || fmt.eq_ignore_ascii_case("anthropic.messages")
+    {
+        return Some(&anthropic::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("responses")
+        || fmt.eq_ignore_ascii_case("openai-responses")
+        || fmt.eq_ignore_ascii_case("openai_responses")
+        || fmt.eq_ignore_ascii_case("openai.responses")
+    {
+        return Some(&openai_responses::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("gemini")
+        || fmt.eq_ignore_ascii_case("google_gemini")
+        || fmt.eq_ignore_ascii_case("google-gemini")
+        || fmt.eq_ignore_ascii_case("vertex_gemini")
+        || fmt.eq_ignore_ascii_case("vertex-gemini")
+    {
+        return Some(&gemini::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("bedrock_converse")
+        || fmt.eq_ignore_ascii_case("bedrock-converse")
+        || fmt.eq_ignore_ascii_case("bedrock")
+        || fmt.eq_ignore_ascii_case("bedrock_invoke")
+        || fmt.eq_ignore_ascii_case("bedrock-invoke")
+    {
+        return Some(&bedrock::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("cohere")
+        || fmt.eq_ignore_ascii_case("cohere_chat")
+        || fmt.eq_ignore_ascii_case("cohere-chat")
+    {
+        return Some(&cohere::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("mcp") {
+        return Some(&mcp::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("a2a") {
+        return Some(&a2a::ADAPTER);
+    }
+    if fmt.eq_ignore_ascii_case("text") || fmt.eq_ignore_ascii_case("text/plain") {
+        return Some(&text::ADAPTER);
+    }
+    None
 }
 
 /// The adapter for a wire format (`S_WIRE_FORMAT`) with request path disambiguation (e.g. OpenAI
 /// chat/compatible aliases on `/v1/responses` route to the Responses adapter).
 pub(crate) fn for_format_with_path(wire_format: &str, path: &str) -> Option<&'static dyn Adapter> {
-    if matches!(
-        wire_format,
-        "openai"
-            | "openai-chat"
-            | "openai_chat"
-            | "openai.chat"
-            | "openai_compatible"
-            | "openai-compatible"
-    ) && (path.ends_with("/responses") || path.contains("/responses/"))
-    {
+    let fmt = normalize_format_token(wire_format);
+    if is_openai_chat_alias(fmt) && (path.ends_with("/responses") || path.contains("/responses/")) {
         return Some(&openai_responses::ADAPTER);
     }
-    for_format(wire_format)
+    for_format(fmt)
 }
 
 /// Joins pieces that belong to one logical stream (deltas of one choice, one block) across events.
@@ -153,10 +192,10 @@ impl Joiner {
         })
     }
 
-    /// Mark `key`'s stream closed.
-    pub fn close(&mut self, out: &mut Parsed, key: u128) {
+    /// Mark `key`'s stream closed at wire offset `at`.
+    pub fn close(&mut self, out: &mut Parsed, key: u128, at: usize) {
         if let Some(&i) = self.by_key.get(&key) {
-            out.streams[i].open = false;
+            out.streams[i].close_at(at);
         }
     }
 
@@ -175,14 +214,21 @@ impl Joiner {
         let st = &mut out.streams[i];
         let was_open = st.open;
         push_json(st, buf, s);
-        st.open = true;
+        st.set_open(true, s.raw_start);
         (i, was_open)
     }
 
-    /// Close every family stream for `(b, c)`.
-    pub(crate) fn close_families(&mut self, out: &mut Parsed, families: &[u32], b: u32, c: u32) {
+    /// Close every family stream for `(b, c)` at wire offset `at`.
+    pub(crate) fn close_families(
+        &mut self,
+        out: &mut Parsed,
+        families: &[u32],
+        b: u32,
+        c: u32,
+        at: usize,
+    ) {
         for &f in families {
-            self.close(out, key(f, b, c));
+            self.close(out, key(f, b, c), at);
         }
     }
 }
@@ -197,9 +243,21 @@ pub fn push_json(stream: &mut Stream, buf: &[u8], s: JStr) {
     }
 }
 
+/// Decode base64 leniently across standard and URL-safe alphabets, with or without `=` padding
+/// (matching proto3 JSON and common API encoders).
+fn decode_base64_lenient(b64: &[u8]) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    STANDARD
+        .decode(b64)
+        .or_else(|_| STANDARD_NO_PAD.decode(b64))
+        .or_else(|_| URL_SAFE.decode(b64))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(b64))
+        .ok()
+}
+
 /// Append a base64 JSON string (a `text/*` document part) to a stream, decoded.
 pub fn push_base64(stream: &mut Stream, buf: &[u8], s: JStr) -> bool {
-    use base64::Engine;
     if !s.complete {
         return false;
     }
@@ -213,12 +271,12 @@ pub fn push_base64(stream: &mut Stream, buf: &[u8], s: JStr) -> bool {
     } else {
         raw
     };
-    match base64::engine::general_purpose::STANDARD.decode(b64) {
-        Ok(text) => {
+    match decode_base64_lenient(b64) {
+        Some(text) => {
             stream.push(s.raw_start, raw.len(), Enc::Base64, &text, None);
             true
         }
-        Err(_) => false,
+        None => false,
     }
 }
 
@@ -233,8 +291,9 @@ pub fn push_single(out: &mut Parsed, buf: &[u8], s: JStr, kind: SpanKind, new: b
     out.streams.push(st);
 }
 
-/// Decode a base64 JSON string as a single stream, or count it opaque on failure.
-/// When `skip_empty` is true, an empty decoded payload is dropped (not counted opaque).
+/// Decode a base64 JSON string for a declared `text/*` part as a single stream.
+/// When `skip_empty` is true, an empty decoded payload is dropped. Complete payloads that fail
+/// base64 decoding mark `out.malformed_text` so gates fail closed rather than treating them opaque.
 pub(crate) fn push_base64_single(
     out: &mut Parsed,
     buf: &[u8],
@@ -249,6 +308,8 @@ pub(crate) fn push_base64_single(
         if !skip_empty || !st.text.is_empty() {
             out.streams.push(st);
         }
+    } else if s.complete {
+        out.malformed_text = true;
     } else {
         out.opaque_parts += 1;
     }

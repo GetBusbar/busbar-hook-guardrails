@@ -212,6 +212,15 @@ impl CorpusScanner {
         let rules = cat
             .definitions
             .iter()
+            .filter(|d| {
+                !matches!(
+                    d.id.as_str(),
+                    "leak.canary"
+                        | "content.custom-regex"
+                        | "content.size"
+                        | "content.tool-args-schema"
+                )
+            })
             .map(|d| (d.id.clone(), RuleSettings::default()))
             .collect();
         let settings = Settings {

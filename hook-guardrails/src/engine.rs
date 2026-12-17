@@ -196,6 +196,10 @@ impl Guardrails {
             (Role::Tap, _) => Decision::Abstain,
             (Role::Gate, d) => d,
         };
+        if scratch.findings.capacity() > 4096 {
+            scratch.findings.clear();
+            scratch.findings.shrink_to(1024);
+        }
         Verdict { decision, counts }
     }
 
@@ -287,39 +291,53 @@ impl Guardrails {
         // When `tail_at_start` is true, `prior_tail + bytes` begins at byte 0 of the document and can be
         // parsed structurally; only a mid-document continuation (`!tail_at_start`) degrades to raw text.
         let continued_doc = doc_with_tail && !input.tail_at_start;
+        let mut sse_tap_retried_from_zero = false;
         // Parse buffer: PRIOR_TAIL is prepended as read-only context: for SSE and JSON-array streams from the start
         // of the event (element) this window continues, for an AWS event stream and a document the whole tail.
-        let (buf, prefix_len): (&[u8], usize) = if framing.resyncs() && !input.prior_tail.is_empty()
-        {
-            let r = match framing.resync_point(input.prior_tail, input.tail_at_start) {
-                Some(r) => r,
-                None => {
-                    // The start of the event (element) this window continues is no longer in PRIOR_TAIL, so
-                    // the window's leading fragment can't be followed structurally (GUARDRAILS §11a O22).
-                    count(counts, Metric::Unscreened(Unscreened::ShortTail), None);
-                    if gate {
-                        return Decision::Fail(FailReason::Malformed);
+        let (mut buf, mut prefix_len): (&[u8], usize) =
+            if framing.resyncs() && !input.prior_tail.is_empty() {
+                let mut r = match framing.resync_point(input.prior_tail, input.tail_at_start) {
+                    Some(r) => r,
+                    None => {
+                        // The start of the event (element) this window continues is no longer in PRIOR_TAIL, so
+                        // the window's leading fragment can't be followed structurally (GUARDRAILS §11a O22).
+                        count(counts, Metric::Unscreened(Unscreened::ShortTail), None);
+                        if gate {
+                            return Decision::Fail(FailReason::Malformed);
+                        }
+                        input.prior_tail.len()
                     }
-                    input.prior_tail.len()
+                };
+                // On a tap with `tail_at_start == false` (the shipped door), a single complete SSE event in
+                // PRIOR_TAIL has its only blank line at the end (`r == prior_tail.len()`), which would drop the
+                // whole deferred event. When the tail starts with an SSE field line, try prepending it whole first
+                // and fall back to the window alone if the leading line turns out to be a mid-event fragment.
+                if !gate
+                    && framing == Framing::Sse
+                    && !input.tail_at_start
+                    && r == input.prior_tail.len()
+                    && looks_like_sse_start(input.prior_tail)
+                {
+                    r = 0;
+                    sse_tap_retried_from_zero = true;
                 }
+                let pre = &input.prior_tail[r..];
+                scratch.buf.clear();
+                scratch.buf.extend_from_slice(pre);
+                scratch.buf.extend_from_slice(input.bytes);
+                (&scratch.buf, pre.len())
+            } else if doc_with_tail {
+                // A document's tail is prepended as read-only context: when `tail_at_start` is true the adapter
+                // reparses the document structurally from byte 0; otherwise it is scanned as raw text so a value
+                // split across the window boundary is seen whole through PRIOR_TAIL (GUARDRAILS §2, §5).
+                scratch.buf.clear();
+                scratch.buf.extend_from_slice(input.prior_tail);
+                scratch.buf.extend_from_slice(input.bytes);
+                (&scratch.buf, input.prior_tail.len())
+            } else {
+                (input.bytes, 0)
             };
-            let pre = &input.prior_tail[r..];
-            scratch.buf.clear();
-            scratch.buf.extend_from_slice(pre);
-            scratch.buf.extend_from_slice(input.bytes);
-            (&scratch.buf, pre.len())
-        } else if doc_with_tail {
-            // A document's tail is prepended as read-only context: when `tail_at_start` is true the adapter
-            // reparses the document structurally from byte 0; otherwise it is scanned as raw text so a value
-            // split across the window boundary is seen whole through PRIOR_TAIL (GUARDRAILS §2, §5).
-            scratch.buf.clear();
-            scratch.buf.extend_from_slice(input.prior_tail);
-            scratch.buf.extend_from_slice(input.bytes);
-            (&scratch.buf, input.prior_tail.len())
-        } else {
-            (input.bytes, 0)
-        };
-        let cx = Cx {
+        let mut cx = Cx {
             prefix_len,
             ..probe
         };
@@ -341,32 +359,33 @@ impl Guardrails {
                     return Decision::Fail(FailReason::Malformed);
                 }
             }
-        } else if adapter.parse(buf, &cx, &mut parsed).is_err()
-            || (input.is_final && parsed.truncated)
-        {
-            count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
-            return if gate {
-                Decision::Fail(FailReason::Malformed)
-            } else {
-                Decision::Abstain
-            };
+        } else {
+            let mut parse_err = adapter.parse(buf, &cx, &mut parsed).is_err()
+                || parsed.malformed_text
+                || (input.is_final && parsed.truncated);
+            if parse_err && sse_tap_retried_from_zero {
+                parsed = Parsed::default();
+                buf = input.bytes;
+                prefix_len = 0;
+                cx.prefix_len = 0;
+                parse_err = adapter.parse(buf, &cx, &mut parsed).is_err()
+                    || parsed.malformed_text
+                    || (input.is_final && parsed.truncated);
+            }
+            if parse_err {
+                count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
+                return if gate {
+                    Decision::Fail(FailReason::Malformed)
+                } else {
+                    Decision::Abstain
+                };
+            }
         }
 
         if refuse_logprobs
             && ((dir == Direction::Send && parsed.wants_logprobs)
                 || (dir == Direction::Output
                     && (parsed.has_logprobs || parsed.streams.iter().any(|st| st.tap_only))))
-        {
-            return Decision::Reject(RejectReason::Logprobs);
-        }
-        // Logprob token strings repeat the reply token by token. They are screened one token at a time (or, for
-        // Gemini and Cohere, not at all) and never edited, so a value a guardrail masks or strips in the reply
-        // would still go out, joinable, in them (GUARDRAILS §11a O18). An output gate where any variant masks
-        // or strips refuses a response carrying logprobs before scanning.
-        if gate
-            && dir == Direction::Output
-            && (parsed.has_logprobs || parsed.streams.iter().any(|st| st.tap_only))
-            && masks_or_strips(c)
         {
             return Decision::Reject(RejectReason::Logprobs);
         }
@@ -761,16 +780,13 @@ struct Group {
     members: Vec<Finding>,
 }
 
-/// Whether any enforce-mode variant masks or strips for some kind.
-fn masks_or_strips(c: &Compiled) -> bool {
-    for v in &c.variants {
-        for &(mode, act) in &v.resolved.per_kind {
-            if mode == Mode::Enforce && matches!(act, Action::Mask | Action::Strip) {
-                return true;
-            }
-        }
-    }
-    false
+/// Whether `tail` starts with a plausible SSE field line (`data:`, `event:`, `id:`, `retry:`, or `:`).
+fn looks_like_sse_start(tail: &[u8]) -> bool {
+    tail.starts_with(b"data:")
+        || tail.starts_with(b"event:")
+        || tail.starts_with(b"id:")
+        || tail.starts_with(b"retry:")
+        || tail.starts_with(b":")
 }
 
 fn degraded_blocks_enforcing(c: &Compiled, dir: Direction, fallback_kind: SpanKind) -> bool {

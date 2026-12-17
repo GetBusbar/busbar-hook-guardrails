@@ -601,7 +601,7 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             }
         }
         if v.is_stop() {
-            joiner.close_families(out, &F_ALL, idx, 0);
+            joiner.close_families(out, &F_ALL, idx, 0, ev.data_start);
         }
     }
     Ok(())

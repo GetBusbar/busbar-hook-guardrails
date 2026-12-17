@@ -144,7 +144,7 @@ impl Norm {
 
     /// Map normalised range `start..end` to decoded coordinates, expanding `end` past any remaining bytes of the
     /// same source character expansion (so `1` of `⑩` -> `10` covers the whole `⑩`).
-    fn to_decoded(&self, start: usize, end: usize) -> (usize, usize) {
+    pub(crate) fn to_decoded(&self, start: usize, end: usize) -> (usize, usize) {
         let dec_start = self.back_at(start);
         if end <= start {
             return (dec_start, dec_start);
@@ -389,6 +389,151 @@ fn build_norm(text: &[u8]) -> Norm {
         runs,
         src_len: src as u32,
     }
+}
+
+fn hex_val(b: u8) -> Option<u16> {
+    match b {
+        b'0'..=b'9' => Some(u16::from(b - b'0')),
+        b'a'..=b'f' => Some(u16::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u16::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+fn hex4(b: &[u8]) -> Option<u16> {
+    if b.len() < 4 {
+        return None;
+    }
+    Some((hex_val(b[0])? << 12) | (hex_val(b[1])? << 8) | (hex_val(b[2])? << 4) | hex_val(b[3])?)
+}
+
+/// Unescape inner JSON string escapes (`\uXXXX` including UTF-16 surrogates, `\/`, `\"`, `\\`, `\b\f\n\r\t`)
+/// in a tool-call JSON document, then normalise (NFKC / default-ignorables / digit folding) with a composed
+/// offset map back to `text`. Returns `None` when `text` holds no valid JSON escape sequence.
+pub(crate) fn build_tool_unescaped_norm(text: &[u8]) -> Option<Norm> {
+    let first_bs = memchr::memchr(b'\\', text)?;
+    let mut out = Vec::with_capacity(text.len());
+    let mut runs: Vec<NormRun> = Vec::with_capacity(16);
+    let mut saw_escape = false;
+    let mut buf = [0u8; 4];
+
+    if first_bs > 0 {
+        out.extend_from_slice(&text[..first_bs]);
+        push_identity(&mut runs, 0, 0, first_bs as u32);
+    }
+    let mut i = first_bs;
+    while i < text.len() {
+        if text[i] != b'\\' || i + 1 >= text.len() {
+            let start = i;
+            i += 1;
+            if let Some(off) = memchr::memchr(b'\\', &text[i..]) {
+                i += off;
+            } else {
+                i = text.len();
+            }
+            let len = i - start;
+            let norm_start = out.len() as u32;
+            out.extend_from_slice(&text[start..i]);
+            push_identity(&mut runs, norm_start, start as u32, len as u32);
+            continue;
+        }
+        let esc_start = i;
+        let (decoded, consumed): (&[u8], usize) = match text[i + 1] {
+            b'"' => (b"\"", 2),
+            b'\\' => (b"\\", 2),
+            b'/' => (b"/", 2),
+            b'b' => (b"\x08", 2),
+            b'f' => (b"\x0c", 2),
+            b'n' => (b"\n", 2),
+            b'r' => (b"\r", 2),
+            b't' => (b"\t", 2),
+            b'u' => {
+                if let Some(u) = hex4(text.get(i + 2..).unwrap_or_default()) {
+                    let (ch, len) = if (0xD800..=0xDBFF).contains(&u) {
+                        if text.get(i + 6..i + 8) == Some(b"\\u") {
+                            if let Some(lo) = hex4(text.get(i + 8..).unwrap_or_default()) {
+                                if (0xDC00..=0xDFFF).contains(&lo) {
+                                    let cp = 0x10000
+                                        + ((u32::from(u) - 0xD800) << 10)
+                                        + (u32::from(lo) - 0xDC00);
+                                    (
+                                        char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER),
+                                        12,
+                                    )
+                                } else {
+                                    (char::REPLACEMENT_CHARACTER, 6)
+                                }
+                            } else {
+                                (char::REPLACEMENT_CHARACTER, 6)
+                            }
+                        } else {
+                            (char::REPLACEMENT_CHARACTER, 6)
+                        }
+                    } else {
+                        (
+                            char::from_u32(u32::from(u)).unwrap_or(char::REPLACEMENT_CHARACTER),
+                            6,
+                        )
+                    };
+                    (ch.encode_utf8(&mut buf).as_bytes(), len)
+                } else {
+                    let norm_start = out.len() as u32;
+                    out.push(b'\\');
+                    push_identity(&mut runs, norm_start, esc_start as u32, 1);
+                    i += 1;
+                    continue;
+                }
+            }
+            _ => {
+                let norm_start = out.len() as u32;
+                out.push(b'\\');
+                push_identity(&mut runs, norm_start, esc_start as u32, 1);
+                i += 1;
+                continue;
+            }
+        };
+        saw_escape = true;
+        let norm_start = out.len() as u32;
+        out.extend_from_slice(decoded);
+        runs.push(NormRun {
+            norm_start,
+            src_start: esc_start as u32,
+            norm_len: decoded.len() as u32,
+            src_len: consumed as u32,
+            identity: false,
+        });
+        i += consumed;
+    }
+
+    if !saw_escape {
+        return None;
+    }
+    let unescaped = Norm {
+        text: out,
+        runs,
+        src_len: text.len() as u32,
+    };
+    if unescaped.text.is_ascii() {
+        return Some(unescaped);
+    }
+    let second = build_norm(&unescaped.text);
+    let mut composed = Vec::with_capacity(second.runs.len());
+    for r in &second.runs {
+        let (ds, de) =
+            unescaped.to_decoded(r.src_start as usize, (r.src_start + r.src_len) as usize);
+        composed.push(NormRun {
+            norm_start: r.norm_start,
+            src_start: ds as u32,
+            norm_len: r.norm_len,
+            src_len: (de - ds) as u32,
+            identity: false,
+        });
+    }
+    Some(Norm {
+        text: second.text,
+        runs: composed,
+        src_len: text.len() as u32,
+    })
 }
 
 #[cfg(test)]

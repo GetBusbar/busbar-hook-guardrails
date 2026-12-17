@@ -672,18 +672,18 @@ impl Opened {
     }
 
     /// Close every delta stream of output item `oi` (`response.output_item.done`).
-    fn close_item(&mut self, out: &mut Parsed, oi: u32) {
+    fn close_item(&mut self, out: &mut Parsed, oi: u32, at: usize) {
         for i in self.by_item.remove(&oi).unwrap_or_default() {
             work(1);
-            out.streams[i].open = false;
+            out.streams[i].close_at(at);
         }
     }
 
     /// Close every delta stream (`response.completed`). Only delta streams are ever open.
-    fn close_all(&mut self, out: &mut Parsed) {
+    fn close_all(&mut self, out: &mut Parsed, at: usize) {
         for i in self.all.drain(..) {
             work(1);
-            out.streams[i].open = false;
+            out.streams[i].close_at(at);
         }
     }
 }
@@ -807,32 +807,33 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         }
 
         // Close finished delta streams.
+        let at = ev.data_start;
         match ty {
-            b"response.output_text.done" => joiner.close(out, key(K_TEXT, oi, ci)),
-            b"response.refusal.done" => joiner.close(out, key(K_REFUSAL, oi, ci)),
+            b"response.output_text.done" => joiner.close(out, key(K_TEXT, oi, ci), at),
+            b"response.refusal.done" => joiner.close(out, key(K_REFUSAL, oi, ci), at),
             b"response.content_part.done" => {
-                joiner.close_families(out, &[K_TEXT, K_REFUSAL], oi, ci)
+                joiner.close_families(out, &[K_TEXT, K_REFUSAL], oi, ci, at)
             }
             b"response.function_call_arguments.done"
             | b"response.custom_tool_call_input.done"
             | b"response.mcp_call_arguments.done"
             | b"response.code_interpreter_call_code.done"
             | b"response.apply_patch_call_operation_diff.done" => {
-                joiner.close(out, key(K_ARGS, oi, 0))
+                joiner.close(out, key(K_ARGS, oi, 0), at)
             }
-            b"response.shell_call_command.done" => joiner.close(out, key(K_COMMAND, oi, cmd)),
+            b"response.shell_call_command.done" => joiner.close(out, key(K_COMMAND, oi, cmd), at),
             b"response.shell_call_output_content.done" => {
-                joiner.close_families(out, &[K_STDOUT, K_STDERR], oi, cmd)
+                joiner.close_families(out, &[K_STDOUT, K_STDERR], oi, cmd, at)
             }
-            b"response.audio.transcript.done" => joiner.close(out, key(K_TRANSCRIPT, 0, 0)),
+            b"response.audio.transcript.done" => joiner.close(out, key(K_TRANSCRIPT, 0, 0), at),
             b"response.reasoning_summary_text.done" | b"response.reasoning_summary_part.done" => {
-                joiner.close(out, key(K_SUMMARY, oi, si))
+                joiner.close(out, key(K_SUMMARY, oi, si), at)
             }
-            b"response.reasoning_text.done" => joiner.close(out, key(K_REASONING, oi, ci)),
+            b"response.reasoning_text.done" => joiner.close(out, key(K_REASONING, oi, ci), at),
             // Every delta stream of the item, whatever its content, summary or command index.
-            b"response.output_item.done" => opened.close_item(out, oi),
+            b"response.output_item.done" => opened.close_item(out, oi, at),
             b"response.completed" | b"response.incomplete" | b"response.failed" => {
-                opened.close_all(out)
+                opened.close_all(out, at)
             }
             _ => {}
         }
