@@ -177,3 +177,39 @@ fn finish_reason_closes_partial_arg_streams() {
     assert_eq!(s.kind, SpanKind::ToolCall);
     assert!(!s.open);
 }
+
+#[test]
+fn singleton_tools_and_function_declarations_are_tool_description() {
+    let body = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":{"functionDeclarations":{"name":"f","description":"single tool desc","parameters":{"type":"object","properties":{"x":{"type":"string","description":"single param desc"}}}}}}"#;
+    let out = parse_json(body, Direction::Send);
+    assert_eq!(
+        find(&out, "single tool desc").kind,
+        SpanKind::ToolDescription
+    );
+    assert_eq!(
+        find(&out, "single param desc").kind,
+        SpanKind::ToolDescription
+    );
+
+    let snake = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"function_declarations":{"name":"g","description":"snake desc","parameters_json_schema":{"type":"object","properties":{"y":{"type":"string","description":"snake param"}}}}}]}"#;
+    let out = parse_json(snake, Direction::Send);
+    assert_eq!(find(&out, "snake desc").kind, SpanKind::ToolDescription);
+    assert_eq!(find(&out, "snake param").kind, SpanKind::ToolDescription);
+}
+
+#[test]
+fn partial_args_many_duplicate_keys_with_long_path_join_cleanly() {
+    let long_path = format!("$.{}", "a".repeat(128 * 1024));
+    let mut partial = format!(r#"{{"jsonPath":"{long_path}""#);
+    for _ in 0..5_000 {
+        partial.push_str(r#","stringValue":"x""#);
+    }
+    partial.push('}');
+    let sse = format!(
+        "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"functionCall\":{{\"partialArgs\":{partial},\"willContinue\":true}}}}]}}}}]}}\n\n"
+    );
+    let out = parse_sse(sse.as_bytes());
+    assert_eq!(out.streams.len(), 1);
+    assert_eq!(out.streams[0].kind, SpanKind::ToolCall);
+    assert_eq!(out.streams[0].text.len(), 5_000);
+}

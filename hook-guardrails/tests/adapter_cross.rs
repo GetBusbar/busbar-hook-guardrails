@@ -1267,3 +1267,90 @@ fn openai_chat_rejects_duplicate_content_members_instead_of_concatenating() {
     );
     assert_eq!(v.decision, Decision::Abstain);
 }
+
+#[test]
+fn tap_only_logprobs_are_skipped_at_gates_and_scanned_at_taps() {
+    let g = Guardrails::open(
+        br#"{
+            "refuse_logprobs": false,
+            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "params": {"content.keywords": {"lists": {"blocked": ["forbidden_alt"]}}}
+        }"#,
+    )
+    .expect("open");
+    let body = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"clean answer"},"logprobs":{"content":[{"token":"clean","logprob":-0.1,"top_logprobs":[{"token":"forbidden_alt","logprob":-2.0}]}]}}]}"#;
+    let mut scratch = Scratch::default();
+    let gate_v = g.screen(
+        &output_input_tail(body, b"", Role::Gate, "openai_chat", JSON, true),
+        &mut scratch,
+    );
+    assert_eq!(gate_v.decision, Decision::Abstain);
+
+    let tap_g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "monitor"}},
+            "params": {"content.keywords": {"lists": {"blocked": ["forbidden_alt"]}}}
+        }"#,
+    )
+    .expect("open");
+    let tap_v = tap_g.screen(
+        &output_input_tail(body, b"", Role::Tap, "openai_chat", JSON, true),
+        &mut scratch,
+    );
+    assert!(
+        tap_v.counts.iter().any(|c| c.metric == Metric::Detected),
+        "tap must still count findings in tap_only logprob streams: {:?}",
+        tap_v.counts
+    );
+}
+
+#[test]
+fn sse_adapters_fail_closed_on_non_event_payloads_and_allow_comments() {
+    let adapters: [(&dyn Adapter, &str); 7] = [
+        (&openai_chat::ADAPTER, "/v1/chat/completions"),
+        (&anthropic::ADAPTER, "/v1/messages"),
+        (&openai_responses::ADAPTER, "/v1/responses"),
+        (&gemini::ADAPTER, GEMINI_STREAM),
+        (&cohere::ADAPTER, "/v2/chat"),
+        (&a2a::ADAPTER, "/a2a"),
+        (&mcp::ADAPTER, "/mcp"),
+    ];
+    let plain_json = br#"{"choices":[{"message":{"content":"card 4111 1111 1111 1111"}}]}"#;
+    let comment_then_json =
+        b": keepalive\n{\"choices\":[{\"message\":{\"content\":\"card 4111 1111 1111 1111\"}}]}";
+    let comment_only = b"\xEF\xBB\xBF: keepalive\n\n";
+    for (a, path) in adapters {
+        assert!(
+            run(a, plain_json, Direction::Output, path, SSE).is_err(),
+            "{}: plain JSON under text/event-stream must fail",
+            a.name()
+        );
+        assert!(
+            run(a, comment_then_json, Direction::Output, path, SSE).is_err(),
+            "{}: comment followed by plain JSON under text/event-stream must fail",
+            a.name()
+        );
+        let p = ok(a, comment_only, Direction::Output, path, SSE);
+        assert!(
+            p.streams.is_empty(),
+            "{}: comments only should parse",
+            a.name()
+        );
+    }
+}
+
+#[test]
+fn cohere_stream_unknown_event_with_event_header_and_no_deltas_fails() {
+    let bad = concat!(
+        "event: text-generation\n",
+        "data: {\"event_type\":\"text-generation\",\"text\":\"SSN 123-45-6789\"}\n\n",
+    );
+    assert!(run(
+        &cohere::ADAPTER,
+        bad.as_bytes(),
+        Direction::Output,
+        "/v2/chat",
+        SSE
+    )
+    .is_err());
+}

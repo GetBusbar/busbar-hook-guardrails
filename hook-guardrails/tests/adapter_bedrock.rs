@@ -876,3 +876,47 @@ fn invoke_chunks_read_titles_diff_lines_and_message_start_content() {
     }
     assert!(out.streams.iter().all(|s| s.signed));
 }
+
+#[test]
+fn invoke_mixed_typed_and_untyped_blocks_screen_tool_result() {
+    let body = br#"{"messages":[{"role":"user","content":[{"text":"hi"},{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"SSN 123-45-6789"}]}]}]}"#;
+    let out = parse(
+        body,
+        &cx(
+            Direction::Send,
+            "/model/anthropic.claude/invoke",
+            "application/json",
+        ),
+    );
+    assert_eq!(find(&out, "hi").kind, SpanKind::User);
+    assert_eq!(find(&out, "SSN 123-45-6789").kind, SpanKind::ToolResult);
+}
+
+#[test]
+fn converse_response_citations_source_content_is_screened() {
+    let body = br#"{"output":{"message":{"role":"assistant","content":[
+        {"citationsContent":{"citations":[{"sourceContent":[{"text":"cited secret 123-45-6789"}]}]}}
+    ]}}}"#;
+    let out = parse(body, &cx(Direction::Output, CONVERSE, "application/json"));
+    assert_eq!(
+        find(&out, "cited secret 123-45-6789").kind,
+        SpanKind::Assistant
+    );
+}
+
+#[test]
+fn invoke_stream_compaction_delta_is_screened() {
+    let body = [
+        chunk(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"compacted SSN 123-45-6789"}}"#,
+        ),
+        chunk(r#"{"type":"content_block_stop","index":0}"#),
+    ]
+    .concat();
+    let out = parse(&body, &stream_cx(INVOKE_STREAM, true));
+    let s = find(&out, "compacted SSN 123-45-6789");
+    assert_eq!(
+        (s.kind, s.signed, s.open),
+        (SpanKind::Assistant, true, false)
+    );
+}

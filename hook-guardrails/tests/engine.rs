@@ -1576,3 +1576,27 @@ fn mcp_tool_pinning_end_to_end_rejects_renamed_and_altered_schema_tools() {
         v.decision
     );
 }
+
+#[test]
+fn large_nfkc_stable_cjk_stream_normalises_and_detects_accurately() {
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.email": {"mode": "enforce", "action": "block"}}}"#)
+            .expect("open");
+    let mut text = "中".repeat(128 * 1024);
+    text.push_str(" bob@example.com");
+    let v = g.screen(
+        &input(
+            text.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "text",
+            "text/plain",
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.email"),
+        "expected pii.email block after CJK prefix, got {:?}",
+        v.decision
+    );
+}

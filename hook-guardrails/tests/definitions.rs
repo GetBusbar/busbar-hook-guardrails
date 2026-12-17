@@ -95,6 +95,41 @@ fn every_definition_has_fixtures_and_they_pass() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+#[test]
+fn every_non_generated_variant_has_a_positive_fixture() {
+    let cat = registry::catalogue().expect("catalogue");
+    let mut missing = Vec::new();
+    for d in &cat.definitions {
+        if d.id == "secrets.gitleaks" {
+            continue;
+        }
+        let path = defs_dir().join(&d.id).join("fixtures.yaml");
+        let yaml = std::fs::read_to_string(&path).expect("fixtures.yaml");
+        let fx: Fixtures = serde_saphyr::from_str(&yaml).expect("parse fixtures");
+        if fx.cases.is_empty() {
+            continue;
+        }
+        let covered: std::collections::HashSet<&str> = fx
+            .cases
+            .iter()
+            .flat_map(|c| c.expect.iter().map(|e| e.variant.as_str()))
+            .collect();
+        for v in &d.variants {
+            if d.id == "pii.phone" && v.id == "national" {
+                continue;
+            }
+            if !covered.contains(v.id.as_str()) {
+                missing.push(format!("{}/{}", d.id, v.id));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "variants without a positive fixture:\n{}",
+        missing.join("\n")
+    );
+}
+
 /// Repository secret scanners (Aikido "Generic API Key in XML config file") flag any `<add key="..."
 /// value="..." />` pair in source, whatever the value. Fixture cases that need that shape (the NuGet
 /// ClearTextPassword vectors) carry the `{-}` split marker inside the XML syntax too, so the scanned
