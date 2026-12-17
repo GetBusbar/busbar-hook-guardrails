@@ -1968,7 +1968,7 @@ mod tests {
         ];
         for t in texts {
             let src = t.as_bytes();
-            let mut closers = Closers::new();
+            let mut closers = Closers::with_budget(MAX_CLOSE_SCAN_BYTES);
             for (i, &b) in src.iter().enumerate() {
                 if b == b'(' {
                     let direct = scan_close(src, i + 1);
@@ -2165,7 +2165,7 @@ mod tests {
         }
         let t = "echo $(a # it's )\n b) $(c)";
         let src = t.as_bytes();
-        let mut closers = Closers::new();
+        let mut closers = Closers::with_budget(MAX_CLOSE_SCAN_BYTES);
         for (i, &b) in src.iter().enumerate() {
             if b == b'(' {
                 let direct = scan_close(src, i + 1);
