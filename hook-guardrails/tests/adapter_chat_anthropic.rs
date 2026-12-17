@@ -8,8 +8,10 @@ mod common;
 use busbar_hook_guardrails::adapters::{
     anthropic, openai_chat, sse_events, Adapter, Cx, ParseError, Parsed,
 };
-use busbar_hook_guardrails::{Direction, SpanKind};
-use common::{has, has_new, kind_texts as texts, JSON, SSE};
+use busbar_hook_guardrails::{
+    Decision, Direction, Guardrails, Metric, RejectReason, Role, Scratch, SpanKind, Unscreened,
+};
+use common::{has, has_metric, has_new, kind_texts as texts, JSON, SSE};
 
 fn run(
     a: &dyn Adapter,
@@ -952,4 +954,93 @@ fn anthropic_stream_unknown_delta_is_screened_and_stop_reason_ignored() {
     assert!(has(&p, SpanKind::Assistant, "summary AKIAXYZ123"));
     assert!(!p.streams[0].open);
     assert!(!texts(&p).iter().any(|(_, t)| t == "end_turn"));
+}
+
+#[test]
+fn opaque_reject_and_pass_end_to_end_on_gate_and_tap() {
+    let g_reject = Guardrails::open(
+        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    )
+    .expect("open");
+    let g_pass = Guardrails::open(
+        br#"{"opaque": "pass", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    )
+    .expect("open");
+
+    let image_req = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
+    let mut scratch = Scratch::default();
+
+    // Opaque part in chat request: gate rejects under `opaque: reject`, abstains under `opaque: pass`,
+    // and tap abstains while counting `Unscreened::Binary`.
+    let v_gate_rej = g_reject.screen(
+        &common::input(image_req, Direction::Send, Role::Gate, "openai_chat", JSON),
+        &mut scratch,
+    );
+    assert_eq!(v_gate_rej.decision, Decision::Reject(RejectReason::Opaque));
+    assert!(has_metric(
+        &v_gate_rej,
+        Metric::Unscreened(Unscreened::Binary)
+    ));
+
+    let v_gate_pass = g_pass.screen(
+        &common::input(image_req, Direction::Send, Role::Gate, "openai_chat", JSON),
+        &mut scratch,
+    );
+    assert_eq!(v_gate_pass.decision, Decision::Abstain);
+    assert!(has_metric(
+        &v_gate_pass,
+        Metric::Unscreened(Unscreened::Binary)
+    ));
+
+    let v_tap = g_reject.screen(
+        &common::input(image_req, Direction::Send, Role::Tap, "openai_chat", JSON),
+        &mut scratch,
+    );
+    assert_eq!(v_tap.decision, Decision::Abstain);
+    assert!(has_metric(&v_tap, Metric::Unscreened(Unscreened::Binary)));
+
+    // Non-textual content type with no adapter: gate rejects under `opaque: reject`, abstains under `pass`,
+    // and tap counts `Unscreened::Binary`.
+    let png_bytes = b"\x89PNG\r\n\x1a\n";
+    let v_bin_rej = g_reject.screen(
+        &common::input(
+            png_bytes,
+            Direction::Send,
+            Role::Gate,
+            "binary",
+            "image/png",
+        ),
+        &mut scratch,
+    );
+    assert_eq!(v_bin_rej.decision, Decision::Reject(RejectReason::Opaque));
+    assert!(has_metric(
+        &v_bin_rej,
+        Metric::Unscreened(Unscreened::Binary)
+    ));
+
+    let v_bin_pass = g_pass.screen(
+        &common::input(
+            png_bytes,
+            Direction::Send,
+            Role::Gate,
+            "binary",
+            "image/png",
+        ),
+        &mut scratch,
+    );
+    assert_eq!(v_bin_pass.decision, Decision::Abstain);
+    assert!(has_metric(
+        &v_bin_pass,
+        Metric::Unscreened(Unscreened::Binary)
+    ));
+
+    let v_bin_tap = g_reject.screen(
+        &common::input(png_bytes, Direction::Send, Role::Tap, "binary", "image/png"),
+        &mut scratch,
+    );
+    assert_eq!(v_bin_tap.decision, Decision::Abstain);
+    assert!(has_metric(
+        &v_bin_tap,
+        Metric::Unscreened(Unscreened::Binary)
+    ));
 }

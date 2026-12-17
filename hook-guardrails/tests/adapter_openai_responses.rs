@@ -464,20 +464,49 @@ fn responses_prompt_variables_are_user_text() {
 
 #[test]
 fn responses_search_call_queries_are_tool_calls() {
-    // R7: the model-written terms of web and file search calls are tool calls, like other built-in calls.
+    // R7: the model-written terms and URLs of web and file search calls are tool calls, like other built-in calls.
     let body = br#"{"id":"r","output":[
         {"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"q-one","queries":["q-two"]}},
         {"type":"web_search_call","id":"ws2","status":"completed","action":{"type":"find_in_page","url":"https://example.com","pattern":"q-three"}},
-        {"type":"file_search_call","id":"fs","status":"completed","queries":["q-four"]}
+        {"type":"web_search_call","id":"ws3","status":"completed","action":{"type":"open_page","url":"https://open.example/p"}},
+        {"type":"file_search_call","id":"fs","status":"completed","queries":["q-four"],"results":[{"file_id":"f1","filename":"notes.txt","text":"result-secret"}]}
     ]}"#;
     let p = parse(body, Direction::Output, "application/json");
     let t = texts(&p);
-    for s in ["q-one", "q-two", "q-three", "q-four"] {
+    for s in [
+        "q-one",
+        "q-two",
+        "q-three",
+        "q-four",
+        "https://example.com",
+        "https://open.example/p",
+    ] {
         assert!(
             t.contains(&(SpanKind::ToolCall, true, s.to_string())),
             "{s} not read: {t:?}"
         );
     }
+    for s in ["notes.txt", "result-secret"] {
+        assert!(
+            t.contains(&(SpanKind::ToolResult, true, s.to_string())),
+            "{s} not read as tool_result: {t:?}"
+        );
+    }
+
+    // Request replay and SSE output_item.done read `file_search_call.results[]` as `tool_result` too.
+    let req = br#"{"model":"m","input":[{"type":"file_search_call","id":"fs","queries":["q"],"results":[{"filename":"doc.md","text":"postgres://u:S3cretPw9@db/x"}]}]}"#;
+    let pt = texts(&parse(req, Direction::Send, "application/json"));
+    assert!(pt.contains(&(SpanKind::ToolResult, true, "doc.md".to_string())));
+    assert!(pt.contains(&(
+        SpanKind::ToolResult,
+        true,
+        "postgres://u:S3cretPw9@db/x".to_string()
+    )));
+
+    let sse = b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"file_search_call\",\"id\":\"fs\",\"queries\":[\"q\"],\"results\":[{\"filename\":\"s.txt\",\"text\":\"streamed-result\"}]}}\n\n";
+    let ps = texts(&parse(sse, Direction::Output, "text/event-stream"));
+    assert!(ps.contains(&(SpanKind::ToolResult, true, "s.txt".to_string())));
+    assert!(ps.contains(&(SpanKind::ToolResult, true, "streamed-result".to_string())));
 }
 
 #[test]

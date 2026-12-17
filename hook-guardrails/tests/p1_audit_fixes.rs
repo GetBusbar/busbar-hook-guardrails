@@ -68,6 +68,35 @@ fn tool_args_schema_enforces_whole_delivery_on_windowed_gate_and_tap() {
         "{v2:?}"
     );
     assert!(has(&v2, Metric::Unscreened(Unscreened::NeedsWhole)));
+
+    // Windowed tap with rule in monitor mode abstains and counts Unscreened::NeedsWhole.
+    let g_tap = Guardrails::open(
+        br#"{
+            "rules": {"content.tool-args-schema": {"mode": "monitor"}},
+            "params": {
+                "content.tool-args-schema": {
+                    "tools": {
+                        "get_weather": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"]
+                        }
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("open");
+    let v_tap = g_tap.screen(
+        &Input {
+            release_len: Some(10),
+            is_final: false,
+            ..ro(delta, Direction::Output, Role::Tap, "openai_chat", SSE)
+        },
+        &mut Scratch::default(),
+    );
+    assert_eq!(v_tap.decision, Decision::Abstain, "{v_tap:?}");
+    assert!(has(&v_tap, Metric::Unscreened(Unscreened::NeedsWhole)));
 }
 
 #[test]
@@ -829,4 +858,169 @@ fn agent_shell_unclosed_subst_and_path_flood_fail_closed_with_budget_exhausted()
         &mut scratch,
     );
     assert_eq!(v_clean.decision, Decision::Abstain);
+}
+
+#[test]
+fn content_json_schema_enforces_whole_delivery_on_windowed_gate_and_tap() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {
+                "content.json-schema": {
+                    "default": {
+                        "type": "object",
+                        "properties": {"items": {"type": "array"}},
+                        "required": ["items"]
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("open");
+    let partial_sse =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"items\\\":[1,2,\"}}]}\n\n";
+    let mut scratch = Scratch::default();
+    let v_gate = g.screen(
+        &Input {
+            release_len: Some(10),
+            is_final: false,
+            ..ro(
+                partial_sse,
+                Direction::Output,
+                Role::Gate,
+                "openai_chat",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_gate.decision, Decision::Fail(FailReason::NeedsWhole(ref id)) if id.as_ref() == "content.json-schema"),
+        "{v_gate:?}"
+    );
+    assert!(has(&v_gate, Metric::Unscreened(Unscreened::NeedsWhole)));
+
+    let g_tap = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "monitor"}},
+            "params": {
+                "content.json-schema": {
+                    "default": {"type": "object"}
+                }
+            }
+        }"#,
+    )
+    .expect("open");
+    let v_tap = g_tap.screen(
+        &Input {
+            release_len: Some(10),
+            is_final: false,
+            ..ro(
+                partial_sse,
+                Direction::Output,
+                Role::Tap,
+                "openai_chat",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert_eq!(v_tap.decision, Decision::Abstain);
+    assert!(has(&v_tap, Metric::Unscreened(Unscreened::NeedsWhole)));
+}
+
+#[test]
+fn ssrf_scheme_cap_and_keywords_cap_preserve_findings_and_report_budget_exhausted() {
+    let g_ssrf = Guardrails::open(
+        br#"{"rules": {"agent.ssrf/scheme": {"mode": "enforce", "action": "block"}}}"#,
+    )
+    .expect("open");
+    let urls = "file:///etc/passwd ".repeat(260);
+    let ssrf_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "fetch", "arguments": { "urls": urls } }
+    })
+    .to_string();
+    let mut scratch = Scratch::default();
+    let v_ssrf = g_ssrf.screen(
+        &ro(
+            ssrf_body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "mcp",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(
+            v_ssrf.decision,
+            Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "agent.ssrf"
+        ) && has(&v_ssrf, Metric::Unscreened(Unscreened::BudgetExhausted)),
+        "expected agent.ssrf/scheme block + BudgetExhausted, got {v_ssrf:?}"
+    );
+
+    let g_kw = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "params": {"content.keywords": {"lists": {"bad": ["damn"]}}}
+        }"#,
+    )
+    .expect("open");
+    let words = "damn ".repeat(1100);
+    let kw_body = serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": words}]
+    })
+    .to_string();
+    let v_kw = g_kw.screen(
+        &ro(
+            kw_body.as_bytes(),
+            Direction::Send,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(
+            v_kw.decision,
+            Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "content.keywords"
+        ) && has(&v_kw, Metric::Unscreened(Unscreened::BudgetExhausted)),
+        "expected content.keywords block + BudgetExhausted, got {v_kw:?}"
+    );
+}
+
+#[test]
+fn unindexed_openai_compat_tool_calls_cannot_bypass_tool_acl() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"agent.tool-acl": {"mode": "enforce", "action": "block"}},
+            "params": {"agent.tool-acl": {"allow": ["read_*"]}}
+        }"#,
+    )
+    .expect("open");
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"delete_db\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let mut scratch = Scratch::default();
+    let v = g.screen(
+        &ro(
+            sse.as_bytes(),
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            SSE,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "agent.tool-acl"),
+        "expected agent.tool-acl reject, got {v:?}"
+    );
 }
