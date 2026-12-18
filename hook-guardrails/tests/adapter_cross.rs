@@ -714,8 +714,8 @@ fn bedrock_hostile_stream_index_fails() {
             .is_err(),
             "converse index {idx}"
         );
-        // InvokeModel stream chunks (Anthropic and Converse-shaped): unreadable, so counted opaque and not
-        // joined with block 0.
+        // InvokeModel stream chunks (Anthropic and Converse-shaped): a complete chunk with a hostile
+        // index marks malformed_text (not opaque_parts) so gates fail closed.
         for ev in [
             format!(
                 r#"{{"type":"content_block_delta","index":{idx},"delta":{{"type":"text_delta","text":"x"}}}}"#
@@ -732,7 +732,8 @@ fn bedrock_hostile_stream_index_fails() {
                 ES,
             );
             assert!(p.streams.is_empty(), "invoke index {idx}: {:?}", spans(&p));
-            assert_eq!(p.opaque_parts, 1, "invoke index {idx}");
+            assert!(p.malformed_text, "invoke index {idx}");
+            assert_eq!(p.opaque_parts, 0, "invoke index {idx}");
         }
     }
     // `null` still reads as absent.
