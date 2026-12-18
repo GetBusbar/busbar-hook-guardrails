@@ -1007,7 +1007,15 @@ fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &
     if walked && unsure && v.wrapper.is_none() && v.chunk.is_none() {
         return;
     }
-    if !walked || v.chunk.is_some() || matches!(v.wrapper, None | Some(b"chunk")) {
+    if !walked {
+        if c.complete {
+            out.malformed_text = true;
+        } else {
+            out.opaque_parts += 1;
+        }
+        return;
+    }
+    if v.chunk.is_some() || matches!(v.wrapper, None | Some(b"chunk")) {
         out.opaque_parts += 1;
         return;
     }
