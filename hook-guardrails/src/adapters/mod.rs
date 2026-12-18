@@ -320,7 +320,7 @@ pub(crate) fn push_base64_single(
 pub(crate) fn value(buf: &[u8], s: JStr) -> Cow<'_, [u8]> {
     let raw = json::str_value(buf, s);
     if s.escaped {
-        Cow::Owned(json::decode(raw).0)
+        json::decode(raw).0
     } else {
         Cow::Borrowed(raw)
     }

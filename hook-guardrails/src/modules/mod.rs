@@ -119,6 +119,11 @@ pub trait ModuleInstance: Send + Sync {
     fn requires_whole(&self, _dir: Direction) -> bool {
         false
     }
+
+    /// Whether this module requires whole-unit delivery for `(dir, path)`.
+    fn requires_whole_for(&self, dir: Direction, _path: &str) -> bool {
+        self.requires_whole(dir)
+    }
     /// Whether this module requires structured protocol parsing rather than degraded raw text at a gate.
     fn requires_structured(&self, _dir: Direction) -> bool {
         false

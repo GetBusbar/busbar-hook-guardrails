@@ -8,6 +8,8 @@
 //! The walker reports strings with their raw ranges and a `complete` flag, and stops at the end of the buffer
 //! without an error when the document is merely truncated.
 
+use std::borrow::Cow;
+
 use memchr::memchr2;
 
 /// One step of a path.
@@ -458,9 +460,9 @@ pub fn raw_at_escapes(escapes: &[EscRun], i: u32) -> u32 {
 /// Decode the inside of a JSON string. Returns the text, the sparse decoded→raw escape map (only when at
 /// least one escape was decoded), and how many raw bytes were consumed (a cut-off escape at the end is left
 /// out).
-pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[EscRun]>>, usize) {
+pub fn decode(raw: &[u8]) -> (Cow<'_, [u8]>, Option<Box<[EscRun]>>, usize) {
     if memchr::memchr(b'\\', raw).is_none() {
-        return (raw.to_vec(), None, raw.len());
+        return (Cow::Borrowed(raw), None, raw.len());
     }
     let mut out = Vec::with_capacity(raw.len());
     let mut escapes: Vec<EscRun> = Vec::new();
@@ -544,7 +546,7 @@ pub fn decode(raw: &[u8]) -> (Vec<u8>, Option<Box<[EscRun]>>, usize) {
         i += len;
     }
     let map = (!escapes.is_empty()).then(|| escapes.into_boxed_slice());
-    (out, map, i)
+    (Cow::Owned(out), map, i)
 }
 
 fn hex4(raw: &[u8], at: usize) -> Option<u16> {
@@ -605,7 +607,7 @@ mod tests {
     fn invalid_unicode_escape_is_kept_and_the_rest_decoded() {
         let raw = br"\uZZZZ card 4111 1111 1111 1111";
         let (text, map, consumed) = decode(raw);
-        assert_eq!(text, raw.to_vec());
+        assert_eq!(&*text, raw);
         assert_eq!(consumed, raw.len());
         assert!(map.is_none());
     }
@@ -614,7 +616,7 @@ mod tests {
     fn sparse_escape_map_maps_offsets_accurately() {
         let raw = br#"ab\ncd\ud83d\ude00!"#;
         let (text, map, consumed) = decode(raw);
-        assert_eq!(text, b"ab\ncd\xF0\x9F\x98\x80!".to_vec());
+        assert_eq!(&*text, b"ab\ncd\xF0\x9F\x98\x80!");
         assert_eq!(consumed, raw.len());
         let runs = map.expect("escape runs");
         // Only 2 escape runs instead of a dense per-byte vector.
@@ -631,25 +633,35 @@ mod tests {
     #[test]
     fn cut_off_unicode_escape_is_left_out() {
         let (text, _, consumed) = decode(br"ab\u12");
-        assert_eq!(text, b"ab".to_vec());
+        assert_eq!(&*text, b"ab");
         assert_eq!(consumed, 2);
         let (text, _, consumed) = decode(br"ab\ud83d\ud");
-        assert_eq!(text, b"ab".to_vec());
+        assert_eq!(&*text, b"ab");
         assert_eq!(consumed, 2);
     }
 
     #[test]
     fn lone_high_surrogate_near_the_end_keeps_the_tail() {
         let (text, _, consumed) = decode(br"ab\ud83d1234");
-        assert_eq!(text, "ab\u{FFFD}1234".as_bytes().to_vec());
+        assert_eq!(&*text, "ab\u{FFFD}1234".as_bytes());
         assert_eq!(consumed, 12);
     }
 
     #[test]
     fn surrogate_pair_still_decodes() {
         let (text, _, consumed) = decode(br"\ud83d\ude00!");
-        assert_eq!(text, "\u{1F600}!".as_bytes().to_vec());
+        assert_eq!(&*text, "\u{1F600}!".as_bytes());
         assert_eq!(consumed, 13);
+    }
+
+    #[test]
+    fn decode_without_escapes_borrows_input() {
+        let raw = b"plain ascii text without escapes";
+        let (text, map, consumed) = decode(raw);
+        assert!(matches!(text, Cow::Borrowed(_)));
+        assert_eq!(&*text, raw);
+        assert!(map.is_none());
+        assert_eq!(consumed, raw.len());
     }
 
     #[test]

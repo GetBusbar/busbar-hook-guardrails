@@ -940,12 +940,14 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
 // InvokeModelWithResponseStream: base64 Anthropic events inside `chunk` messages.
 
 fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &mut Parsed) {
-    let (mut b64, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
-    if !c.complete {
+    let (b64_raw, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
+    let b64 = if !c.complete {
         // Cut off by the end of the window: read the whole base64 quanta so far, as far as the event goes. The
         // next window carries the message whole only if its start is still in `PRIOR_TAIL`.
-        b64.truncate(b64.len() - b64.len() % 4);
-    }
+        &b64_raw[..b64_raw.len() - b64_raw.len() % 4]
+    } else {
+        &b64_raw
+    };
     // A complete chunk that doesn't decode to a JSON event is not the stated format: fail the call (as
     // `push_base64_single` does). A cut-off one can't be judged yet and is counted unreadable.
     let unreadable = |out: &mut Parsed| {
@@ -955,7 +957,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
             out.opaque_parts += 1;
         }
     };
-    let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(&b64) else {
+    let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(b64) else {
         unreadable(out);
         return;
     };
