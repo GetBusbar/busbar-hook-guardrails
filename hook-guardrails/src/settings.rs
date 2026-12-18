@@ -174,6 +174,23 @@ impl Settings {
             if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
                 return Err(format!("settings: unknown key `{k}`"));
             }
+            // The published schema has no nullable setting: an explicit `null` fails here as it would there.
+            if let Some((k, _)) = o.iter().find(|(_, v)| v.is_null()) {
+                return Err(format!("settings: `{k}` must not be null"));
+            }
+            for (rk, rv) in o
+                .get("rules")
+                .and_then(|r| r.as_object())
+                .into_iter()
+                .flatten()
+            {
+                let null_field = rv
+                    .as_object()
+                    .and_then(|r| r.iter().find(|(_, v)| v.is_null()));
+                if let Some((f, _)) = null_field {
+                    return Err(format!("settings: rule `{rk}` `{f}` must not be null"));
+                }
+            }
         }
         serde_json::from_value(doc).map_err(|e| format!("settings: {e}"))
     }

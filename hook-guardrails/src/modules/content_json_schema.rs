@@ -74,22 +74,9 @@ fn compile(guardrail: &str, name: &str, schema: &Value) -> Result<Schema, String
         .map_err(|e| format!("{guardrail}: schema `{name}` does not compile: {e}"))
 }
 
-/// True when any `$ref` string in the schema is not a local `#` fragment.
+/// True when any schema-positioned `$ref` string is not a local `#` fragment, or uses unsupported ref keywords.
 fn has_remote_ref(v: &Value) -> bool {
-    match v {
-        Value::Object(m) => m.iter().any(|(k, x)| {
-            if k == "$ref" || k == "$dynamicRef" || k == "$recursiveRef" {
-                if let Value::String(s) = x {
-                    if !s.trim_start().starts_with('#') {
-                        return true;
-                    }
-                }
-            }
-            has_remote_ref(x)
-        }),
-        Value::Array(a) => a.iter().any(has_remote_ref),
-        _ => false,
-    }
+    crate::schema::check_refs(v, 0).is_err()
 }
 
 /// RFC 8259 §2 JSON whitespace: space, horizontal tab, line feed, carriage return.
@@ -122,6 +109,11 @@ impl ModuleInstance for Instance {
     fn requires_whole(&self, dir: crate::types::Direction) -> bool {
         dir == crate::types::Direction::Output
             && (!self.schemas.is_empty() || self.default.is_some())
+    }
+
+    fn requires_whole_for(&self, dir: crate::types::Direction, path: &str) -> bool {
+        dir == crate::types::Direction::Output
+            && (self.default.is_some() || self.schemas.contains_key(path))
     }
 
     fn requires_structured(&self, _dir: crate::types::Direction) -> bool {
@@ -261,7 +253,21 @@ mod tests {
         })
         .expect("open");
         assert!(configured.requires_whole(crate::types::Direction::Output));
+        assert!(
+            configured.requires_whole_for(crate::types::Direction::Output, "/v1/chat/completions")
+        );
         assert!(!configured.requires_whole(crate::types::Direction::Send));
+
+        let path_only = open(&OpenCx {
+            guardrail: "content.json-schema",
+            params: &serde_json::json!({"schemas": {"/v1/chat/completions": {"type": "object"}}}),
+            scope: &scope,
+        })
+        .expect("open");
+        assert!(
+            path_only.requires_whole_for(crate::types::Direction::Output, "/v1/chat/completions")
+        );
+        assert!(!path_only.requires_whole_for(crate::types::Direction::Output, "/v1/messages"));
 
         let unconfigured = open(&OpenCx {
             guardrail: "content.json-schema",

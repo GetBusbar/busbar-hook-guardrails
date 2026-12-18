@@ -31,6 +31,16 @@ fn gitleaks_binary_agrees_with_fixtures() {
             return;
         }
     };
+    let ver = Command::new(&bin)
+        .arg("version")
+        .output()
+        .expect("gitleaks version");
+    let ver = String::from_utf8_lossy(&ver.stdout);
+    assert_eq!(
+        ver.trim().trim_start_matches('v'),
+        "8.30.1",
+        "parity is pinned to Gitleaks v8.30.1"
+    );
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let yaml = std::fs::read_to_string(root.join("definitions/secrets.gitleaks/fixtures.yaml"))
         .expect("fixtures");
@@ -65,17 +75,21 @@ fn gitleaks_binary_agrees_with_fixtures() {
             .status()
             .expect("run gitleaks");
         assert!(status.success(), "gitleaks failed on case {}", case.name);
-        let out: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&report).unwrap_or_else(|_| "[]".into()))
-                .expect("report json");
-        let got: BTreeSet<String> = out
+        let text = std::fs::read_to_string(&report)
+            .unwrap_or_else(|e| panic!("gitleaks report for case {}: {e}", case.name));
+        let out: serde_json::Value = serde_json::from_str(&text).expect("report json");
+        let arr = out
             .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|f| f["RuleID"].as_str().map(str::to_owned))
-                    .collect()
+            .unwrap_or_else(|| panic!("gitleaks report for case {} is not an array", case.name));
+        let got: BTreeSet<String> = arr
+            .iter()
+            .map(|f| {
+                f["RuleID"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("finding without RuleID in case {}", case.name))
+                    .to_owned()
             })
-            .unwrap_or_default();
+            .collect();
         // generic-api-key lives in secrets.entropy here; Gitleaks still reports it.
         let got: BTreeSet<String> = got.into_iter().filter(|r| r != "generic-api-key").collect();
         let want: BTreeSet<String> = case.expect.iter().map(|e| e.variant.clone()).collect();

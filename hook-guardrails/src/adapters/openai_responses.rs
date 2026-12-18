@@ -40,8 +40,9 @@
 use std::collections::HashMap;
 
 use super::{
-    ensure_sse_events, is_schema_desc, is_top_key, key, push_base64_single, push_single, set_index,
-    sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    ensure_sse_events, is_schema_desc, is_top_key, key, mark_meta, push_base64_single, push_single,
+    set_index, sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner,
+    ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -576,7 +577,12 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
             Field::Args => push_single(out, buf, s, SpanKind::ToolCall, new, false),
             Field::Text | Field::Annot => {
                 if let Some((kind, signed)) = text {
+                    let at = out.streams.len();
                     push_single(out, buf, s, kind, text_new, signed);
+                    if f == Field::Annot {
+                        // Citation metadata is screened, but is not reply text (`Stream::meta`).
+                        mark_meta(out, at);
+                    }
                 }
             }
             Field::FileData => {
@@ -638,7 +644,10 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     }
     w.finish_item();
     for it in &w.items {
+        let from = out.streams.len();
         emit_item(out, buf, it, Side::Response, true);
+        // An item's content parts are one reply (`content.json-schema` validates them joined).
+        tag_msg(out, from, Some(it.idx));
     }
     out.has_logprobs |= w.has_logprobs;
     out.opaque_parts += w.opaque;
@@ -809,7 +818,11 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 _ => None,
             };
             if let Some((kind, signed)) = single {
+                let at = out.streams.len();
                 push_single(out, buf, s, kind, true, signed);
+                if top == Top::Annotation {
+                    mark_meta(out, at);
+                }
             }
         }
 

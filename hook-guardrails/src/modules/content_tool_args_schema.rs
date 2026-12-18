@@ -59,30 +59,6 @@ struct Instance {
     block_unknown: bool,
 }
 
-/// Reject any `$ref` that is not a local fragment (`#...`).
-fn check_refs(v: &Value, depth: usize) -> Result<(), String> {
-    if depth > MAX_DEPTH {
-        return Err("schema nested too deeply".to_string());
-    }
-    match v {
-        Value::Object(m) => {
-            for (k, x) in m {
-                if k == "$ref" || k == "$dynamicRef" || k == "$recursiveRef" {
-                    if let Value::String(s) = x {
-                        if !s.starts_with('#') {
-                            return Err(format!("remote reference {s:?} is not allowed"));
-                        }
-                    }
-                }
-                check_refs(x, depth + 1)?;
-            }
-            Ok(())
-        }
-        Value::Array(a) => a.iter().try_for_each(|x| check_refs(x, depth + 1)),
-        _ => Ok(()),
-    }
-}
-
 /// Open the module from `params`.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let g = cx.guardrail;
@@ -130,7 +106,8 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
         if name.is_empty() {
             return Err(format!("{g}: params.tools has an empty tool name"));
         }
-        check_refs(schema, 0).map_err(|e| format!("{g}: schema for tool {name:?}: {e}"))?;
+        crate::schema::check_refs(schema, 0)
+            .map_err(|e| format!("{g}: schema for tool {name:?}: {e}"))?;
         let v = Schema::compile(schema)
             .map_err(|e| format!("{g}: schema for tool {name:?} is invalid: {e}"))?;
         map.insert(name.clone(), v);

@@ -13,10 +13,16 @@ ci-verify:
     - cargo clippy --workspace --all-targets --all-features -- -D warnings
     - CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
     - |
+      # Parity is pinned to Gitleaks v8.30.1: a preinstalled binary of any other version is not used.
+      gl_ok() { [ -x "$1" ] && [ "$("$1" version 2>/dev/null | tr -d 'v[:space:]')" = "8.30.1" ]; }
+      if [ -n "${GITLEAKS_BIN:-}" ] && ! gl_ok "$GITLEAKS_BIN"; then
+        echo "FAIL: GITLEAKS_BIN=$GITLEAKS_BIN is not Gitleaks v8.30.1"
+        exit 1
+      fi
       if [ -z "${GITLEAKS_BIN:-}" ]; then
-        if command -v gitleaks >/dev/null 2>&1; then
+        if command -v gitleaks >/dev/null 2>&1 && gl_ok "$(command -v gitleaks)"; then
           export GITLEAKS_BIN="$(command -v gitleaks)"
-        elif [ -x /opt/homebrew/bin/gitleaks ]; then
+        elif gl_ok /opt/homebrew/bin/gitleaks; then
           export GITLEAKS_BIN=/opt/homebrew/bin/gitleaks
         else
           os="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -30,7 +36,10 @@ ci-verify:
           export GITLEAKS_BIN="$gl_dir/gitleaks"
         fi
       fi
+      gl_ok "$GITLEAKS_BIN" || { echo "FAIL: $GITLEAKS_BIN is not Gitleaks v8.30.1"; exit 1; }
     - cargo test --workspace --all-features
+    # Criterion benches run once in test mode, so a bench that fails to initialise turns CI red.
+    - cargo test -p busbar-hook-guardrails --all-features --benches
     - cargo build --release -p busbar-hook-guardrails-plugin --features dropped-in
     - |
       tree="$(cargo tree --workspace --features busbar-hook-guardrails-plugin/dropped-in -e normal,build --prefix none -f '{p}')"

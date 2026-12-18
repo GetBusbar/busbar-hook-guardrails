@@ -927,6 +927,64 @@ fn content_json_schema_enforces_whole_delivery_on_windowed_gate_and_tap() {
     );
     assert_eq!(v_tap.decision, Decision::Abstain);
     assert!(has(&v_tap, Metric::Unscreened(Unscreened::NeedsWhole)));
+    assert!(!has(&v_tap, Metric::Detected));
+    assert!(!has(&v_tap, Metric::WouldBlock));
+
+    // Continued final window in monitor mode must also count only NeedsWhole without emitting
+    // partial-fragment schema violations.
+    let v_tap_cont = g_tap.screen(
+        &Input {
+            prior_tail:
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"a\\\": \"}}]}\n\n",
+            release_len: Some(10),
+            is_final: true,
+            ..ro(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1}\"}}]}\n\n",
+                Direction::Output,
+                Role::Tap,
+                "openai_chat",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert_eq!(v_tap_cont.decision, Decision::Abstain);
+    assert!(has(&v_tap_cont, Metric::Unscreened(Unscreened::NeedsWhole)));
+    assert!(!has(&v_tap_cont, Metric::Detected));
+    assert!(!has(&v_tap_cont, Metric::WouldBlock));
+
+    // Path-scoped schema must not require whole delivery on unconfigured paths.
+    let g_scoped = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {
+                "content.json-schema": {
+                    "schemas": {"/configured": {"type": "object"}}
+                }
+            }
+        }"#,
+    )
+    .expect("open");
+    let v_unconfigured_path = g_scoped.screen(
+        &Input {
+            path: "/other",
+            release_len: Some(10),
+            is_final: false,
+            ..ro(
+                partial_sse,
+                Direction::Output,
+                Role::Gate,
+                "openai_chat",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert_eq!(v_unconfigured_path.decision, Decision::Abstain);
+    assert!(!has(
+        &v_unconfigured_path,
+        Metric::Unscreened(Unscreened::NeedsWhole)
+    ));
 }
 
 #[test]

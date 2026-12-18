@@ -402,7 +402,8 @@ fn event_payload_with_leading_whitespace_is_read() {
     assert_eq!((s.kind, s.open), (SpanKind::Assistant, false));
 }
 
-/// F211: an invoke-stream chunk whose bytes don't decode is counted opaque, not dropped silently.
+/// F211: a complete invoke-stream chunk whose bytes don't decode fails the call as malformed (not opaque, which
+/// `opaque: pass` would let through), and is never dropped silently.
 #[test]
 fn undecodable_invoke_chunk_is_counted() {
     let ev =
@@ -419,7 +420,8 @@ fn undecodable_invoke_chunk_is_counted() {
             ES,
         ),
     );
-    assert_eq!(out.opaque_parts, 1);
+    assert!(out.malformed_text);
+    assert_eq!(out.opaque_parts, 0);
 
     // Valid base64 of something that isn't JSON.
     let junk = b64("{not json");
@@ -432,7 +434,8 @@ fn undecodable_invoke_chunk_is_counted() {
             ES,
         ),
     );
-    assert_eq!(out.opaque_parts, 1);
+    assert!(out.malformed_text);
+    assert_eq!(out.opaque_parts, 0);
 }
 
 /// F273: bytes where every fifth offset poses as a prelude with a 64 KiB block of valid headers exhaust the

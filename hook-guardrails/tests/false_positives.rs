@@ -228,12 +228,23 @@ fn external_corpus_stays_within_budget() {
         return; // Optional: CI sets it when a labelled corpus is available.
     };
     let mut text = String::new();
-    for e in std::fs::read_dir(dir).expect("corpus dir").flatten() {
-        if let Ok(t) = std::fs::read_to_string(e.path()) {
-            text.push_str(&t);
-            text.push('\n');
+    let mut files = 0usize;
+    for e in std::fs::read_dir(&dir).expect("corpus dir") {
+        let path = e.expect("corpus dir entry").path();
+        if path.is_dir() {
+            continue;
         }
+        let t = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("corpus file {}: {err}", path.display()));
+        text.push_str(&t);
+        text.push('\n');
+        files += 1;
     }
+    // A configured corpus that loads nothing would pass with zero coverage.
+    assert!(
+        files > 0 && text.len() > files,
+        "GUARDRAILS_CORPUS={dir} loaded no text"
+    );
     let sc = CorpusScanner::new(Direction::Send).expect("scanner");
     let failures = budget(&sc, &text, SpanKind::User);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

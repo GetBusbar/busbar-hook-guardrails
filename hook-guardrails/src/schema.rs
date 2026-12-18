@@ -511,30 +511,79 @@ fn resolve_pointer<'a>(root: &'a Value, ptr: &str) -> Result<&'a Value, String> 
     Ok(cur)
 }
 
-/// Reject any non-local `$ref` / `$dynamicRef` / `$recursiveRef` anywhere in the schema tree.
-fn check_refs(v: &Value, depth: usize) -> Result<(), String> {
+/// Reject any non-local `$ref` / `$dynamicRef` / `$recursiveRef` in schema-bearing positions.
+pub(crate) fn check_refs(v: &Value, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("schema nested too deeply".to_owned());
     }
-    match v {
-        Value::Object(m) => {
-            for (k, x) in m {
-                if k == "$ref" || k == "$dynamicRef" || k == "$recursiveRef" {
-                    let s = x.as_str().ok_or_else(|| format!("{k} must be a string"))?;
-                    if !s.starts_with('#') {
-                        return Err(format!("remote reference {s:?} is not allowed"));
-                    }
-                    if k != "$ref" {
-                        return Err(format!("{k} is not supported"));
-                    }
+    let Value::Object(m) = v else {
+        return Ok(());
+    };
+    for (k, x) in m {
+        match k.as_str() {
+            "$ref" => {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| "$ref must be a string".to_owned())?;
+                if !s.trim_start().starts_with('#') {
+                    return Err(format!("remote reference {s:?} is not allowed"));
                 }
+            }
+            "$dynamicRef" | "$recursiveRef" => {
+                let s = x.as_str().ok_or_else(|| format!("{k} must be a string"))?;
+                if !s.trim_start().starts_with('#') {
+                    return Err(format!("remote reference {s:?} is not allowed"));
+                }
+                return Err(format!("{k} is not supported"));
+            }
+            "not"
+            | "if"
+            | "then"
+            | "else"
+            | "additionalProperties"
+            | "additionalItems"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contains"
+            | "propertyNames"
+            | "contentSchema" => {
                 check_refs(x, depth + 1)?;
             }
-            Ok(())
+            "items" => match x {
+                Value::Array(arr) => {
+                    for sub in arr {
+                        check_refs(sub, depth + 1)?;
+                    }
+                }
+                _ => check_refs(x, depth + 1)?,
+            },
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Some(arr) = x.as_array() {
+                    for sub in arr {
+                        check_refs(sub, depth + 1)?;
+                    }
+                }
+            }
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Some(map) = x.as_object() {
+                    for sub in map.values() {
+                        check_refs(sub, depth + 1)?;
+                    }
+                }
+            }
+            "dependencies" => {
+                if let Some(map) = x.as_object() {
+                    for sub in map.values() {
+                        if sub.is_object() || sub.is_boolean() {
+                            check_refs(sub, depth + 1)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        Value::Array(a) => a.iter().try_for_each(|x| check_refs(x, depth + 1)),
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 struct Compiler<'a> {
@@ -1424,5 +1473,38 @@ mod tests {
         }))
         .expect("compile");
         assert!(!draft2020.is_valid(&json!({"id": 1})));
+    }
+
+    #[test]
+    fn property_names_and_literal_values_named_ref_are_allowed() {
+        let prop_ref = Schema::compile(&json!({
+            "type": "object",
+            "properties": {
+                "$ref": { "type": "string" },
+                "$dynamicRef": { "type": "integer" }
+            },
+            "required": ["$ref"]
+        }))
+        .expect("property named $ref must compile");
+        assert!(prop_ref.is_valid(&json!({"$ref": "ok", "$dynamicRef": 7})));
+        assert!(!prop_ref.is_valid(&json!({"$ref": 123})));
+
+        let const_ref = Schema::compile(&json!({
+            "type": "object",
+            "properties": {
+                "payload": { "const": { "$ref": "https://example.com/a.json" } }
+            }
+        }))
+        .expect("literal $ref inside const must compile");
+        assert!(const_ref.is_valid(&json!({"payload": {"$ref": "https://example.com/a.json"}})));
+
+        assert!(Schema::compile(&json!({
+            "$defs": { "unused": { "$ref": "https://example.com/a.json" } }
+        }))
+        .is_err());
+        assert!(Schema::compile(&json!({
+            "properties": { "$ref": { "$ref": "https://example.com/a.json" } }
+        }))
+        .is_err());
     }
 }

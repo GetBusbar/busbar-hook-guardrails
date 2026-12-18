@@ -312,6 +312,17 @@ pub fn scan_stream(
     out: &mut Vec<Finding>,
     errors: &mut Vec<ModuleError>,
 ) -> bool {
+    scan_stream_with_whole(c, job, !job.continued, scratch, out, errors)
+}
+
+pub(crate) fn scan_stream_with_whole(
+    c: &Compiled,
+    job: StreamJob<'_>,
+    is_whole: bool,
+    scratch: &mut Scratch,
+    out: &mut Vec<Finding>,
+    errors: &mut Vec<ModuleError>,
+) -> bool {
     let StreamJob {
         st,
         si,
@@ -374,6 +385,9 @@ pub fn scan_stream(
             continue;
         }
         if st.tap_only && cm.instance.requires_structured(direction) {
+            continue;
+        }
+        if !is_whole && cm.instance.requires_whole_for(direction, path) {
             continue;
         }
         if expired() {

@@ -40,13 +40,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    ensure_sse_events, index_num, is_text_media, last_at, last_role, push_base64_single, push_json,
-    push_single, role_of, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx,
-    ParseError, Parsed,
+    ensure_sse_events, index_num, is_text_media, last_at, last_role, mark_meta, push_base64_single,
+    push_json, push_single, role_of, sse_events, tag_msg, value, walk_one, walk_sse_event_raw,
+    Adapter, Cx, ParseError, Parsed,
 };
 use crate::json::{self, index_at, skip_ws, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
-use crate::view::Stream;
+use crate::view::{Stream, SYSTEM_MSG};
 
 /// The adapter.
 pub struct Gemini;
@@ -698,12 +698,19 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         .collect();
     signed_msgs.sort();
     signed_msgs.dedup();
+    // The system instruction's parts are one message (`content.size`).
+    let from = out.streams.len();
     for &s in &w.system_plain {
         push_single(out, buf, s, SpanKind::System, false, false);
     }
+    tag_msg(out, from, Some(SYSTEM_MSG));
     for part in &w.parts {
         match part.owner {
-            Owner::System => emit_part(out, buf, part, SpanKind::System, false, false),
+            Owner::System => {
+                let from = out.streams.len();
+                emit_part(out, buf, part, SpanKind::System, false, false);
+                tag_msg(out, from, Some(SYSTEM_MSG));
+            }
             Owner::Msg(m) => {
                 let new = last_model.is_none_or(|a| m > a);
                 let from = out.streams.len();
@@ -752,6 +759,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     signed_cands.dedup();
     for part in &w.parts {
         if let Owner::Cand(c) = part.owner {
+            let from = out.streams.len();
             emit_part(
                 out,
                 buf,
@@ -760,11 +768,16 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 true,
                 signed_cands.binary_search(&c).is_ok(),
             );
+            // A candidate's parts are one reply (`content.json-schema` validates them joined).
+            tag_msg(out, from, Some(c));
         }
     }
+    // Grounding text is metadata about the reply, not the reply.
+    let from = out.streams.len();
     for &s in &w.extra {
         push_single(out, buf, s, SpanKind::Assistant, true, false);
     }
+    mark_meta(out, from);
     out.has_logprobs |= w.has_logprobs;
     Ok(())
 }
@@ -888,9 +901,12 @@ impl Joined {
             }
             count_opaque(out, part);
         }
+        // Grounding text is metadata about the reply, not the reply.
+        let from = out.streams.len();
         for &s in &w.extra {
             push_single(out, buf, s, SpanKind::Assistant, true, false);
         }
+        mark_meta(out, from);
         for &pos in &w.finished {
             let cand = w.cand_of(pos);
             for thought in [false, true] {

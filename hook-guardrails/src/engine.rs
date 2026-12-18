@@ -14,7 +14,8 @@ use crate::framing::Framing;
 use crate::modules::{CallCx, ModuleOutcome, Sha256Fn};
 use crate::registry;
 use crate::scan::{
-    scan_stream, Finding, ModuleError, ModuleErrorKind, Scratch as ScanScratch, StreamJob,
+    scan_stream_with_whole, Finding, ModuleError, ModuleErrorKind, Scratch as ScanScratch,
+    StreamJob,
 };
 use crate::settings::{BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding};
 use crate::types::{Action, Direction, Grant, Mode, Role, SpanKind};
@@ -404,6 +405,32 @@ impl Guardrails {
             return Decision::Reject(RejectReason::Opaque);
         }
 
+        // Check whole-unit delivery eligibility before invoking per-stream or whole-call modules so
+        // partial/continued windows never emit misleading monitoring or would-block counts for ineligible
+        // modules, and enforcing gates fail closed immediately.
+        let is_whole = input.is_final && input.prior_tail.is_empty();
+        if !is_whole {
+            for cm in &c.modules {
+                if input.deadline.is_some_and(|d| Instant::now() >= d) {
+                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                    if gate {
+                        return Decision::Fail(FailReason::Deadline);
+                    }
+                    return Decision::Abstain;
+                }
+                if cm.instance.requires_whole_for(dir, input.path) {
+                    count(
+                        counts,
+                        Metric::Unscreened(Unscreened::NeedsWhole),
+                        Some(&cm.gid),
+                    );
+                    if gate {
+                        return Decision::Fail(FailReason::NeedsWhole(cm.gid.clone()));
+                    }
+                }
+            }
+        }
+
         // Scan.
         scratch.findings.clear();
         scratch.errors.clear();
@@ -424,9 +451,10 @@ impl Guardrails {
                     continued,
                     sha256,
                 };
-                !scan_stream(
+                !scan_stream_with_whole(
                     c,
                     job,
+                    is_whole,
                     &mut scratch.scan,
                     &mut scratch.findings,
                     &mut scratch.errors,
@@ -441,7 +469,6 @@ impl Guardrails {
             }
         }
         // Whole-call module checks (size, parameter limits, tool-args schema).
-        let is_whole = input.is_final && input.prior_tail.is_empty();
         let mut whole: Vec<(u32, Arc<str>)> = Vec::new();
         {
             // A resyncing stream gives modules its resynced buffer, so an event or element straddling the window
@@ -471,15 +498,7 @@ impl Guardrails {
                     }
                     return Decision::Abstain;
                 }
-                if cm.instance.requires_whole(dir) && !is_whole {
-                    count(
-                        counts,
-                        Metric::Unscreened(Unscreened::NeedsWhole),
-                        Some(&cm.gid),
-                    );
-                    if gate {
-                        return Decision::Fail(FailReason::NeedsWhole(cm.gid.clone()));
-                    }
+                if !is_whole && cm.instance.requires_whole_for(dir, input.path) {
                     continue;
                 }
                 let mut out = Vec::new();
@@ -575,17 +594,17 @@ impl Guardrails {
                 }
             }
             f.sort_by_key(|x| (x.stream, x.start, x.end));
-            for x in f.iter() {
+            for (idx, x) in f.iter().enumerate() {
                 match groups.last_mut() {
                     Some(g) if g.stream == x.stream && x.start < g.end => {
                         g.end = g.end.max(x.end);
-                        g.members.push(x.clone());
+                        g.members.end = idx + 1;
                     }
                     _ => groups.push(Group {
                         stream: x.stream,
                         start: x.start,
                         end: x.end,
-                        members: vec![x.clone()],
+                        members: idx..idx + 1,
                     }),
                 }
             }
@@ -644,8 +663,8 @@ impl Guardrails {
             let held = holdback_follows && last_raw > prefix_len + release_len;
 
             // Label: highest confidence, then rank.
-            let label = g
-                .members
+            let members = &scratch.findings[g.members.clone()];
+            let label = members
                 .iter()
                 .max_by(|a, b| {
                     let (va, vb) = (&c.variants[a.var as usize], &c.variants[b.var as usize]);
@@ -660,7 +679,7 @@ impl Guardrails {
 
             // Strongest enforcing action among enforce-mode members; monitor members only count.
             let mut act: Option<(Action, u32)> = None;
-            for m in &g.members {
+            for m in members {
                 let v = &c.variants[m.var as usize];
                 let (mode, a) = v.resolved.per_kind[kind.idx()];
                 if mode == Mode::Enforce && a.enforcing() && act.is_none_or(|(x, _)| a > x) {
@@ -675,7 +694,7 @@ impl Guardrails {
                 if counted && !held {
                     count(counts, Metric::Detected, Some(&gid));
                     let mut mon: Option<(Action, u32)> = None;
-                    for m in &g.members {
+                    for m in members {
                         let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
                         if mode == Mode::Monitor && a.enforcing() && mon.is_none_or(|(x, _)| a > x)
                         {
@@ -735,7 +754,7 @@ impl Guardrails {
             // text only a logging or monitor-mode member widened the group to, so those spans alone decide whether
             // the finding straddles released context.
             let mut ranges: Vec<(usize, usize)> = Vec::new();
-            for m in &g.members {
+            for m in members {
                 let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
                 if mode != Mode::Enforce || !a.enforcing() {
                     continue;
@@ -788,7 +807,7 @@ struct Group {
     stream: u32,
     start: usize,
     end: usize,
-    members: Vec<Finding>,
+    members: std::ops::Range<usize>,
 }
 
 /// Whether `tail` starts with a plausible SSE field line (`data:`, `event:`, `id:`, `retry:`, or `:`).
