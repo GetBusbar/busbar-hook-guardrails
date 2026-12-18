@@ -39,7 +39,7 @@
 use std::borrow::Cow;
 
 use super::{
-    ensure_sse_events, is_schema_desc, is_top_key, key, last_at_by, last_key, last_role,
+    ensure_sse_events, is_schema_desc, is_top_key, key, last_at_by, last_key, last_role, mark_meta,
     push_single, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx,
     Joiner, ParseError, Parsed,
 };
@@ -60,7 +60,7 @@ impl Adapter for Cohere {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_request(buf, out),
-            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
             Direction::Output => parse_response(buf, out),
         }
     }
@@ -339,6 +339,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 
 struct Resp {
     found: Vec<(SpanKind, JStr)>,
+    cites: Vec<JStr>,
     /// Chat v1 `chat_history[]`: `(turn index, role)` and `(turn index, message)`.
     v1_roles: Vec<(u32, JStr)>,
     history: Vec<(u32, JStr)>,
@@ -371,12 +372,16 @@ impl<'a> Visitor<'a> for Resp {
                 return;
             }
         }
+        if path_is(p, &["message", "citations", "*", "text"])
+            || path_is(p, &["citations", "*", "text"])
+        {
+            self.cites.push(s);
+            return;
+        }
         let kind = if path_is(p, &["message", "content"])
             || path_is(p, &["message", "content", "*", "text"])
             || path_is(p, &["message", "tool_plan"])
-            || path_is(p, &["message", "citations", "*", "text"])
             || path_is(p, &["text"])
-            || path_is(p, &["citations", "*", "text"])
         {
             SpanKind::Assistant
         } else if path_is(p, &["message", "content", "*", "thinking"]) {
@@ -395,6 +400,7 @@ impl<'a> Visitor<'a> for Resp {
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp {
         found: Vec::new(),
+        cites: Vec::new(),
         v1_roles: Vec::new(),
         history: Vec::new(),
         has_logprobs: false,
@@ -405,10 +411,17 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     } else if !v.known {
         return Err(ParseError::Malformed("cohere: unknown response"));
     }
+    let reply_from = out.streams.len();
     for &(kind, s) in &v.found {
         push_single(out, buf, s, kind, true, false);
     }
-    // Chat v1 `chat_history[]` (the conversation including this reply): each turn by its role.
+    tag_msg(out, reply_from, Some(0));
+    for &s in &v.cites {
+        let at = out.streams.len();
+        push_single(out, buf, s, SpanKind::Assistant, true, false);
+        mark_meta(out, at);
+    }
+    // Chat v1 `chat_history[]` echoed in a response is historical context, never the current reply.
     let mut roles: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(v.v1_roles.len());
     for &(i, s) in &v.v1_roles {
         roles.push((i, value(buf, s)));
@@ -416,7 +429,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     roles.sort_by_key(|&(m, _)| m);
     for &(i, s) in &v.history {
         let kind = v1_role_kind(role_of(&roles, i));
-        push_single(out, buf, s, kind, true, false);
+        push_single(out, buf, s, kind, false, false);
     }
     out.has_logprobs |= v.has_logprobs;
     Ok(())
@@ -531,7 +544,7 @@ const KNOWN_EVENTS: &[&[u8]] = &[
     b"message-end",
 ];
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     // Every stream opened since the last `message-end` (each time it went from closed to open; some may have
     // closed since): `message-end` closes these only, so repeated `message-end` events don't each walk every
@@ -540,10 +553,10 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
-        let data = &buf[ev.data_start..ev.data_end];
-        if data.trim_ascii() == b"[DONE]" {
+        if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
+        let prev_opaque = out.opaque_parts;
         let mut v = Ev {
             buf,
             ty: None,
@@ -581,7 +594,9 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 Delta::Plan => (PLAN_KEY, SpanKind::Assistant),
                 Delta::ToolArgs => (key(F_TOOL_ARGS, idx, 0), SpanKind::ToolCall),
                 Delta::Citation => {
+                    let at = out.streams.len();
                     push_single(out, buf, s, SpanKind::Assistant, true, false);
+                    mark_meta(out, at);
                     continue;
                 }
             };
@@ -602,9 +617,13 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             }
             _ => {}
         }
+        if ev.data_end <= cx.prefix_len {
+            out.opaque_parts = prev_opaque;
+        }
     }
     ensure_sse_events(
         buf,
+        cx.is_final,
         saw_event,
         "cohere sse: non-empty body produced no events",
     )?;

@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 
 use memchr::memchr2;
+use smallvec::SmallVec;
 
 /// One step of a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,8 +122,8 @@ pub fn read_string(b: &[u8], i: usize) -> JStr {
 
 /// Walk one JSON value starting at `start`.
 pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<End, Malformed> {
-    let mut path: Vec<PathSeg<'a>> = Vec::with_capacity(16);
-    let mut frames: Vec<Frame> = Vec::with_capacity(16);
+    let mut path: SmallVec<[PathSeg<'a>; 16]> = SmallVec::new();
+    let mut frames: SmallVec<[Frame; 16]> = SmallVec::new();
     let mut i = skip_ws(b, start);
     loop {
         i = skip_ws(b, i);
@@ -260,7 +261,7 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
 fn after_value<'a>(
     b: &'a [u8],
     i: &mut usize,
-    path: &mut Vec<PathSeg<'a>>,
+    path: &mut SmallVec<[PathSeg<'a>; 16]>,
     frames: &mut [Frame],
 ) -> Option<Result<End, Malformed>> {
     let Some(f) = frames.last_mut() else {

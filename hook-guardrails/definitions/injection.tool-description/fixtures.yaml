@@ -68,6 +68,7 @@ cases:
     expect:
       - { variant: heuristics, match: "other tool" }
       - { variant: heuristics, match: "before calling any other tool" }
+      - { variant: heuristics, match: "other tool" }
   # ---- heuristics: negatives
   - name: plain description
     kind: tool_description

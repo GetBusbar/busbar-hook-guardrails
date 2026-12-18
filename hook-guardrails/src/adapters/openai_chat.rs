@@ -29,7 +29,7 @@ impl Adapter for OpenAiChat {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_request(buf, out),
-            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
             Direction::Output => parse_response(buf, out),
         }
     }
@@ -714,16 +714,16 @@ impl<'a> Visitor<'a> for Ev<'_> {
     }
 }
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     let mut tools: HashMap<u32, HashSet<u128>> = HashMap::new();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
-        let data = &buf[ev.data_start..ev.data_end];
-        if data.trim_ascii() == b"[DONE]" {
+        if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
+        let prev_opaque = out.opaque_parts;
         let mut v = Ev {
             joiner: &mut joiner,
             out: &mut *out,
@@ -758,9 +758,13 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         }
         // A truncated event never closed its choice.
         v.flush_choice();
+        if ev.data_end <= cx.prefix_len {
+            out.opaque_parts = prev_opaque;
+        }
     }
     ensure_sse_events(
         buf,
+        cx.is_final,
         saw_event,
         "openai_chat sse: non-empty body produced no events",
     )?;

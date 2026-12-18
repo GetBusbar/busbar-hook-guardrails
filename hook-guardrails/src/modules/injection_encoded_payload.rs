@@ -674,6 +674,7 @@ mod tests {
             direction: crate::types::Direction::Send,
             path: "/",
             history: false,
+            meta: false,
             decoded: text,
             continued: false,
         };

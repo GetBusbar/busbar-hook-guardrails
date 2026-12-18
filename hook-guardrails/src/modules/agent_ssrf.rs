@@ -786,6 +786,7 @@ mod tests {
             direction: Direction::Send,
             path: "/",
             history: false,
+            meta: false,
             decoded: text,
             continued: false,
         };
@@ -1063,6 +1064,7 @@ mod tests {
             direction: Direction::Send,
             path: "/",
             history: false,
+            meta: false,
             decoded: t.as_bytes(),
             continued: false,
         };

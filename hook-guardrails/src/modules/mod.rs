@@ -57,6 +57,8 @@ pub struct ScanCx<'a> {
     pub path: &'a str,
     /// A history span (not new).
     pub history: bool,
+    /// Metadata attached to reply text (e.g. citation titles/snippets), not the primary reply itself.
+    pub meta: bool,
     /// The decoded text before normalisation (equal to the scan text when it was plain ASCII). Use it to see
     /// what normalisation removes (invisible characters, compatibility forms); report such findings with
     /// `decoded: true`.
@@ -132,6 +134,11 @@ pub trait ModuleInstance: Send + Sync {
     /// arguments. Text-matching modules override this to `true`; modules that already decode JSON escapes or
     /// inspect `ScanCx::decoded` leave it `false` so unescaped quotes do not break JSON tokenisers.
     fn scans_unescaped_tool_call(&self) -> bool {
+        false
+    }
+    /// Whether this module validates complete logical assistant replies assembled across message parts
+    /// rather than individual stream fragments.
+    fn scans_reply(&self) -> bool {
         false
     }
     /// Scan one stream's text.

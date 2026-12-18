@@ -10,7 +10,7 @@ use std::time::Instant;
 use aho_corasick::AhoCorasick;
 use regex_automata::{Input, PatternSet};
 
-use crate::compile::{CAllow, CVariant, Compiled};
+use crate::compile::{CAllow, CModule, CVariant, Compiled};
 use crate::def::{Condition, RegexTarget};
 use crate::modules::{ModFinding, ModuleOutcome, ScanCx, Sha256Fn};
 use crate::types::{Direction, SpanKind};
@@ -323,6 +323,31 @@ pub(crate) fn scan_stream_with_whole(
     out: &mut Vec<Finding>,
     errors: &mut Vec<ModuleError>,
 ) -> bool {
+    scan_stream_with_whole_and_modules(
+        c,
+        job,
+        is_whole,
+        c.modules.iter(),
+        Some(&job.st.text),
+        true,
+        scratch,
+        out,
+        errors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_stream_with_whole_and_modules<'a>(
+    c: &Compiled,
+    job: StreamJob<'_>,
+    is_whole: bool,
+    modules: impl Iterator<Item = &'a CModule>,
+    reply: Option<&[u8]>,
+    run_regex: bool,
+    scratch: &mut Scratch,
+    out: &mut Vec<Finding>,
+    errors: &mut Vec<ModuleError>,
+) -> bool {
     let StreamJob {
         st,
         si,
@@ -336,51 +361,47 @@ pub(crate) fn scan_stream_with_whole(
     let (text, _) = st.scan_text();
     let kbit = st.kind.bit();
     scratch.regex_budget_used = 0;
-    let reg_raw_start = out.len();
-    // Skip keyword and regex matching on empty scan text; modules still see `decoded` (including
-    // explicit empty assistant replies for schema validation and invisible-only spans).
-    if !scan_regex_text(c, text, job, scratch, out, errors, None) {
-        return false;
-    }
-    let reg_raw_end = out.len();
-    // Tool-call arguments are JSON documents inside a JSON string; a single outer decode leaves inner escapes
-    // (`\uXXXX`, `\/`) intact. Run regex variants and modules over an inner-unescaped normalised view so
-    // guardrails (`secrets.*`, `pii.*`, `url.*`, keywords, canaries) cannot be evaded with JSON string escapes.
-    let tool_unesc = (st.kind == SpanKind::ToolCall)
-        .then(|| build_tool_unescaped_norm(&st.text))
-        .flatten();
-    if let Some(ref unesc) = tool_unesc {
-        let reg_raw_ranges = RawRanges::from_findings(&out[reg_raw_start..reg_raw_end], st);
-        if !scan_regex_text(
-            c,
-            &unesc.text,
-            job,
-            scratch,
-            out,
-            errors,
-            Some((unesc, &reg_raw_ranges)),
-        ) {
+    let mut tool_unesc = None;
+    if run_regex {
+        let reg_raw_start = out.len();
+        // Skip keyword and regex matching on empty scan text; modules still see `decoded` (including
+        // explicit empty assistant replies for schema validation and invisible-only spans).
+        if !scan_regex_text(c, text, job, scratch, out, errors, None) {
             return false;
+        }
+        let reg_raw_end = out.len();
+        // Tool-call arguments are JSON documents inside a JSON string; a single outer decode leaves inner escapes
+        // (`\uXXXX`, `\/`) intact. Run regex variants and modules over an inner-unescaped normalised view so
+        // guardrails (`secrets.*`, `pii.*`, `url.*`, keywords, canaries) cannot be evaded with JSON string escapes.
+        tool_unesc = (st.kind == SpanKind::ToolCall)
+            .then(|| build_tool_unescaped_norm(&st.text))
+            .flatten();
+        if let Some(ref unesc) = tool_unesc {
+            let reg_raw_ranges = RawRanges::from_findings(&out[reg_raw_start..reg_raw_end], st);
+            if !scan_regex_text(
+                c,
+                &unesc.text,
+                job,
+                scratch,
+                out,
+                errors,
+                Some((unesc, &reg_raw_ranges)),
+            ) {
+                return false;
+            }
         }
     }
 
-    let cx = ScanCx {
-        kind: st.kind,
-        direction,
-        path,
-        history: !st.new,
-        decoded: &st.text,
-        continued,
-    };
     let unesc_cx = tool_unesc.as_ref().map(|unesc| ScanCx {
         kind: st.kind,
         direction,
         path,
         history: !st.new,
+        meta: st.meta,
         decoded: &unesc.text,
         continued,
     });
-    for cm in &c.modules {
+    for cm in modules {
         if cm.kinds & kbit == 0 {
             continue;
         }
@@ -390,6 +411,22 @@ pub(crate) fn scan_stream_with_whole(
         if !is_whole && cm.instance.requires_whole_for(direction, path) {
             continue;
         }
+        let scans_reply = cm.instance.scans_reply();
+        let decoded = if scans_reply {
+            let Some(reply) = reply else { continue };
+            reply
+        } else {
+            &st.text
+        };
+        let cx = ScanCx {
+            kind: st.kind,
+            direction,
+            path,
+            history: !st.new,
+            meta: st.meta,
+            decoded,
+            continued,
+        };
         if expired() {
             return false;
         }
@@ -423,16 +460,21 @@ pub(crate) fn scan_stream_with_whole(
             let v = &c.variants[vi as usize];
             if v.kinds & kbit == 0
                 || f.confidence < v.threshold
-                || f.end > if f.decoded { st.text.len() } else { text.len() }
+                || f.end > if f.decoded { decoded.len() } else { text.len() }
                 || f.start > f.end
             {
                 continue;
             }
+            let (start, end) = if scans_reply {
+                (0, st.text.len())
+            } else {
+                (f.start, f.end)
+            };
             out.push(Finding {
                 var: vi,
                 stream: si,
-                start: f.start,
-                end: f.end,
+                start,
+                end,
                 confidence: f.confidence,
                 decoded: f.decoded,
             });

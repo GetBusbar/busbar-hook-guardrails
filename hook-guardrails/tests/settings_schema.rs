@@ -91,3 +91,11 @@ fn explicit_null_settings_are_refused_like_the_schema() {
     }
     assert!(Guardrails::open(br#"{"pack":"payment-cards"}"#).is_ok());
 }
+
+#[test]
+fn empty_default_region_strings_are_refused_unconditionally() {
+    let Err(err) = Guardrails::open(br#"{"default_region":[""]}"#) else {
+        panic!("expected empty default_region to be refused");
+    };
+    assert!(err.contains("default_region"), "{err}");
+}

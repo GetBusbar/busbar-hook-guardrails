@@ -65,18 +65,11 @@ fn compile(guardrail: &str, name: &str, schema: &Value) -> Result<Schema, String
             "{guardrail}: schema `{name}` must be an object or boolean"
         ));
     }
-    if has_remote_ref(schema) {
-        return Err(format!(
-            "{guardrail}: schema `{name}` has a non-local $ref; remote references are not allowed"
-        ));
+    if let Err(err) = crate::schema::check_refs(schema, 0) {
+        return Err(format!("{guardrail}: schema `{name}`: {err}"));
     }
     Schema::compile(schema)
         .map_err(|e| format!("{guardrail}: schema `{name}` does not compile: {e}"))
-}
-
-/// True when any schema-positioned `$ref` string is not a local `#` fragment, or uses unsupported ref keywords.
-fn has_remote_ref(v: &Value) -> bool {
-    crate::schema::check_refs(v, 0).is_err()
 }
 
 /// RFC 8259 §2 JSON whitespace: space, horizontal tab, line feed, carriage return.
@@ -120,6 +113,10 @@ impl ModuleInstance for Instance {
         true
     }
 
+    fn scans_reply(&self) -> bool {
+        true
+    }
+
     fn scan(&self, _text: &[u8], cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) {
         let _ = self.scan_checked(cx, out);
     }
@@ -138,7 +135,7 @@ impl ModuleInstance for Instance {
 
 impl Instance {
     fn scan_checked(&self, cx: &ScanCx<'_>, out: &mut Vec<ModFinding>) -> ModuleOutcome {
-        if cx.kind != SpanKind::Assistant || cx.history {
+        if cx.kind != SpanKind::Assistant || cx.history || cx.meta {
             return ModuleOutcome::Complete;
         }
         let Some(validator) = self.schemas.get(cx.path).or(self.default.as_ref()) else {
@@ -188,9 +185,9 @@ mod tests {
     #[test]
     fn remote_refs_detected() {
         let v: Value = serde_json::json!({"properties": {"a": {"$ref": "https://x/y.json"}}});
-        assert!(has_remote_ref(&v));
+        assert!(crate::schema::check_refs(&v, 0).is_err());
         let v: Value = serde_json::json!({"$defs": {"a": {"type": "string"}}, "$ref": "#/$defs/a"});
-        assert!(!has_remote_ref(&v));
+        assert!(crate::schema::check_refs(&v, 0).is_ok());
     }
 
     #[test]

@@ -987,32 +987,38 @@ impl Schema {
                         return Ok(false);
                     }
                 }
-                for (k, val) in map {
-                    budget.tick()?;
-                    if let Some(pn) = o.property_names {
-                        if !self.valid_node(pn, &Value::String(k.clone()), depth + 1, budget)? {
-                            return Ok(false);
-                        }
-                    }
-                    let mut matched = false;
-                    if let Some(&sub) = o.properties.get(k) {
-                        matched = true;
-                        if !self.valid_node(sub, val, depth + 1, budget)? {
-                            return Ok(false);
-                        }
-                    }
-                    for (re, sub) in &o.pattern_properties {
-                        if re.is_match(k.as_bytes()) {
-                            matched = true;
-                            if !self.valid_node(*sub, val, depth + 1, budget)? {
+                if o.property_names.is_some()
+                    || !o.properties.is_empty()
+                    || !o.pattern_properties.is_empty()
+                    || o.additional_properties.is_some()
+                {
+                    for (k, val) in map {
+                        budget.tick()?;
+                        if let Some(pn) = o.property_names {
+                            if !self.valid_node(pn, &Value::String(k.clone()), depth + 1, budget)? {
                                 return Ok(false);
                             }
                         }
-                    }
-                    if !matched {
-                        if let Some(ap) = o.additional_properties {
-                            if !self.valid_node(ap, val, depth + 1, budget)? {
+                        let mut matched = false;
+                        if let Some(&sub) = o.properties.get(k) {
+                            matched = true;
+                            if !self.valid_node(sub, val, depth + 1, budget)? {
                                 return Ok(false);
+                            }
+                        }
+                        for (re, sub) in &o.pattern_properties {
+                            if re.is_match(k.as_bytes()) {
+                                matched = true;
+                                if !self.valid_node(*sub, val, depth + 1, budget)? {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        if !matched {
+                            if let Some(ap) = o.additional_properties {
+                                if !self.valid_node(ap, val, depth + 1, budget)? {
+                                    return Ok(false);
+                                }
                             }
                         }
                     }

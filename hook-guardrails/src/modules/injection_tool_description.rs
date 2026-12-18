@@ -770,6 +770,7 @@ mod tests {
             direction: Direction::Output,
             path: "/",
             history: false,
+            meta: false,
             decoded: text.as_bytes(),
             continued: false,
         };
@@ -835,6 +836,7 @@ mod tests {
             direction: Direction::Output,
             path: "/",
             history: false,
+            meta: false,
             decoded: b"Adds two numbers.",
             continued: false,
         };
@@ -913,6 +915,7 @@ mod tests {
             direction: Direction::Output,
             path: "/",
             history: false,
+            meta: false,
             decoded,
             continued: false,
         };

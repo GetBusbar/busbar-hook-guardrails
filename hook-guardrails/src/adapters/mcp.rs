@@ -73,9 +73,18 @@ impl Adapter for Mcp {
                 if !matches!(first, None | Some(b'{') | Some(b'[')) {
                     continue;
                 }
+                let prev_opaque = out.opaque_parts;
                 parse_body(buf, ev.data_start, ev.data_end, send, ev.complete, out)?;
+                if ev.data_end <= cx.prefix_len {
+                    out.opaque_parts = prev_opaque;
+                }
             }
-            ensure_sse_events(buf, saw_event, "mcp sse: non-empty body produced no events")?;
+            ensure_sse_events(
+                buf,
+                cx.is_final,
+                saw_event,
+                "mcp sse: non-empty body produced no events",
+            )?;
             return Ok(());
         }
         parse_body(buf, 0, buf.len(), send, false, out)

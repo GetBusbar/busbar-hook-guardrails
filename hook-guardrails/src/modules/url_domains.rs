@@ -788,6 +788,7 @@ mod tests {
             direction: Direction::Output,
             path: "/",
             history: false,
+            meta: false,
             decoded: text,
             continued: false,
         };
@@ -881,6 +882,7 @@ mod tests {
             direction: Direction::Output,
             path: "/",
             history: false,
+            meta: false,
             decoded: text,
             continued: false,
         };

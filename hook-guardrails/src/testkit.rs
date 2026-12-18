@@ -156,7 +156,6 @@ fn scan_compiled(
         })
         .collect();
     out.sort();
-    out.dedup();
     Ok(out)
 }
 
@@ -211,7 +210,6 @@ pub fn run_fixtures(
             })
             .collect();
         want.sort();
-        want.dedup();
         if got != want {
             failures.push(format!(
                 "{id} / {}: expected {:?}, got {:?}",

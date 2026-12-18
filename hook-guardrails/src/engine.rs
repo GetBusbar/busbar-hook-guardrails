@@ -14,8 +14,8 @@ use crate::framing::Framing;
 use crate::modules::{CallCx, ModuleOutcome, Sha256Fn};
 use crate::registry;
 use crate::scan::{
-    scan_stream_with_whole, Finding, ModuleError, ModuleErrorKind, Scratch as ScanScratch,
-    StreamJob,
+    scan_stream_with_whole_and_modules, Finding, ModuleError, ModuleErrorKind,
+    Scratch as ScanScratch, StreamJob,
 };
 use crate::settings::{BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding};
 use crate::types::{Action, Direction, Grant, Mode, Role, SpanKind};
@@ -451,10 +451,13 @@ impl Guardrails {
                     continued,
                     sha256,
                 };
-                !scan_stream_with_whole(
+                !scan_stream_with_whole_and_modules(
                     c,
                     job,
                     is_whole,
+                    c.modules.iter().filter(|cm| !cm.instance.scans_reply()),
+                    None,
+                    true,
                     &mut scratch.scan,
                     &mut scratch.findings,
                     &mut scratch.errors,
@@ -466,6 +469,55 @@ impl Guardrails {
                     return Decision::Fail(FailReason::Deadline);
                 }
                 return Decision::Abstain;
+            }
+        }
+        if is_whole && c.modules.iter().any(|cm| cm.instance.scans_reply()) {
+            let mut replies: Vec<(Option<u32>, usize, Vec<u8>)> = Vec::new();
+            for (si, st) in parsed.streams.iter().enumerate() {
+                if st.kind != SpanKind::Assistant || !st.new || st.meta || (gate && st.tap_only) {
+                    continue;
+                }
+                if let Some(id) = st.msg {
+                    if let Some((_, _, buf_reply)) =
+                        replies.iter_mut().find(|(mid, _, _)| *mid == Some(id))
+                    {
+                        buf_reply.extend_from_slice(&st.text);
+                        continue;
+                    }
+                }
+                replies.push((st.msg, si, st.text.clone()));
+            }
+            for (_, first_si, reply_bytes) in replies {
+                let st = &parsed.streams[first_si];
+                let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {
+                    let job = StreamJob {
+                        st,
+                        si: first_si as u32,
+                        direction: dir,
+                        path: input.path,
+                        deadline: input.deadline,
+                        continued,
+                        sha256,
+                    };
+                    !scan_stream_with_whole_and_modules(
+                        c,
+                        job,
+                        is_whole,
+                        c.modules.iter().filter(|cm| cm.instance.scans_reply()),
+                        Some(&reply_bytes),
+                        false,
+                        &mut scratch.scan,
+                        &mut scratch.findings,
+                        &mut scratch.errors,
+                    )
+                };
+                if expired {
+                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                    if gate {
+                        return Decision::Fail(FailReason::Deadline);
+                    }
+                    return Decision::Abstain;
+                }
             }
         }
         // Whole-call module checks (size, parameter limits, tool-args schema).

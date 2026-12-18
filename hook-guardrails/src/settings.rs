@@ -229,6 +229,11 @@ impl Settings {
         }) {
             return Err(format!("settings: guardrail `{k}` takes no params"));
         }
+        if let Some(regions) = &self.scope.default_region {
+            if regions.iter().any(String::is_empty) {
+                return Err("settings: `default_region` entries must not be empty".to_owned());
+            }
+        }
         Ok(())
     }
 }
