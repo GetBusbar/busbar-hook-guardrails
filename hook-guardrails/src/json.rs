@@ -457,10 +457,13 @@ pub fn raw_at_escapes(escapes: &[EscRun], i: u32) -> u32 {
     }
 }
 
+/// Decoded text, optional escape map, and number of raw bytes consumed.
+pub type Decoded<'a> = (Cow<'a, [u8]>, Option<Box<[EscRun]>>, usize);
+
 /// Decode the inside of a JSON string. Returns the text, the sparse decoded→raw escape map (only when at
 /// least one escape was decoded), and how many raw bytes were consumed (a cut-off escape at the end is left
 /// out).
-pub fn decode(raw: &[u8]) -> (Cow<'_, [u8]>, Option<Box<[EscRun]>>, usize) {
+pub fn decode(raw: &[u8]) -> Decoded<'_> {
     if memchr::memchr(b'\\', raw).is_none() {
         return (Cow::Borrowed(raw), None, raw.len());
     }
