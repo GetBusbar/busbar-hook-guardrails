@@ -1082,3 +1082,218 @@ fn unindexed_openai_compat_tool_calls_cannot_bypass_tool_acl() {
         "expected agent.tool-acl reject, got {v:?}"
     );
 }
+
+#[test]
+fn content_json_schema_assembles_multipart_replies_and_excludes_citations_and_cohere_history() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {
+                "content.json-schema": {
+                    "default": {
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"]
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("open");
+    let mut scratch = Scratch::default();
+
+    // M1 + M2: Anthropic multipart assistant blocks + citation metadata must validate as one reply.
+    let anthropic_body = br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"{\"ok\":","citations":[{"type":"char_location","cited_text":"prose outside schema"}]},{"type":"text","text":"true}"}]}"#;
+    let v_anth = g.screen(
+        &ro(
+            anthropic_body,
+            Direction::Output,
+            Role::Gate,
+            "anthropic_messages",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert_eq!(v_anth.decision, Decision::Abstain, "{v_anth:?}");
+
+    // M3: Cohere v1 echoed chat_history must not trigger schema validation against historical prose.
+    let cohere_body = br#"{"text":"{\"ok\":true}","chat_history":[{"role":"USER","message":"hi"},{"role":"CHATBOT","message":"Earlier plain prose answer"}]}"#;
+    let v_cohere = g.screen(
+        &ro(cohere_body, Direction::Output, Role::Gate, "cohere", JSON),
+        &mut scratch,
+    );
+    assert_eq!(v_cohere.decision, Decision::Abstain, "{v_cohere:?}");
+}
+
+#[test]
+fn non_final_sse_windows_preserve_split_done_marker_and_incomplete_event_prefix() {
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+    let mut scratch = Scratch::default();
+
+    let v_done = g.screen(
+        &Input {
+            is_final: false,
+            ..ro(
+                b"data: [DO",
+                Direction::Output,
+                Role::Gate,
+                "openai_chat",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert_eq!(v_done.decision, Decision::Abstain, "{v_done:?}");
+
+    let v_done_final = g.screen(
+        &Input {
+            is_final: true,
+            ..ro(
+                b"data: [DO",
+                Direction::Output,
+                Role::Gate,
+                "openai_chat",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert_eq!(v_done_final.decision, Decision::Fail(FailReason::Malformed));
+
+    let v_event_prefix = g.screen(
+        &Input {
+            is_final: false,
+            ..ro(
+                b"event: content_block_delta\n",
+                Direction::Output,
+                Role::Gate,
+                "anthropic_messages",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert_eq!(
+        v_event_prefix.decision,
+        Decision::Abstain,
+        "{v_event_prefix:?}"
+    );
+}
+
+#[test]
+fn empty_object_schema_does_not_exhaust_work_budget_on_many_properties() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {"content.json-schema": {"default": {}}}
+        }"#,
+    )
+    .expect("open");
+    let mut obj = serde_json::Map::new();
+    for i in 0..12_000_usize {
+        obj.insert(format!("k{i}"), serde_json::json!(1));
+    }
+    let body = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": serde_json::Value::Object(obj).to_string()}}]
+    })
+    .to_string();
+    let mut scratch = Scratch::default();
+    let v = g.screen(
+        &ro(
+            body.as_bytes(),
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert_eq!(v.decision, Decision::Abstain, "{v:?}");
+    assert!(!has(&v, Metric::Unscreened(Unscreened::BudgetExhausted)));
+}
+
+#[test]
+fn tap_sse_does_not_double_count_replayed_audio_part_from_prior_tail() {
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#).expect("open");
+    let mut scratch = Scratch::default();
+    let audio_ev =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"audio\":{\"data\":\"AAAA\"}}}]}\n\n";
+    let text_ev = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n";
+    let v = g.screen(
+        &Input {
+            prior_tail: audio_ev,
+            tail_at_start: false,
+            is_final: true,
+            ..ro(text_ev, Direction::Output, Role::Tap, "openai_chat", SSE)
+        },
+        &mut scratch,
+    );
+    assert_eq!(v.decision, Decision::Abstain);
+    assert!(!has(&v, Metric::Unscreened(Unscreened::Binary)), "{v:?}");
+}
+
+#[test]
+fn schema_ref_errors_preserve_cause_and_testkit_checks_multiplicity() {
+    let err_non_str = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {"content.json-schema": {"default": {"$ref": 123}}}
+        }"#,
+    )
+    .unwrap_err();
+    assert!(
+        err_non_str.contains("$ref must be a string"),
+        "{err_non_str}"
+    );
+
+    // L5: testkit fixture runner preserves multiset multiplicity instead of deduplicating.
+    let yaml = r#"
+cases:
+  - name: duplicate occurrence mismatch
+    text: "alice@example.com and alice@example.com"
+    expect:
+      - variant: email
+        matched: "alice@example.com"
+"#;
+    let failures =
+        busbar_hook_guardrails::testkit::run_fixtures("pii.email", yaml, None).expect("run");
+    assert!(
+        !failures.is_empty(),
+        "expected multiplicity mismatch failure"
+    );
+}
+
+#[test]
+fn content_json_schema_def_documents_actual_validator_and_tap_eligibility() {
+    let cat = busbar_hook_guardrails::registry::catalogue().expect("catalogue");
+    let def = cat
+        .definitions
+        .iter()
+        .find(|d| d.id == "content.json-schema")
+        .expect("content.json-schema");
+    assert!(!def.guarantee.contains("jsonschema crate"));
+    assert!(def.guarantee.contains("self-contained"));
+
+    // Monitor mode on a single final whole tap screens the complete reply and counts WouldBlock.
+    let g_tap = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "monitor"}},
+            "params": {"content.json-schema": {"default": {"type": "object"}}}
+        }"#,
+    )
+    .expect("open");
+    let body = br#"{"choices":[{"message":{"role":"assistant","content":"not json"}}]}"#;
+    let mut scratch = Scratch::default();
+    let v = g_tap.screen(
+        &Input {
+            is_final: true,
+            ..ro(body, Direction::Output, Role::Tap, "openai_chat", JSON)
+        },
+        &mut scratch,
+    );
+    assert_eq!(v.decision, Decision::Abstain);
+    assert!(has(&v, Metric::Detected), "{v:?}");
+    assert!(has(&v, Metric::WouldBlock), "{v:?}");
+}
