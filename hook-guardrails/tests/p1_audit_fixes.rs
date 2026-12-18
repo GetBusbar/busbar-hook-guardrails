@@ -1256,7 +1256,7 @@ cases:
     text: "alice@example.com and alice@example.com"
     expect:
       - variant: email
-        matched: "alice@example.com"
+        match: "alice@example.com"
 "#;
     let failures =
         busbar_hook_guardrails::testkit::run_fixtures("pii.email", yaml, None).expect("run");
