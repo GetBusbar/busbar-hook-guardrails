@@ -185,9 +185,9 @@ mod tests {
     #[test]
     fn remote_refs_detected() {
         let v: Value = serde_json::json!({"properties": {"a": {"$ref": "https://x/y.json"}}});
-        assert!(has_remote_ref(&v));
+        assert!(crate::schema::check_refs(&v, 0).is_err());
         let v: Value = serde_json::json!({"$defs": {"a": {"type": "string"}}, "$ref": "#/$defs/a"});
-        assert!(!has_remote_ref(&v));
+        assert!(crate::schema::check_refs(&v, 0).is_ok());
     }
 
     #[test]

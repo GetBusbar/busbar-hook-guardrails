@@ -1242,7 +1242,8 @@ fn schema_ref_errors_preserve_cause_and_testkit_checks_multiplicity() {
             "params": {"content.json-schema": {"default": {"$ref": 123}}}
         }"#,
     )
-    .unwrap_err();
+    .err()
+    .expect("expected open to fail");
     assert!(
         err_non_str.contains("$ref must be a string"),
         "{err_non_str}"
