@@ -61,7 +61,7 @@ impl Adapter for OpenAiResponses {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_request(buf, out),
-            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
             Direction::Output => parse_response(buf, out),
         }
     }
@@ -704,16 +704,16 @@ impl Opened {
 
 work_counter!();
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     let mut opened = Opened::default();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
-        let data = &buf[ev.data_start..ev.data_end];
-        if data.trim_ascii() == b"[DONE]" {
+        if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
+        let prev_opaque = out.opaque_parts;
         let mut w = Walker::new(buf, Mode::Event);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
@@ -857,9 +857,13 @@ fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             }
             _ => {}
         }
+        if ev.data_end <= cx.prefix_len {
+            out.opaque_parts = prev_opaque;
+        }
     }
     ensure_sse_events(
         buf,
+        cx.is_final,
         saw_event,
         "openai_responses sse: non-empty body produced no events",
     )?;

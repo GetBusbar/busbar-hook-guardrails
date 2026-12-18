@@ -58,7 +58,7 @@ impl Adapter for A2a {
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
             Direction::Send => parse_doc(buf, out, true),
-            Direction::Output if cx.is_sse(buf) => parse_stream(buf, out),
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
             Direction::Output => parse_doc(buf, out, false),
         }
     }
@@ -742,19 +742,28 @@ fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseErr
     Ok(())
 }
 
-fn parse_stream(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut arts = ArtJoin::default();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
+        let prev_opaque = out.opaque_parts;
         let mut d = Doc::new(buf, false);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
         super::walk_sse_event(buf, &ev, &mut d, out)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, out, Some(&mut arts), ev.data_end.saturating_sub(1));
+        if ev.data_end <= cx.prefix_len {
+            out.opaque_parts = prev_opaque;
+        }
     }
-    ensure_sse_events(buf, saw_event, "a2a sse: non-empty body produced no events")?;
+    ensure_sse_events(
+        buf,
+        cx.is_final,
+        saw_event,
+        "a2a sse: non-empty body produced no events",
+    )?;
     Ok(())
 }
 

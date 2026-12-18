@@ -32,6 +32,7 @@ ci-verify:
             arm64|aarch64) arch="arm64" ;;
           esac
           gl_dir="$(mktemp -d)"
+          trap 'rm -rf "$gl_dir"' EXIT
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_${os}_${arch}.tar.gz" | tar -xz -C "$gl_dir" gitleaks
           export GITLEAKS_BIN="$gl_dir/gitleaks"
         fi

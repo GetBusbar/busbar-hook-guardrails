@@ -233,6 +233,7 @@ mod tests {
             direction: Direction::Output,
             path: "/",
             history: false,
+            meta: false,
             decoded: text.as_bytes(),
             continued: false,
         };
@@ -263,6 +264,7 @@ mod tests {
             direction: Direction::Output,
             path: "/",
             history: false,
+            meta: false,
             decoded: text.as_bytes(),
             continued: false,
         };

@@ -20,6 +20,11 @@ rank: 50
 mask:
   placeholder: '[INVALID]'
 guarantee: >
-  Deterministic JSON Schema validation (jsonschema crate, no remote references) of the whole assistant text.
-  Runs only in an enforce gate with `whole`; never masks. Paths with no schema and no default are not checked.
-  Reasoning and tool-call spans are not checked.
+  Deterministic validation using the built-in self-contained JSON Schema subset validator (supports
+  standard Draft 2020-12 / Draft-07 object, array, string, number, type, combinator, and local `#`
+  `$ref` keywords; remote references and external schema crates are not used) over the complete
+  assistant reply text (excluding reply metadata such as citations).
+  Enforce-mode gates require `whole` delivery and fail closed on partial or continued windows;
+  taps run only when a single final window with empty `prior_tail` delivers the complete reply
+  (including monitor mode). Never masks. Paths with no schema and no default are not checked;
+  reasoning and tool-call spans are not checked.

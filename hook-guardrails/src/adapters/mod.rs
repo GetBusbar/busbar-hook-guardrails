@@ -410,22 +410,48 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
     out
 }
 
+impl SseEvent<'_> {
+    /// A terminal `[DONE]` marker, or an incomplete prefix of one at the end of a non-final window.
+    pub(crate) fn is_done_or_prefix(&self, buf: &[u8], is_final: bool) -> bool {
+        let data = buf[self.data_start..self.data_end].trim_ascii_start();
+        data.trim_ascii_end() == b"[DONE]"
+            || (!is_final
+                && !self.complete
+                && buf[self.data_end..]
+                    .iter()
+                    .all(|b| matches!(b, b'\r' | b'\n'))
+                && b"[DONE]".starts_with(data))
+    }
+}
+
 /// Ensure a non-empty SSE buffer that yielded no `data:` events contains only SSE comments (`:`-prefixed
-/// lines) or whitespace, failing closed on mislabelled plain JSON or malformed text.
+/// lines), whitespace, or (on non-final windows) incomplete BOM / SSE field prefixes, failing closed on
+/// mislabelled plain JSON or malformed text.
 pub(crate) fn ensure_sse_events(
     buf: &[u8],
+    is_final: bool,
     saw_event: bool,
     msg: &'static str,
 ) -> Result<(), ParseError> {
-    if saw_event {
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
+    const FIELDS: [&[u8]; 4] = [b"event:", b"id:", b"retry:", b"data:"];
+    if saw_event || (!is_final && BOM.starts_with(buf)) {
         return Ok(());
     }
-    let body = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf);
-    let comments_only = body.split(|&b| b == b'\n' || b == b'\r').all(|line| {
+    let body = buf.strip_prefix(BOM).unwrap_or(buf);
+    let mut lines = body.split(|&b| b == b'\n' || b == b'\r').peekable();
+    while let Some(line) = lines.next() {
         let t = line.trim_ascii();
-        t.is_empty() || t.starts_with(b":")
-    });
-    if !comments_only {
+        if t.is_empty() || t.starts_with(b":") {
+            continue;
+        }
+        if !is_final
+            && FIELDS.iter().any(|field| {
+                line.starts_with(field) || (lines.peek().is_none() && field.starts_with(line))
+            })
+        {
+            continue;
+        }
         return Err(ParseError::Malformed(msg));
     }
     Ok(())

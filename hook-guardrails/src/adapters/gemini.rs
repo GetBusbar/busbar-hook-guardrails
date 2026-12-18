@@ -953,10 +953,10 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
-        let data = &buf[ev.data_start..ev.data_end];
-        if data.trim_ascii() == b"[DONE]" {
+        if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
+        let prev_opaque = out.opaque_parts;
         let mut w = Walk::new(buf, Mode::Chunk);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is read
         // as far as it goes; a malformed one can't be screened, so the body fails, and so does a complete one
@@ -971,9 +971,13 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         }
         w.finish();
         j.chunk(out, buf, &w, ev.data_start);
+        if ev.data_end <= cx.prefix_len {
+            out.opaque_parts = prev_opaque;
+        }
     }
     ensure_sse_events(
         buf,
+        cx.is_final,
         saw_event,
         "gemini sse: non-empty body produced no events",
     )?;
