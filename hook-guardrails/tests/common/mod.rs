@@ -3,8 +3,6 @@
 
 //! Shared helpers for integration tests.
 
-#![allow(dead_code)]
-
 use base64::Engine;
 use busbar_hook_guardrails::adapters::{Adapter, Cx, ParseError, Parsed};
 use busbar_hook_guardrails::view::Stream;

@@ -5,7 +5,7 @@
 //! media types, message indexes, trailing documents, integral float indexes, tool schema descriptions,
 //! duplicate roles/arrays, hostile stream indexes, and converge regressions.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{
     a2a, anthropic, bedrock, cohere, gemini, mcp, openai_chat, openai_responses, Adapter, Cx,

@@ -4,7 +4,7 @@
 //! Every definition parses and compiles, every pack loads, every fixture passes, and build/README/pack/regex
 //! invariants hold.
 
-mod common;
+pub mod common;
 
 use std::path::PathBuf;
 

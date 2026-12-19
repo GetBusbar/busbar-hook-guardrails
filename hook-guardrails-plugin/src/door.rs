@@ -11,6 +11,7 @@
 //! - Tool-description pinning (`injection.tool-description`) delegates SHA-256 directly to the Engine's host
 //!   FIPS crypto service (`HostExt::digest_into(Hash::Sha256, ...)`).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -90,15 +91,30 @@ impl<'a> Call<'a> {
     }
 }
 
+// Missing content has one fixed counter per direction. Share these values across
+// calls, and retain the existing owned vector for counters returned by screening.
+type Counts = Cow<'static, [Count]>;
+
+const fn missing_content(direction: Direction) -> Count {
+    Count {
+        metric: Metric::Unscreened(Unscreened::ModuleError),
+        guardrail: None,
+        direction,
+    }
+}
+
+static MISSING_SEND: [Count; 1] = [missing_content(Direction::Send)];
+static MISSING_OUTPUT: [Count; 1] = [missing_content(Direction::Output)];
+
 /// The pure answer for one call (never emits `VERB_REWRITE`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
     /// Let the traffic through unchanged (with optional metric counts).
-    Abstain(Vec<Count>),
+    Abstain(Counts),
     /// Refuse the call with operator text (audited; exposed only under `expose_message`).
-    Reject(String, Vec<Count>),
+    Reject(Cow<'static, str>, Counts),
     /// Fail closed: core applies the binding's `on_error` (propagating failure telemetry counts).
-    Fail(&'static str, Vec<Count>),
+    Fail(&'static str, Counts),
 }
 
 /// Pure decision function: screens `call` at `point` in detect + block / shadow-audit mode.
@@ -115,18 +131,14 @@ pub(crate) fn decide(
         (Point::NOTIFY, Some(stage::SEND)) => (Direction::Send, Role::Tap),
         (Point::NOTIFY, Some(stage::OUTPUT)) => (Direction::Output, Role::Tap),
         // Any other point/stage (e.g. routing candidate calls or non-send/output taps) is out of scope.
-        _ => return Answer::Abstain(Vec::new()),
+        _ => return Answer::Abstain(Cow::Borrowed(&[])),
     };
     let Some(content) = call.content else {
-        let counts = if call.resend {
-            Vec::new()
-        } else {
-            vec![Count {
-                metric: Metric::Unscreened(Unscreened::ModuleError),
-                guardrail: None,
-                direction,
-            }]
-        };
+        let counts: Counts = Cow::Borrowed(match (call.resend, direction) {
+            (true, _) => &[],
+            (false, Direction::Send) => &MISSING_SEND,
+            (false, Direction::Output) => &MISSING_OUTPUT,
+        });
         return match role {
             Role::Gate => Answer::Fail(NO_CONTENT, counts),
             Role::Tap => Answer::Abstain(counts),
@@ -154,20 +166,20 @@ pub(crate) fn decide(
     };
     let verdict = g.screen_with_sha256(&input, scratch, sha256);
     // Honor S_RESEND failover deduplication: do not double-count findings already counted on an earlier attempt.
-    let counts = if call.resend {
-        Vec::new()
+    let counts: Counts = if call.resend {
+        Cow::Borrowed(&[])
     } else {
-        verdict.counts
+        Cow::Owned(verdict.counts)
     };
     if role == Role::Tap {
         return Answer::Abstain(counts);
     }
     match verdict.decision {
         Decision::Abstain => Answer::Abstain(counts),
-        Decision::Reject(reason) => Answer::Reject(cold::rejected(&reason), counts),
+        Decision::Reject(reason) => Answer::Reject(Cow::Owned(cold::rejected(&reason)), counts),
         // Safety belt: 1.6.0 never emits VERB_REWRITE; fail closed by blocking if redaction was requested.
         Decision::Fail(FailReason::Grant) | Decision::Rewrite(_) => {
-            Answer::Reject(cold::redaction_disabled(), counts)
+            Answer::Reject(Cow::Borrowed(cold::REDACT_DISABLED), counts)
         }
         Decision::Fail(FailReason::Module(_)) => {
             Answer::Fail("guardrails: a module failed", counts)

@@ -3,7 +3,7 @@
 
 //! The A2A adapter on v0.1 (`type`), v0.2/v0.3 (`kind`), v1.0 (no discriminator) wire shapes, and regressions.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{a2a, for_format, Adapter, ParseError, Parsed};
 use busbar_hook_guardrails::{

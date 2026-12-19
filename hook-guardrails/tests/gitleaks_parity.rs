@@ -5,7 +5,8 @@
 //! binary, and the rule ids it reports must equal the variants the fixture expects. Differences that are
 //! deliberate are listed in `third_party/gitleaks/README.md` and skipped by name below.
 //!
-//! Runs only when `GITLEAKS_BIN` names the binary (CI installs it); otherwise it returns at once.
+//! Discovers Gitleaks from `GITLEAKS_BIN`, `PATH`, or standard Homebrew locations; fails in CI
+//! if no binary is available, and returns early locally when uninstalled.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -19,17 +20,35 @@ const DOCUMENTED: &[&str] = &[
     "path-dependent nuget password still matches without the path (default log)",
 ];
 
+const GITLEAKS_CANDIDATES: &[&str] = &[
+    "gitleaks",
+    "/opt/homebrew/bin/gitleaks",
+    "/usr/local/bin/gitleaks",
+];
+
+fn resolve_gitleaks_bin() -> Option<PathBuf> {
+    if let Some(bin) = std::env::var_os("GITLEAKS_BIN").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(bin));
+    }
+    GITLEAKS_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|candidate| {
+            Command::new(candidate)
+                .arg("version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+}
+
 #[test]
 fn gitleaks_binary_agrees_with_fixtures() {
-    let bin = match std::env::var("GITLEAKS_BIN") {
-        Ok(b) => b,
-        Err(_) => {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "GITLEAKS_BIN must be set in CI"
-            );
-            return;
-        }
+    let Some(bin) = resolve_gitleaks_bin() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "GITLEAKS_BIN must be set or gitleaks must be installed in CI"
+        );
+        return;
     };
     let ver = Command::new(&bin)
         .arg("version")

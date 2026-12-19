@@ -3,7 +3,7 @@
 
 //! OpenAI Chat, Anthropic Messages, and shared SSE/base64 adapter integration regressions.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{
     anthropic, openai_chat, sse_events, Adapter, Cx, ParseError, Parsed,

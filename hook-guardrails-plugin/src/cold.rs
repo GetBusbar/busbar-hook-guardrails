@@ -6,7 +6,8 @@
 
 use busbar_hook_guardrails::RejectReason;
 
-const REDACT_DISABLED: &str = "guardrails: blocked by policy (redaction is disabled in 1.6.0)";
+pub(crate) const REDACT_DISABLED: &str =
+    "guardrails: blocked by policy (redaction is disabled in 1.6.0)";
 
 /// The operator's reason for a refusal (never carries a `BUSBAR-` error code).
 #[cold]
@@ -22,11 +23,4 @@ pub(crate) fn rejected(reason: &RejectReason) -> String {
         }
         RejectReason::Logprobs => "guardrails: logprobs are refused".to_owned(),
     }
-}
-
-/// The refusal for a call that asked for redaction: 1.6.0 never rewrites, so it blocks instead.
-#[cold]
-#[inline(never)]
-pub(crate) fn redaction_disabled() -> String {
-    REDACT_DISABLED.to_owned()
 }

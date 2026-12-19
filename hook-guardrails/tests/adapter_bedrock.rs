@@ -4,7 +4,7 @@
 //! The Bedrock adapter: Converse bodies, ConverseStream event-stream framing, InvokeModel delegation, and
 //! stream/framing regressions.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{bedrock, Adapter, Cx, ParseError, Parsed};
 use busbar_hook_guardrails::{
