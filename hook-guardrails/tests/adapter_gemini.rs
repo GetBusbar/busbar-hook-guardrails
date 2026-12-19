@@ -4,7 +4,7 @@
 //! Gemini adapter integration regressions: server-side `toolCall`/`toolResponse`, singleton `contents`/`parts`,
 //! duplicate/bad candidate indexes, and Vertex AI streamed `partialArgs`.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{gemini, ParseError, Parsed};
 use busbar_hook_guardrails::{Direction, SpanKind};

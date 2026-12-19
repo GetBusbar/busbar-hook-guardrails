@@ -3,7 +3,7 @@
 
 //! End-to-end behaviour of `screen` on real wire shapes, streaming windows, framing, and settings regressions.
 
-mod common;
+pub mod common;
 
 use std::time::Instant;
 

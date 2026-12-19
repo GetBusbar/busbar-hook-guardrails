@@ -3,7 +3,7 @@
 
 //! End-to-end regression tests for all 7 release-gating P1 audit fixes.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::{
     Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,

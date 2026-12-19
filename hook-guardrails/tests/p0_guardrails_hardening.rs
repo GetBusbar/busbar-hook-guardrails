@@ -5,7 +5,7 @@
 //! doesn't recognise passing with nothing screened, and caller-supplied `thought` / signature / reasoning
 //! markers taking a user turn out of screening.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{
     anthropic, bedrock, cohere, gemini, openai_chat, openai_responses, Adapter, ParseError, Parsed,

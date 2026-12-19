@@ -4,7 +4,7 @@
 //! GAP-021-17: the documented default action of `injection.hidden-text` is strip for Unicode tag characters
 //! (ASCII smuggling) and bidi overrides (Trojan Source), end to end on a real request, not only detected.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::{
     Decision, Direction, Guardrails, Metric, RejectReason, Role, Scratch,

@@ -3,7 +3,7 @@
 
 //! The OpenAI Responses adapter on real wire shapes: request, response, SSE stream, and tool/opaque regressions.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{openai_responses::ADAPTER, ParseError, Parsed};
 use busbar_hook_guardrails::{

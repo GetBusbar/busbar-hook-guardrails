@@ -327,3 +327,40 @@ fn extreme_deadline_ms_does_not_panic_across_ffi() {
     let ans = decide(&g, Point::ROUTE, &call, None, &mut Scratch::default());
     assert!(matches!(ans, Answer::Abstain(c) if c.is_empty()));
 }
+
+#[test]
+fn missing_content_reports_its_direction_once_for_gates_and_taps() {
+    let g = open(BLOCK_CARD);
+    for (stage, direction) in [
+        (stage::SEND, Direction::Send),
+        (stage::OUTPUT, Direction::Output),
+    ] {
+        let mut call = send_call("openai", b"");
+        call.content = None;
+        call.stage = Some(stage);
+        for resend in [false, true] {
+            call.resend = resend;
+            let gate = decide(&g, Point::ROUTE, &call, None, &mut Scratch::default());
+            let tap = decide(&g, Point::NOTIFY, &call, None, &mut Scratch::default());
+            let Answer::Fail(reason, gate_counts) = gate else {
+                panic!("missing content must fail at a gate");
+            };
+            assert_eq!(reason, NO_CONTENT);
+            let Answer::Abstain(tap_counts) = tap else {
+                panic!("missing content must not block a tap");
+            };
+            assert_eq!(gate_counts, tap_counts);
+            if resend {
+                assert!(gate_counts.is_empty());
+            } else {
+                assert_eq!(gate_counts.len(), 1);
+                assert_eq!(gate_counts[0].direction, direction);
+                assert_eq!(
+                    gate_counts[0].metric,
+                    Metric::Unscreened(Unscreened::ModuleError)
+                );
+                assert_eq!(gate_counts[0].guardrail, None);
+            }
+        }
+    }
+}

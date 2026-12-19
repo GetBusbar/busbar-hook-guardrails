@@ -3,7 +3,7 @@
 
 //! The MCP adapter on MCP 2025-06-18 / 2025-11-25 wire shapes, the plane's MRTR relay, and regressions.
 
-mod common;
+pub mod common;
 
 use busbar_hook_guardrails::adapters::{mcp, Adapter, ParseError, Parsed};
 use busbar_hook_guardrails::{Direction, SpanKind};
