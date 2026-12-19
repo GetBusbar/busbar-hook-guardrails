@@ -44,7 +44,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", tag = "engine-green", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "bbff620a2291b74f81c73f37c5eb831798d2a508", version = "=1.6.0-rc.2" }
 # Fleet rows (busbar root table).
 base64 = "0.22"
 memchr = "2"
