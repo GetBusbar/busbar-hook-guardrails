@@ -362,10 +362,11 @@ fn gemini_outer_array_rejects_leading_duplicate_and_trailing_commas() {
 }
 
 #[test]
-fn monitor_finding_in_tool_args_schema_does_not_suppress_budget_exhaustion() {
-    // `unknown-tool` is monitor-only while `args-invalid` is enforced. A payload carrying an unknown
-    // tool call alongside a schema-validation bomb must NOT let the monitor-mode finding hide
-    // `BudgetExhausted` at the gate.
+fn tool_args_schema_budget_exhaustion_at_gate_and_monitor_reporting_at_tap() {
+    // Compilation assigns monitor-mode `unknown-tool` to the tap and enforcing `args-invalid` to the gate.
+    // On a payload carrying both an unknown tool call and a schema-validation bomb:
+    // - the gate fails closed with `BudgetExhausted` (the monitor-only variant is not compiled into the gate);
+    // - the tap reports the monitor-mode `unknown-tool` finding alongside `Unscreened::BudgetExhausted`.
     let g = Guardrails::open(
         br##"{
             "rules": {
@@ -388,15 +389,76 @@ fn monitor_finding_in_tool_args_schema_does_not_suppress_budget_exhaustion() {
     )
     .expect("open");
     let body = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"unlisted_tool","arguments":"{}"}},{"id":"2","type":"function","function":{"name":"bomb","arguments":"{\"x\":1}"}}]}}]}"#;
-    let v = g.screen(
+    let v_gate = g.screen(
         &ro(body, Direction::Output, Role::Gate, "openai_chat", JSON),
         &mut Scratch::default(),
     );
     assert!(
-        matches!(v.decision, Decision::Fail(FailReason::BudgetExhausted(ref id)) if id.as_ref() == "content.tool-args-schema"),
-        "expected BudgetExhausted despite monitor-mode unknown-tool finding, got {v:?}"
+        matches!(v_gate.decision, Decision::Fail(FailReason::BudgetExhausted(ref id)) if id.as_ref() == "content.tool-args-schema"),
+        "expected BudgetExhausted at gate, got {v_gate:?}"
     );
-    assert!(has(&v, Metric::Unscreened(Unscreened::BudgetExhausted)));
+    assert!(has(
+        &v_gate,
+        Metric::Unscreened(Unscreened::BudgetExhausted)
+    ));
+
+    let v_tap = g.screen(
+        &ro(body, Direction::Output, Role::Tap, "openai_chat", JSON),
+        &mut Scratch::default(),
+    );
+    assert_eq!(v_tap.decision, Decision::Abstain);
+    assert!(has(&v_tap, Metric::Detected));
+    assert!(has(&v_tap, Metric::WouldBlock));
+    assert!(has(&v_tap, Metric::Unscreened(Unscreened::BudgetExhausted)));
+}
+
+#[test]
+fn degraded_json_gate_ignores_path_inapplicable_json_schema() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {
+                "content.json-schema": {"mode": "enforce", "action": "block"}
+            },
+            "params": {
+                "content.json-schema": {
+                    "schemas": {
+                        "/configured": {"type": "object", "required": ["ok"]}
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("open");
+    let head = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"{\"ok\":"#;
+    let tail = br#"true}"}}]}"#;
+
+    let other = g.screen(
+        &Input {
+            path: "/other",
+            prior_tail: head,
+            ..ro(tail, Direction::Output, Role::Gate, "openai_chat", JSON)
+        },
+        &mut Scratch::default(),
+    );
+    assert_eq!(
+        other.decision,
+        Decision::Abstain,
+        "schema configured only for /configured must not fail degraded document on /other: {other:?}"
+    );
+
+    let configured = g.screen(
+        &Input {
+            path: "/configured",
+            prior_tail: head,
+            ..ro(tail, Direction::Output, Role::Gate, "openai_chat", JSON)
+        },
+        &mut Scratch::default(),
+    );
+    assert_eq!(
+        configured.decision,
+        Decision::Fail(FailReason::Malformed),
+        "schema configured for /configured must fail closed on degraded document: {configured:?}"
+    );
 }
 
 #[test]
