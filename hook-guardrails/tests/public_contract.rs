@@ -61,3 +61,25 @@ fn edited_frame_preserves_the_partial_tail_and_refuses_edits_in_it() {
         Err(Unframeable)
     );
 }
+
+#[test]
+fn frame_rebuild_refuses_invalid_offsets_and_unconsumed_edits() {
+    let input = frame(b"abc");
+    let edit = |start, end| Edit {
+        start,
+        end,
+        with: vec![b'x'],
+    };
+    let end = input.len();
+    for edits in [
+        vec![edit(end, end)],
+        vec![edit(end + 1, end + 2)],
+        vec![edit(14, 13)],
+        vec![edit(12, 14), edit(13, 15)],
+        vec![edit(14, 15), edit(12, 13)],
+    ] {
+        assert_eq!(rebuild_event_stream(&input, 0, &edits), Err(Unframeable));
+    }
+    assert_eq!(rebuild_event_stream(&input, end + 1, &[]), Err(Unframeable));
+    assert_eq!(whole_frames_end(&input, usize::MAX), usize::MAX);
+}

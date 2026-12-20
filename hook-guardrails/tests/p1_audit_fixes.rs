@@ -2314,3 +2314,61 @@ fn responses_tool_snapshots_count_each_call_once() {
         }
     }
 }
+
+#[test]
+fn local_schema_references_require_valid_escapes_and_array_indices() {
+    let opens = |pointer: &str| {
+        let settings = serde_json::json!({
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {"content.json-schema": {"default": {
+                "$defs": {"a%": true, "a%xy": true, "b~2": true, "01": true},
+                "allOf": [true],
+                "$ref": pointer
+            }}}
+        });
+        Guardrails::open(settings.to_string().as_bytes()).is_ok()
+    };
+    for pointer in [
+        "#/$defs/a%",
+        "#/$defs/a%xy",
+        "#/$defs/b~2",
+        "#/allOf/00",
+        "#/allOf/+0",
+    ] {
+        assert!(!opens(pointer), "{pointer}");
+    }
+    for pointer in [
+        "#/$defs/a%25",
+        "#/$defs/a%25xy",
+        "#/$defs/b~02",
+        "#/$defs/01",
+        "#/allOf/0",
+    ] {
+        assert!(opens(pointer), "{pointer}");
+    }
+}
+
+#[test]
+fn adapter_and_framer_agree_on_sse_sniffing() {
+    use busbar_hook_guardrails::{adapters::Cx, framing::Framing};
+    for (content_type, bytes, expected) in [
+        ("application/json", b"data: {}".as_slice(), false),
+        ("text/event-stream-extra", b"event: ping", false),
+        ("", b"\xef\xbb\xbfdata: {}", true),
+        ("", b"event: ping", true),
+    ] {
+        let cx = Cx {
+            direction: Direction::Output,
+            path: "/",
+            content_type,
+            prefix_len: 0,
+            continued: false,
+            is_final: true,
+        };
+        assert_eq!(cx.is_sse(bytes), expected);
+        assert_eq!(
+            Framing::detect(content_type, "/", bytes, b"") == Framing::Sse,
+            expected
+        );
+    }
+}
