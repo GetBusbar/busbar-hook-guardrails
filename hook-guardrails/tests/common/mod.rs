@@ -5,6 +5,7 @@
 
 use base64::Engine;
 use busbar_hook_guardrails::adapters::{Adapter, Cx, ParseError, Parsed};
+use busbar_hook_guardrails::framing::crc32;
 use busbar_hook_guardrails::view::Stream;
 use busbar_hook_guardrails::{
     Direction, Grant, Guardrails, Input, Metric, Role, SpanKind, Verdict,
@@ -138,7 +139,7 @@ pub fn b64(s: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
 }
 
-/// One AWS event-stream message (CRCs zeroed: the Bedrock adapter doesn't check them).
+/// One AWS event-stream message with valid prelude and message CRCs.
 pub fn es_frame(event: &str, payload: &str) -> Vec<u8> {
     let mut h = Vec::new();
     for (name, value) in [
@@ -153,13 +154,15 @@ pub fn es_frame(event: &str, payload: &str) -> Vec<u8> {
         h.extend_from_slice(value.as_bytes());
     }
     let total = 12 + h.len() + payload.len() + 4;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&(total as u32).to_be_bytes());
     out.extend_from_slice(&(h.len() as u32).to_be_bytes());
-    out.extend_from_slice(&[0; 4]);
+    let prelude_crc = crc32(&out[..8]);
+    out.extend_from_slice(&prelude_crc.to_be_bytes());
     out.extend_from_slice(&h);
     out.extend_from_slice(payload.as_bytes());
-    out.extend_from_slice(&[0; 4]);
+    let message_crc = crc32(&out);
+    out.extend_from_slice(&message_crc.to_be_bytes());
     out
 }
 
