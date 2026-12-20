@@ -520,6 +520,8 @@ pub(crate) struct StreamEv<'b> {
     buf: &'b [u8],
     pub(crate) ty: Option<JStr>,
     pub(crate) index: u32,
+    /// Wire offset of the delimiter that made the numeric index readable.
+    index_at: usize,
     /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real block 0,
     /// so the event fails instead.
     pub(crate) bad_index: bool,
@@ -544,6 +546,7 @@ impl<'b> StreamEv<'b> {
             buf,
             ty: None,
             index: 0,
+            index_at: 0,
             bad_index: false,
             redacted_end: None,
             deltas: Vec::new(),
@@ -554,16 +557,24 @@ impl<'b> StreamEv<'b> {
         }
     }
 
-    pub(crate) fn is_stop(&self) -> bool {
-        self.ty
-            .is_some_and(|s| &value(self.buf, s)[..] == b"content_block_stop")
+    fn event_is(&self, name: &[u8], header: Option<&[u8]>) -> bool {
+        // A partial JSON type cannot supersede the SSE header, even if the
+        // visible prefix happens to spell a complete event name.
+        let ty = self
+            .ty
+            .filter(|s| s.complete || header.is_none())
+            .map(|s| value(self.buf, s));
+        ty.as_deref().or(header) == Some(name)
+    }
+
+    pub(crate) fn is_stop(&self, event: Option<&[u8]>) -> bool {
+        self.event_is(b"content_block_stop", event)
     }
 
     /// The event type can follow `delta`. Even a field named `text` in a message
     /// update is metadata and must never join the default block (index zero).
     pub(crate) fn separate_message_metadata(&mut self, event: Option<&[u8]>) {
-        let ty = self.ty.map(|s| value(self.buf, s));
-        if ty.as_deref().or(event) == Some(b"message_delta") {
+        if self.event_is(b"message_delta", event) {
             self.metadata
                 .extend(self.deltas.drain(..).map(|(_, _, _, s)| s));
         }
@@ -572,8 +583,8 @@ impl<'b> StreamEv<'b> {
 
 impl<'a> Visitor<'a> for StreamEv<'_> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
-        if path_is(p, &["index"]) {
-            set_index(raw, &mut self.index, &mut self.bad_index);
+        if path_is(p, &["index"]) && set_index(raw, &mut self.index, &mut self.bad_index) {
+            self.index_at = super::buf_end_offset(self.buf, raw);
         }
     }
 
@@ -664,11 +675,6 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         if v.redacted_end.is_some_and(|end| end > cx.prefix_len) {
             out.opaque_parts += 1;
         }
-        // A partial JSON type cannot supersede the SSE header, even if the
-        // visible prefix happens to spell a complete event name.
-        if ev.event.is_some() {
-            v.ty = v.ty.filter(|s| s.complete);
-        }
         v.separate_message_metadata(ev.event);
         let idx = v.index;
         for &(f, kind, signed, s) in &v.deltas {
@@ -695,8 +701,12 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                 _ => push_single(out, buf, s, SpanKind::ToolResult, true, false),
             }
         }
-        if v.is_stop() {
-            joiner.close_families(out, &F_ALL, idx, 0, ev.data_start);
+        // A cut immediately after `data:` leaves data_start in the next window.
+        if ev.data_start < ev.data_end && v.is_stop(ev.event) {
+            // Block zero is the default. A nonzero stop can only close its
+            // block once the index arrives, possibly in the replay window.
+            let at = if idx == 0 { ev.data_start } else { v.index_at };
+            joiner.close_families(out, &F_ALL, idx, 0, at);
         }
     }
     // Keep the joiner's indices stable until all deltas have arrived, then order the reply by block.

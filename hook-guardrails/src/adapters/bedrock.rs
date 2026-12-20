@@ -1044,7 +1044,7 @@ fn invoke_chunk(
         .iter()
         .map(|&(f, kind, _, s)| (f, kind, f == anthropic::F_META, s));
     emit_invoke(c, &dec, v.index, found, joiner, text_blocks, out);
-    if v.is_stop() {
+    if v.is_stop(None) {
         close_invoke(v.index, c.raw_start, joiner, out);
     }
 }
