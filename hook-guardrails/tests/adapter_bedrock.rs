@@ -974,6 +974,26 @@ fn invoke_stream_out_of_order_text_blocks_assemble_in_index_order() {
 }
 
 #[test]
+fn image_payload_is_counted_once_when_only_the_crc_is_pending() {
+    let image = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"image":{"source":{"bytes":"AAAA"}}}}"#,
+    );
+    let both = [image.as_slice(), image.as_slice()].concat();
+    for cut in image.len() - 4..image.len() {
+        let first = parse(&image[..cut], &stream_cx(CONVERSE_STREAM, false));
+        assert!(first.truncated);
+        assert_eq!(first.opaque_parts, 1);
+        let next = Cx {
+            prefix_len: cut,
+            ..stream_cx(CONVERSE_STREAM, true)
+        };
+        assert_eq!(parse(&image, &next).opaque_parts, 0);
+        assert_eq!(parse(&both, &next).opaque_parts, 1);
+    }
+}
+
+#[test]
 fn complete_opaque_frame_in_prior_tail_does_not_recount_opaque_parts() {
     let img = frame(
         "contentBlockDelta",

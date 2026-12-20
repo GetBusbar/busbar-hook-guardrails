@@ -225,6 +225,21 @@ fn chat_prediction_content_is_screened_at_send_gate() {
 }
 
 #[test]
+fn both_unscreened_reason_lists_document_budget_exhaustion() {
+    let guide = include_str!("../../docs/GUARDRAILS.md");
+    for marker in [
+        "guardrail_unscreened_total{reason}",
+        "`unscreened` reasons the plugin emits",
+    ] {
+        let list = guide
+            .lines()
+            .find(|line| line.contains(marker))
+            .expect(marker);
+        assert!(list.contains("`budget_exhausted`"), "{list}");
+    }
+}
+
+#[test]
 fn schema_work_budget_exhaustion_surfaces_budget_exhausted_at_gate() {
     let g = Guardrails::open(
         br##"{
@@ -1448,6 +1463,58 @@ fn responses_multi_item_reply_assembly_and_completed_part_merge() {
 }
 
 #[test]
+fn responses_schema_checks_explicit_empty_snapshots_without_deltas() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {"content.json-schema": {"default": {"type": "object"}}}
+        }"#,
+    )
+    .expect("open");
+    let screen = |body: &str, ct| {
+        g.screen(
+            &ro(
+                body.as_bytes(),
+                Direction::Output,
+                Role::Gate,
+                "openai_responses",
+                ct,
+            ),
+            &mut Scratch::default(),
+        )
+        .decision
+    };
+    let item =
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]}"#;
+    let response = format!(r#"{{"output":[{item}]}}"#);
+    let done = r#"{"type":"response.output_text.done","text":""}"#;
+    let part = r#"{"type":"response.content_part.done","part":{"type":"output_text","text":""}}"#;
+    let item_done = format!(r#"{{"type":"response.output_item.done","item":{item}}}"#);
+    let completed = format!(r#"{{"type":"response.completed","response":{response}}}"#);
+    let valid = completed.replace(r#""text":"""#, r#""text":"{}""#);
+    for event in [done, part, &item_done, &completed] {
+        let body = format!("data: {event}\n\n");
+        assert!(
+            matches!(
+                screen(&body, SSE),
+                Decision::Reject(RejectReason::Blocked(_))
+            ),
+            "{event}"
+        );
+        // An empty snapshot must not hide later, populated text for the same part.
+        assert_eq!(
+            screen(&format!("{body}data: {valid}\n\n"), SSE),
+            Decision::Abstain
+        );
+    }
+    assert!(matches!(
+        screen(&response, JSON),
+        Decision::Reject(RejectReason::Blocked(_))
+    ));
+    assert_eq!(screen(r#"{"output":[]}"#, JSON), Decision::Abstain);
+}
+
+#[test]
 fn invoke_message_start_text_forms_one_schema_reply() {
     let g = Guardrails::open(
         br#"{
@@ -1506,10 +1573,16 @@ fn tool_policies_ignore_mcp_result_data_but_check_custom_calls() {
     )
     .expect("open");
     let result = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[],"structuredContent":{"custom":{"name":"inventory"},"nested":{"tool_calls":[{"custom":{"name":"inventory"}}]}}}}"#;
+    let definitions = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"weather","inputSchema":{"type":"object","examples":[{"function":{"name":"inventory","arguments":"{}"}}]}}]}}"#;
+    let diagnostic = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params","data":{"function":{"name":"inventory","arguments":"{}"}}}}"#;
     let call = br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"type":"custom","custom":{"name":"inventory","input":"{}"}}]}}]}"#;
+    let function = br#"{"error":null,"choices":[{"message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"inventory","arguments":"{}"}}]}}]}"#;
     for (wire, body, expected) in [
         ("mcp", result.as_slice(), 0),
+        ("mcp", definitions.as_slice(), 0),
+        ("mcp", diagnostic.as_slice(), 0),
         ("openai_chat", call.as_slice(), 1),
+        ("openai_chat", function.as_slice(), 1),
     ] {
         let v = g.screen(
             &ro(body, Direction::Output, Role::Tap, wire, JSON),
