@@ -42,6 +42,37 @@ fn v03_message_send_text_data_and_text_file() {
 }
 
 #[test]
+fn file_before_split_discriminator_counts_once_across_replay() {
+    for part in [
+        r#"{"file":{"bytes":"AAAA"},"kind":"file"}"#,
+        r#"{"file":{"uri":"https://example.org/doc"},"type":"f\u0069le"}"#,
+    ] {
+        let doc = format!(r#"{{"result":{{"role":"agent","parts":[{part}]}}}}"#);
+        for (ct, body) in [
+            (common::SSE, format!("data: {doc}\n\n")),
+            (common::JSON, doc),
+        ] {
+            let bytes = body.as_bytes();
+            let start = body.rfind(":\"").unwrap() + 2;
+            let end = body.rfind('"').unwrap();
+            for cut in start..=end + 1 {
+                let mut cx = common::cx(Direction::Output, "/a2a", ct);
+                cx.is_final = false;
+                let first = common::parse(&a2a::ADAPTER, &bytes[..cut], &cx);
+                cx.is_final = true;
+                cx.prefix_len = cut;
+                let replay = common::parse(&a2a::ADAPTER, bytes, &cx);
+                assert_eq!(
+                    (first.opaque_parts, replay.opaque_parts),
+                    (1, 0),
+                    "{ct} {part} cut {cut}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn v01_tasks_send_type_discriminator_agent_role() {
     let body = br#"{"jsonrpc":"2.0","id":"r","method":"tasks/send","params":{"id":"t1","message":{"role":"agent","parts":[{"type":"text","text":"from another agent"}]}}}"#;
     let p = parse(body, Direction::Send, "application/json");

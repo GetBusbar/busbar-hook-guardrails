@@ -1932,6 +1932,10 @@ fn anthropic_stream_metadata_is_excluded_from_native_and_invoke_replies() {
     for metadata in [
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","document_title":"Report","cited_text":"source prose"}}}"#,
         r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END"}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","container":{"id":"container_011","expires_at":"2026-12-20T00:00:00Z"}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_details":{"type":"refusal","category":"policy","explanation":"details","recommended_model":"other"}}}"#,
+        r#"{"delta":{"text":"message metadata"},"type":"message_delta"}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"summary"}}"#,
     ] {
         let native = format!("data: {text}\n\ndata: {metadata}\n\n");
         let invoke = [common::es_chunk(text), common::es_chunk(metadata)].concat();
@@ -2017,6 +2021,47 @@ fn invoke_message_start_text_forms_one_schema_reply() {
                 matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
                 "{v:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn custom_tool_schema_checks_name_and_input_with_a_null_function() {
+    let g = common::open(
+        r#"{
+            "rules":{"content.tool-args-schema":{"mode":"enforce"}},
+            "params":{"content.tool-args-schema":{
+                "tools":{"weather":{"type":"object","required":["city"]}},
+                "unknown_tools":"block"
+            }}
+        }"#,
+    );
+    for (name, input, blocked) in [
+        ("inventory", r#"{"city":"Paris"}"#, true),
+        ("weather", "{}", true),
+        ("weather", r#"{"city":"Paris"}"#, false),
+    ] {
+        let body = serde_json::json!({"choices":[{"message":{"role":"assistant","tool_calls":[{
+            "type":"custom", "function":null, "custom":{"name":name,"input":input}
+        }]}}]})
+        .to_string();
+        let v = g.screen(
+            &ro(
+                body.as_bytes(),
+                Direction::Output,
+                Role::Gate,
+                "openai_chat",
+                JSON,
+            ),
+            &mut Scratch::default(),
+        );
+        if blocked {
+            assert!(
+                matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "content.tool-args-schema"),
+                "{body} {v:?}"
+            );
+        } else {
+            assert_eq!(v.decision, Decision::Abstain, "{body} {v:?}");
         }
     }
 }
