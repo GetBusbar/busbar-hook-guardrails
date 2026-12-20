@@ -364,7 +364,7 @@ impl Guardrails {
             if adapter.name() != "text" {
                 parsed.degraded = true;
                 count(counts, Metric::Unscreened(Unscreened::Degraded), None);
-                if gate && degraded_blocks_enforcing(c, dir, kind) {
+                if gate && degraded_blocks_enforcing(c, dir, input.path, kind) {
                     return Decision::Fail(FailReason::Malformed);
                 }
             }
@@ -871,11 +871,16 @@ fn looks_like_sse_start(tail: &[u8]) -> bool {
         || tail.starts_with(b":")
 }
 
-fn degraded_blocks_enforcing(c: &Compiled, dir: Direction, fallback_kind: SpanKind) -> bool {
+fn degraded_blocks_enforcing(
+    c: &Compiled,
+    dir: Direction,
+    path: &str,
+    fallback_kind: SpanKind,
+) -> bool {
     // Any active enforcing module that requires structured JSON parsing cannot safely enforce on a
     // degraded raw-text fragment.
     let structured_module_enforcing = c.modules.iter().any(|cm| {
-        cm.instance.requires_structured(dir)
+        cm.instance.requires_structured_for(dir, path)
             && cm.variants.iter().any(|&(_, vi)| {
                 c.variants[vi as usize]
                     .resolved

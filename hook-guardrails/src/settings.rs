@@ -359,7 +359,7 @@ pub fn operator_targets(
         matches!(
             spec,
             Specificity::Variant | Specificity::Glob | Specificity::Guardrail
-        ) && r.action != Some(Action::Off)
+        ) && (r.action != Some(Action::Off) || r.action_by_kind.values().any(|&a| a != Action::Off))
     })
 }
 
@@ -443,11 +443,16 @@ pub fn resolve(
         if kinds_allowed & k.bit() == 0 {
             // A kind the definition does not list stays off unless the operator opts it in with an explicit
             // `action_by_kind` entry (GUARDRAILS §4.1: tool calls and arguments are opt-in per guardrail).
-            if let Some(a) = op_keys
+            let opted_in = op_keys
                 .iter()
-                .find_map(|(_, r)| r.action_by_kind.get(&k).copied())
-            {
-                per_kind[k.idx()] = (mode, a);
+                .any(|(_, r)| r.action_by_kind.get(&k).is_some_and(|&a| a != Action::Off));
+            if opted_in {
+                if let Some(a) = op_keys
+                    .iter()
+                    .find_map(|(_, r)| r.action_by_kind.get(&k).copied().or(r.action))
+                {
+                    per_kind[k.idx()] = (mode, a);
+                }
             }
             continue;
         }

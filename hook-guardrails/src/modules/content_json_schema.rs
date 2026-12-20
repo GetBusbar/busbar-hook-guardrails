@@ -113,6 +113,10 @@ impl ModuleInstance for Instance {
         true
     }
 
+    fn requires_structured_for(&self, dir: crate::types::Direction, path: &str) -> bool {
+        self.requires_whole_for(dir, path)
+    }
+
     fn scans_reply(&self) -> bool {
         true
     }
