@@ -46,6 +46,8 @@ fn file_before_split_discriminator_counts_once_across_replay() {
     for part in [
         r#"{"file":{"bytes":"AAAA"},"kind":"file"}"#,
         r#"{"file":{"uri":"https://example.org/doc"},"type":"f\u0069le"}"#,
+        r#"{"type":"data","file":{"bytes":"AAAA"},"kind":"file"}"#,
+        r#"{"kind":"text","file":{"uri":"https://example.org/doc"},"type":"f\u0069le"}"#,
     ] {
         let doc = format!(r#"{{"result":{{"role":"agent","parts":[{part}]}}}}"#);
         for (ct, body) in [
@@ -53,7 +55,7 @@ fn file_before_split_discriminator_counts_once_across_replay() {
             (common::JSON, doc),
         ] {
             let bytes = body.as_bytes();
-            let start = body.rfind(":\"").unwrap() + 2;
+            let start = body.rfind(',').unwrap();
             let end = body.rfind('"').unwrap();
             for cut in start..=end + 1 {
                 let mut cx = common::cx(Direction::Output, "/a2a", ct);

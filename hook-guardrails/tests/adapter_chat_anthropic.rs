@@ -982,6 +982,43 @@ fn chat_custom_tool_description_is_a_span() {
 }
 
 #[test]
+fn anthropic_message_header_separates_metadata_through_every_type_split() {
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"reply\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"delta\":{\"text\":\"metadata\"},\"type\":\"message_delta\"}\n\n",
+    );
+    let mut cx = common::cx(Direction::Output, "/v1/messages", SSE);
+    cx.is_final = false;
+    let start = body.rfind("message_delta").unwrap();
+    for cut in start..=start + "message_delta".len() {
+        let p = common::parse(&anthropic::ADAPTER, &body.as_bytes()[..cut], &cx);
+        assert_eq!(common::texts(&p), ["reply", "metadata"], "cut {cut}");
+        assert!(!p.streams[0].meta);
+        assert!(p.streams[1].meta);
+    }
+}
+
+#[test]
+fn anthropic_compaction_is_screened_outside_the_schema_reply() {
+    let body =
+        br#"{"content":[{"content":"summary","type":"compaction"},{"type":"text","text":"{}"}]}"#;
+    let p = anth(body, Direction::Output, JSON);
+    assert!(has(&p, SpanKind::Assistant, "summary"));
+    assert!(p.streams[0].meta);
+    assert!(!p.streams[1].meta);
+
+    let g = common::open(
+        r#"{"rules":{"content.json-schema":{"mode":"enforce"}},"params":{"content.json-schema":{"default":{"type":"object"}}}}"#,
+    );
+    let v = g.screen(
+        &common::input(body, Direction::Output, Role::Gate, "anthropic", JSON),
+        &mut Scratch::default(),
+    );
+    assert_eq!(v.decision, Decision::Abstain, "{v:?}");
+}
+
+#[test]
 fn anthropic_stream_unknown_delta_is_screened_and_stop_reason_ignored() {
     let sse = concat!(
         "event: content_block_delta\n",
