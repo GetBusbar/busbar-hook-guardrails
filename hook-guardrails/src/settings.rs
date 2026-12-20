@@ -67,11 +67,11 @@ pub enum Opaque {
     Reject,
 }
 
-/// Whether a block on history spans blocks or masks.
+/// Whether to block or log enforcing findings in request history.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockScope {
-    /// Block only new spans; history findings are masked (default).
+    /// Block only new spans and log history findings (default).
     #[default]
     New,
     /// Block any span.

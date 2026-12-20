@@ -917,7 +917,13 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     // content parts that appear only in `response.output_item.done` or `response.completed`.
     let mut authoritative_parts: HashSet<(u32, u32)> = HashSet::new();
     let mut ordered_parts: Vec<((u32, u32, u32, usize), usize)> = Vec::new();
+    let mut empty_deltas = Vec::new();
     for ((oi, ci, fam), si) in delta_parts {
+        if out.streams[si].text.is_empty() {
+            // A placeholder must not claim the part before its completed text arrives.
+            empty_deltas.push((oi, ci, si));
+            continue;
+        }
         out.streams[si].msg = Some(oi);
         authoritative_parts.insert((oi, ci));
         ordered_parts.push(((oi, ci, fam, 0), si));
@@ -943,6 +949,15 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         for ci in claimed {
             authoritative_parts.insert((item_oi, ci));
+        }
+    }
+    // Preserve explicit empty replies for schema validation when there was no replacement.
+    for (oi, ci, si) in empty_deltas {
+        if authoritative_parts.insert((oi, ci)) {
+            out.streams[si].msg = Some(oi);
+            ordered_parts.push(((oi, ci, 4, 0), si));
+        } else {
+            out.streams[si].meta = true;
         }
     }
     reorder_streams_by_key(out, ordered_parts);

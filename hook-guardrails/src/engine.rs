@@ -473,28 +473,16 @@ impl Guardrails {
             }
         }
         if is_whole && c.modules.iter().any(|cm| cm.instance.scans_reply()) {
-            let mut replies: Vec<(usize, Vec<u8>)> = Vec::new();
-            let mut by_msg: HashMap<u32, usize> = HashMap::new();
-            for (si, st) in parsed.streams.iter().enumerate() {
-                if input.deadline.is_some_and(|d| Instant::now() >= d) {
-                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
-                    if gate {
-                        return Decision::Fail(FailReason::Deadline);
-                    }
-                    return Decision::Abstain;
-                }
-                if st.kind != SpanKind::Assistant || !st.new || st.meta || (gate && st.tap_only) {
-                    continue;
-                }
-                if let Some(id) = st.msg {
-                    if let Some(&ri) = by_msg.get(&id) {
-                        replies[ri].1.extend_from_slice(&st.text);
-                        continue;
-                    }
-                    by_msg.insert(id, replies.len());
-                }
-                replies.push((si, st.text.clone()));
-            }
+            let Some(replies) = assemble_replies(&parsed.streams, gate, || {
+                input.deadline.is_some_and(|d| Instant::now() >= d)
+            }) else {
+                count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                return if gate {
+                    Decision::Fail(FailReason::Deadline)
+                } else {
+                    Decision::Abstain
+                };
+            };
             for (first_si, reply_bytes) in replies {
                 let st = &parsed.streams[first_si];
                 let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {
@@ -863,6 +851,34 @@ impl Guardrails {
     }
 }
 
+/// Group assistant parts by message, retaining the first stream for finding attribution.
+/// Expiry discards the partial assembly so a truncated reply is never validated.
+fn assemble_replies(
+    streams: &[Stream],
+    gate: bool,
+    mut expired: impl FnMut() -> bool,
+) -> Option<Vec<(usize, Vec<u8>)>> {
+    let mut replies: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut by_msg: HashMap<u32, usize> = HashMap::new();
+    for (si, st) in streams.iter().enumerate() {
+        if expired() {
+            return None;
+        }
+        if st.kind != SpanKind::Assistant || !st.new || st.meta || (gate && st.tap_only) {
+            continue;
+        }
+        if let Some(id) = st.msg {
+            if let Some(&ri) = by_msg.get(&id) {
+                replies[ri].1.extend_from_slice(&st.text);
+                continue;
+            }
+            by_msg.insert(id, replies.len());
+        }
+        replies.push((si, st.text.clone()));
+    }
+    Some(replies)
+}
+
 struct Group {
     stream: u32,
     start: usize,
@@ -1125,6 +1141,28 @@ fn inside_escape(buf: &[u8], at: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_assembly_checks_deadline_between_parts() {
+        let mut streams = Vec::new();
+        for part in [b"{", b"}"] {
+            let mut st = Stream::new(SpanKind::Assistant, true, false);
+            st.msg = Some(0);
+            st.text.extend_from_slice(part);
+            streams.push(st);
+        }
+        assert_eq!(
+            assemble_replies(&streams, true, || false),
+            Some(vec![(0, b"{}".to_vec())])
+        );
+        let mut checks = 0;
+        let result = assemble_replies(&streams, true, || {
+            checks += 1;
+            checks == 2
+        });
+        assert!(result.is_none());
+        assert_eq!(checks, 2);
+    }
 
     #[test]
     fn open_compiles_every_slot() {

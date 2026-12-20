@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 id: coding-agents
 title: Coding agents
-summary: "Keep secrets out of model context without breaking the agent, block server-side request forgery, and watch shell, path and injection risks."
+summary: "Block secrets and server-side request forgery, and watch shell, path and injection risks."
 helps_with: [OWASP LLM02, OWASP LLM06]
 default_mode: monitor
 settings:
   split_finding: block
 does_not_cover:
+  - "No live redaction. Enforcing findings block even on signed output. Request history is logged by default."
   - "Semantic prompt injection, obfuscated shell commands and DNS rebinding."
   - "Long streamed tool arguments without whole mode."
-  - "Signed spans (Gemini function calls with a thought signature, Anthropic thinking) are counted, not masked."
   - "A blocked user turn refuses the request until the user changes it."
 rules:
   secrets.gitleaks: { mode: enforce, action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }

@@ -1003,7 +1003,12 @@ fn invoke_chunk(
         out.opaque_parts += 1;
     }
     for &(kind, _, s) in &v.singles {
+        let at = out.streams.len();
         emit_whole(c, &dec, kind, s, out);
+        if kind == SpanKind::Assistant {
+            // Prefilled message_start blocks precede the deltas of the same reply.
+            tag_msg(out, at, Some(0));
+        }
     }
     for &s in &v.cites {
         let at = out.streams.len();

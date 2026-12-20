@@ -45,8 +45,15 @@ const MAX_GLOB_LEN: usize = 256;
 const MAX_CALLS: usize = 4096;
 const MAX_JOINED_NAME_LEN: usize = 65_536;
 
-/// Keys whose subtree holds arguments or definitions, never calls.
-const SKIP_KEYS: [&str; 5] = ["input", "arguments", "args", "parameters", "tools"];
+/// Argument values, tool definitions and MCP result data are not invocation envelopes.
+const SKIP_KEYS: [&str; 6] = [
+    "input",
+    "arguments",
+    "args",
+    "parameters",
+    "tools",
+    "structuredContent",
+];
 
 enum Policy {
     /// No params: nothing to enforce.
@@ -700,8 +707,9 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
                 map.next_value_seed(ToolCallsArraySeed { state: self.state })?;
             } else if matches!(
                 k.as_ref(),
-                "function" | "function_call" | "functionCall" | "toolUse" | "custom"
-            ) {
+                "function" | "function_call" | "functionCall" | "toolUse"
+            ) || (self.in_tool_call_item && k == "custom")
+            {
                 if self.in_tool_call_item && (k == "function" || k == "custom") {
                     has_func_or_custom = true;
                 }
@@ -946,7 +954,7 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
                 })?;
             } else if matches!(
                 k.as_ref(),
-                "function" | "function_call" | "functionCall" | "toolUse" | "custom"
+                "function" | "function_call" | "functionCall" | "toolUse"
             ) {
                 let (child_name, _) = map.next_value_seed(LlmSeed {
                     state: self.state,
@@ -1083,10 +1091,7 @@ impl<'de> serde::de::Visitor<'de> for DeltaSeed<'_, '_> {
                 if let Some(n) = fn_name {
                     *self.func_name = Some(n);
                 }
-            } else if matches!(
-                k.as_ref(),
-                "function" | "functionCall" | "toolUse" | "custom"
-            ) {
+            } else if matches!(k.as_ref(), "function" | "functionCall" | "toolUse") {
                 let (child_name, _) = map.next_value_seed(LlmSeed {
                     state: self.state,
                     capture_bytes: false,
