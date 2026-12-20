@@ -14,18 +14,29 @@ pub const VALIDATORS: &[(&str, ValidatorFn)] = &[
     ("latam_rfc", latam_rfc),
 ];
 
-/// Days in a month (1-12); February counts 29 because the year is not always known.
-fn max_day(month: u32) -> u32 {
+/// Days in a month (1-12), accounting for leap years in February.
+fn max_day(month: u32, leap_year: bool) -> u32 {
     match month {
-        2 => 29,
+        2 => {
+            if leap_year {
+                29
+            } else {
+                28
+            }
+        }
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     }
 }
 
 /// `true` when `mm` is 1-12 and `dd` fits the month.
-fn plausible_date(mm: u32, dd: u32) -> bool {
-    (1..=12).contains(&mm) && (1..=max_day(mm)).contains(&dd)
+fn plausible_date(mm: u32, dd: u32, leap_year: bool) -> bool {
+    (1..=12).contains(&mm) && (1..=max_day(mm, leap_year)).contains(&dd)
+}
+
+/// Whether a four-digit Gregorian year is a leap year.
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 /// A two-digit ASCII number from two bytes, `None` if either is not a digit.
@@ -128,11 +139,15 @@ pub fn latam_curp(b: &[u8]) -> bool {
     if !c[..4].iter().all(u8::is_ascii_uppercase) {
         return false;
     }
-    let (Some(_yy), Some(mm), Some(dd)) = (two(c[4], c[5]), two(c[6], c[7]), two(c[8], c[9]))
-    else {
+    let (Some(yy), Some(mm), Some(dd)) = (two(c[4], c[5]), two(c[6], c[7]), two(c[8], c[9])) else {
         return false;
     };
-    if !plausible_date(mm, dd) || !matches!(c[10], b'H' | b'M' | b'X') {
+    let year = if c[16].is_ascii_digit() {
+        1900 + yy
+    } else {
+        2000 + yy
+    };
+    if !plausible_date(mm, dd, is_leap_year(year)) || !matches!(c[10], b'H' | b'M' | b'X') {
         return false;
     }
     if !CURP_STATES.iter().any(|s| s[0] == c[11] && s[1] == c[12]) {
@@ -192,7 +207,8 @@ pub fn latam_rfc(b: &[u8]) -> bool {
         return false;
     }
     let n = |a: char, b: char| (a as u32 - '0' as u32) * 10 + (b as u32 - '0' as u32);
-    if !plausible_date(n(d[2], d[3]), n(d[4], d[5])) {
+    let yy = n(d[0], d[1]);
+    if !plausible_date(n(d[2], d[3]), n(d[4], d[5]), yy % 4 == 0) {
         return false;
     }
     if !c[letters + 6..letters + 8]

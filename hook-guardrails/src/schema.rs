@@ -381,6 +381,7 @@ fn translate_ecma_regex(pat: &str) -> String {
                         'D' => out.push_str("[^0-9]"),
                         'W' => out.push_str("[^0-9A-Za-z_]"),
                         'b' => out.push_str("(?-u:\\b)"),
+                        'B' => out.push_str("(?-u:\\B)"),
                         _ => {
                             out.push('\\');
                             out.push(next);
@@ -621,6 +622,21 @@ impl<'a> Compiler<'a> {
         match v {
             Value::Bool(b) => Ok(Node::Bool(*b)),
             Value::Object(m) => {
+                if !std::ptr::eq(v, self.root) && m.contains_key("$id") {
+                    return Err("nested $id schema resources are not supported".to_owned());
+                }
+                if self.ignore_ref_siblings {
+                    if let Some(r) = m.get("$ref") {
+                        let ptr = r
+                            .as_str()
+                            .ok_or_else(|| "$ref must be a string".to_owned())?;
+                        let o = ObjSchema {
+                            ref_target: Some(self.compile_ref(ptr, depth)?),
+                            ..Default::default()
+                        };
+                        return Ok(Node::Obj(Box::new(o)));
+                    }
+                }
                 for k in m.keys() {
                     if !is_supported_keyword(k) {
                         return Err(format!("unsupported JSON Schema keyword {k:?}"));

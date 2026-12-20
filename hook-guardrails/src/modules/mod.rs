@@ -130,6 +130,10 @@ pub trait ModuleInstance: Send + Sync {
     fn requires_structured(&self, _dir: Direction) -> bool {
         false
     }
+    /// Whether this module requires structured protocol parsing for `(dir, path)` at a gate.
+    fn requires_structured_for(&self, dir: Direction, _path: &str) -> bool {
+        self.requires_structured(dir)
+    }
     /// Whether `scan` should run an additional pass over the inner-unescaped view of a structured tool call's
     /// arguments. Text-matching modules override this to `true`; modules that already decode JSON escapes or
     /// inspect `ScanCx::decoded` leave it `false` so unescaped quotes do not break JSON tokenisers.
