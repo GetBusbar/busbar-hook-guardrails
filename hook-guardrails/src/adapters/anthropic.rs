@@ -681,7 +681,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed, role: Role) -> Result
     let mut joiner = Joiner::default();
     let mut text_blocks = Vec::new();
     let mut saw_event = false;
-    for (ev, dispatch_at) in split_sse_events(buf, 0, |ev, at| (ev, at)) {
+    for (ev, dispatch_at) in split_sse_events(buf, 0, None, |ev, at, _| (ev, at)) {
         saw_event = true;
         let mut v = StreamEv::new(buf, false);
         v.block.prefix_len = cx.prefix_len;
@@ -720,12 +720,15 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed, role: Role) -> Result
             let prev_len = out.streams.len();
             let (si, _) = joiner.push(out, buf, key(f, idx, isolated), kind, signed, s);
             let st = &mut out.streams[si];
-            st.pending_start = pending;
+            let start = st.segs.last().map(|seg| seg.dec_start as usize);
+            if pending && st.pending_start.is_none() {
+                st.pending_start = start;
+            }
             if s.raw_start < cx.prefix_len
                 && resolved_at.is_some_and(|at| at >= cx.prefix_len)
                 && st.replay_join.is_none()
             {
-                st.replay_join = st.segs.last().map(|seg| seg.dec_start as usize);
+                st.replay_join = start;
             }
             if f == F_META {
                 st.meta = true;
@@ -747,7 +750,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed, role: Role) -> Result
             // Citations were always standalone. All other strings were
             // deferred together until classification, independently of index.
             if i >= first_message_delta {
-                st.pending_start = type_at.is_none();
+                st.pending_start = type_at.is_none().then_some(0);
                 if s.complete {
                     st.closed_at = type_at.map(|at| at.max(s.raw_end));
                 }

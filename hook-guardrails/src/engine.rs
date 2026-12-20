@@ -726,16 +726,28 @@ impl Guardrails {
             // Deferral: a match running into the end of a still-growing stream may be truncated. A gate defers it
             // only when it lies wholly in the held-back tail, which leads the next window; anything earlier is
             // released by this call, so it is acted on now. A tap's next window carries it through PRIOR_TAIL.
-            let at_end = g.end >= st.text.len() && st.open;
-            // An unresolved delta can change any match when joined or split
-            // into metadata. Decoded offsets alone cannot identify the affected
-            // matches (normalisation, punctuation and multi-field deltas).
+            let members = &scratch.findings[g.members.clone()];
+            // A domain can grow past a dot even when the regex currently ends
+            // before it. Use the same boundary for deferral and replay, without
+            // widening the actual finding or its wire range.
+            let boundary = if !gate
+                && members.iter().any(|m| {
+                    m.end == g.end && c.variants[m.var as usize].gid.as_ref() == "pii.email"
+                }) {
+                email_boundary(&st.text, g.end)
+            } else {
+                g.end
+            };
+            let at_end = boundary >= st.text.len() && st.open;
+            // A pending delta can change a finding touching its left edge or
+            // inside it. Earlier findings in the same block are already settled.
+            let pending = st.pending_start.is_some_and(|at| boundary >= at);
             let can_defer = if gate {
                 holdback_follows && first_raw >= prefix_len + release_len
             } else {
                 !input.is_final
             };
-            if can_defer && (at_end || st.pending_start) {
+            if can_defer && (at_end || pending) {
                 continue;
             }
             // Released context: entirely before the content → already handled; straddling → split. A tap counts a
@@ -747,9 +759,9 @@ impl Guardrails {
                 // match ending exactly where the preceding stream resumed.
                 let deferred = !gate
                     && (last_raw == prefix_len
-                        || st.replay_join.is_some_and(|at| g.end >= at)
-                        || if g.end < st.text.len() {
-                            st.raw_pieces(g.end, g.end + 1)
+                        || st.replay_join.is_some_and(|at| boundary >= at)
+                        || if boundary < st.text.len() {
+                            st.raw_pieces(boundary, boundary + 1)
                                 .first()
                                 .is_some_and(|p| p.1 as usize >= prefix_len)
                         } else {
@@ -765,7 +777,6 @@ impl Guardrails {
             let held = holdback_follows && last_raw > prefix_len + release_len;
 
             // Label: highest confidence, then rank.
-            let members = &scratch.findings[g.members.clone()];
             let label = members
                 .iter()
                 .max_by(|a, b| {
@@ -940,6 +951,19 @@ struct Group {
     start: usize,
     end: usize,
     members: std::ops::Range<usize>,
+}
+
+/// Skip a possible unfinished domain suffix (e.g. `.` or `.u` after `a@b.co`).
+/// A delimiter, block close or final window settles the shorter address.
+fn email_boundary(text: &[u8], end: usize) -> usize {
+    let suffix = &text[end..];
+    if !matches!(suffix.first(), Some(b'.' | b'-')) {
+        return end;
+    }
+    end + suffix
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') || !b.is_ascii())
+        .count()
 }
 
 /// Whether `tail` starts with a plausible SSE field line (`data:`, `event:`, `id:`, `retry:`, or `:`).

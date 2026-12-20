@@ -83,8 +83,9 @@ pub struct Stream {
     /// streaming event. Taps compare this against `prefix_len` so a deferred finding is counted once when
     /// the current window closes the stream without adding text.
     pub closed_at: Option<usize>,
-    /// The first delta may still acquire preceding text when its block index arrives.
-    pub pending_start: bool,
+    /// Decoded start of the first delta whose block or event type is still unresolved.
+    /// A finding ending at this boundary can still change when the delta moves.
+    pub pending_start: Option<usize>,
     /// Decoded offset where a previously unassigned delta in the released tail
     /// resolved in this window. Zero means it starts its own stream.
     pub replay_join: Option<usize>,
@@ -185,7 +186,7 @@ impl Stream {
             tap_only: false,
             open: false,
             closed_at: None,
-            pending_start: false,
+            pending_start: None,
             replay_join: None,
             msg: None,
             meta: false,

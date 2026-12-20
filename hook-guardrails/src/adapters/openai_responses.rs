@@ -41,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     ensure_sse_events, is_schema_desc, is_top_key, key, mark_meta, push_base64_single, push_single,
-    push_snapshot, reorder_streams_by_key, set_index, sse_events, tag_msg, value, walk_one,
+    push_snapshot, reorder_streams_by_key, set_index, split_sse_events, tag_msg, value, walk_one,
     walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, skip_ws, JStr, PathSeg, Visitor};
@@ -781,7 +781,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     let mut part_snapshots: Vec<(u32, u32, usize)> = Vec::new();
     let mut item_snapshots: Vec<(u32, Vec<(u32, usize)>)> = Vec::new();
     let mut saw_event = false;
-    for ev in sse_events(buf, 0) {
+    for (ev, prefix_event) in split_sse_events(buf, 0, Some(cx), |ev, _, name| (ev, name)) {
         saw_event = true;
         if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
@@ -802,10 +802,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             Some(t) => t,
             None => header,
         };
-        let type_in_prefix = w.ty.is_some_and(|s| s.raw_end <= cx.prefix_len)
-            || ev.event.is_some_and(|name| {
-                name == ty && super::buf_end_offset(buf, name) <= cx.prefix_len
-            });
+        let type_in_prefix =
+            w.ty.is_some_and(|s| s.raw_end <= cx.prefix_len) || prefix_event == Some(ty);
         let (oi, ci, si, cmd) = (
             w.output_index,
             w.content_index,

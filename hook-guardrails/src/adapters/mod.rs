@@ -384,17 +384,37 @@ pub struct SseEvent<'a> {
 /// byte order mark at offset 0 is skipped: the WHATWG UTF-8 decode that SSE clients run strips it, so the first
 /// line still reads as a field there and must here too.
 pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
-    split_sse_events(buf, from, |ev, _| ev)
+    split_sse_events(buf, from, None, |ev, _, _| ev)
 }
 
-/// Project each event with the wire offset of its dispatching blank line.
-/// A trailing partial event can still receive a replacement `event:` field.
+/// Apply one SSE field. An unfinished repetition must not make an already
+/// visible name disappear between windows and then become new again.
+fn event_name<'a>(previous: Option<&'a [u8]>, line: &'a [u8], complete: bool) -> Option<&'a [u8]> {
+    let name = if line == b"event" {
+        // A field without a colon has an empty value.
+        &line[5..]
+    } else if let Some(rest) = line.strip_prefix(b"event:") {
+        rest.strip_prefix(b" ").unwrap_or(rest)
+    } else {
+        return previous;
+    };
+    if !complete && previous.is_some_and(|old| old.starts_with(name)) {
+        return previous;
+    }
+    Some(name)
+}
+
+/// Project each event with its dispatch offset and the name visible at the
+/// previous window boundary. The last field can repeat or replace an earlier one.
 fn split_sse_events<'a, T>(
     buf: &'a [u8],
     from: usize,
-    project: impl Fn(SseEvent<'a>, Option<usize>) -> T,
+    window: Option<&Cx<'_>>,
+    project: impl Fn(SseEvent<'a>, Option<usize>, Option<&'a [u8]>) -> T,
 ) -> Vec<T> {
     let mut out = Vec::new();
+    let prefix_len = window.map_or(0, |cx| cx.prefix_len);
+    let is_final = window.is_none_or(|cx| cx.is_final);
     let mut i = from;
     if i == 0 && buf.starts_with(b"\xEF\xBB\xBF") {
         i = 3;
@@ -412,6 +432,7 @@ fn split_sse_events<'a, T>(
         }
     }
     let mut event: Option<&[u8]> = None;
+    let mut prefix_event = None;
     let mut data: Option<(usize, usize)> = None;
     while i < buf.len() {
         let line_end = memchr::memchr2(b'\n', b'\r', &buf[i..]).map(|o| i + o);
@@ -431,9 +452,11 @@ fn split_sse_events<'a, T>(
                         complete: true,
                     },
                     Some(i),
+                    prefix_event,
                 ));
             }
             event = None;
+            prefix_event = None;
         } else if let Some(rest) = line.strip_prefix(b"data:") {
             let skip = usize::from(rest.first() == Some(&b' '));
             let s = i + 5 + skip;
@@ -442,9 +465,12 @@ fn split_sse_events<'a, T>(
                 None => (s, e),
                 Some((first, _)) => (first, e),
             });
-        } else if let Some(rest) = line.strip_prefix(b"event:") {
-            // SSE uses the last event name, including when it replaces a stop.
-            event = Some(rest.strip_prefix(b" ").unwrap_or(rest));
+        } else {
+            event = event_name(event, line, terminated || is_final);
+            if i < prefix_len {
+                prefix_event =
+                    event_name(prefix_event, &buf[i..le.min(prefix_len)], le < prefix_len);
+            }
         }
         i = next;
     }
@@ -457,6 +483,7 @@ fn split_sse_events<'a, T>(
                 complete: false,
             },
             None,
+            prefix_event,
         ));
     }
     out
@@ -498,7 +525,7 @@ pub(crate) fn ensure_sse_events(
         if t.is_empty() || t.starts_with(b":") {
             continue;
         }
-        if CONTROL_FIELDS.iter().any(|field| line.starts_with(field)) {
+        if line == b"event" || CONTROL_FIELDS.iter().any(|field| line.starts_with(field)) {
             continue;
         }
         if !is_final
