@@ -725,12 +725,13 @@ impl Guardrails {
             // only when it lies wholly in the held-back tail, which leads the next window; anything earlier is
             // released by this call, so it is acted on now. A tap's next window carries it through PRIOR_TAIL.
             let at_end = g.end >= st.text.len() && st.open;
-            let defer = at_end
-                && if gate {
-                    holdback_follows && first_raw >= prefix_len + release_len
-                } else {
-                    !input.is_final
-                };
+            // A pending delta's left edge is provisional too. A preceding
+            // word character can invalidate a match or extend it on replay.
+            let defer = if gate {
+                at_end && holdback_follows && first_raw >= prefix_len + release_len
+            } else {
+                !input.is_final && (at_end || (st.pending_start && g.start == 0))
+            };
             if defer {
                 continue;
             }
@@ -740,11 +741,13 @@ impl Guardrails {
             // only by text from this window, or by none while the stream is still open or closed in this window.
             if prefix_len > 0 && last_raw <= prefix_len {
                 // A late block index can connect two pieces of released text
-                // for the first time. Count matches ending at or spanning that
-                // join, leaving matches wholly within either piece alone.
+                // for the first time. Both edges were deferred, so include
+                // matches starting or ending exactly at the join.
                 let deferred = !gate
                     && (last_raw == prefix_len
-                        || st.replay_join.is_some_and(|at| g.start < at && at <= g.end)
+                        || st
+                            .replay_join
+                            .is_some_and(|at| g.start <= at && at <= g.end)
                         || if g.end < st.text.len() {
                             st.raw_pieces(g.end, g.end + 1)
                                 .first()

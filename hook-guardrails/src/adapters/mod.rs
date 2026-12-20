@@ -372,6 +372,10 @@ pub struct SseEvent<'a> {
 /// byte order mark at offset 0 is skipped: the WHATWG UTF-8 decode that SSE clients run strips it, so the first
 /// line still reads as a field there and must here too.
 pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
+    split_sse_events(buf, from, false)
+}
+
+fn split_sse_events(buf: &[u8], from: usize, preserve_event_offset: bool) -> Vec<SseEvent<'_>> {
     let mut out = Vec::new();
     let mut i = from;
     if i == 0 && buf.starts_with(b"\xEF\xBB\xBF") {
@@ -419,7 +423,14 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
             });
         } else if let Some(rest) = line.strip_prefix(b"event:") {
             let rest = rest.strip_prefix(b" ").unwrap_or(rest);
-            event = Some(rest);
+            // A repeated name does not move the first byte that identified
+            // the event. Keep it through a window cut inside the repeat too.
+            let repeated = preserve_event_offset
+                && event
+                    .is_some_and(|prev| prev == rest || (!terminated && prev.starts_with(rest)));
+            if !repeated {
+                event = Some(rest);
+            }
         }
         i = next;
     }

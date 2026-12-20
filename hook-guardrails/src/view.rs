@@ -83,8 +83,10 @@ pub struct Stream {
     /// streaming event. Taps compare this against `prefix_len` so a deferred finding is counted once when
     /// the current window closes the stream without adding text.
     pub closed_at: Option<usize>,
-    /// Decoded offset where this window first connected a previously unassigned
-    /// delta in the released tail to an open stream.
+    /// The first delta may still acquire preceding text when its block index arrives.
+    pub pending_start: bool,
+    /// Decoded offset where a previously unassigned delta in the released tail
+    /// resolved in this window. Zero means it starts its own stream.
     pub replay_join: Option<usize>,
     /// The message this text belongs to, when the adapter knows it: a request message's index (`SYSTEM_MSG`
     /// for the system instruction), or an output reply's choice/candidate/item index. A message's parts and
@@ -183,6 +185,7 @@ impl Stream {
             tap_only: false,
             open: false,
             closed_at: None,
+            pending_start: false,
             replay_join: None,
             msg: None,
             meta: false,
