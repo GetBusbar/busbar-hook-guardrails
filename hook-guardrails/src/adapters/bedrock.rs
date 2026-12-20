@@ -1002,14 +1002,16 @@ fn invoke_chunk(
     // boundary into the same coordinates as the inner JSON visitor.
     let end = cx.prefix_len.clamp(c.raw_start, c.raw_end);
     let decoded_prefix = json::decode(&buf[c.raw_start..end]).0.len() / 4 * 3;
-    if v.ty.is_none() {
+    let Some(ty) = v.ty else {
         // A cut-off chunk too short to show what it is: only the last window can't see the rest.
         let unsure = !c.complete && !cx.is_final;
         converse_chunk(c, &dec, decoded_prefix, unsure, joiner, text_blocks, out);
         return;
-    }
-    if v.redacted {
-        out.opaque_parts += 1;
+    };
+    // Both the block type and an outer type string must be visible before this
+    // walk can identify an Anthropic redaction. Either field can arrive first.
+    if let Some(end) = v.redacted_end {
+        out.opaque_parts += u32::from(end.max(ty.raw_start) > decoded_prefix);
     }
     for &(kind, _, s) in &v.singles {
         let at = out.streams.len();

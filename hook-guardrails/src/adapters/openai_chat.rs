@@ -524,6 +524,7 @@ struct Ev<'j> {
     tools: &'j mut HashMap<u32, HashSet<u128>>,
     /// Wire offset where this SSE event starts in `buf`.
     ev_at: usize,
+    prefix_len: usize,
     choice: u32,
     tool: u32,
     finish: bool,
@@ -702,7 +703,9 @@ impl<'a> Visitor<'a> for Ev<'_> {
                 }
             }
             _ => match choice_field(rest) {
-                Some(ChoiceField::AudioData) => self.out.opaque_parts += 1,
+                Some(ChoiceField::AudioData) => {
+                    self.out.opaque_parts += u32::from(s.raw_start > self.prefix_len)
+                }
                 Some(ChoiceField::Refusal) => self.pending.push((K_REFUSAL, 0, s)),
                 Some(ChoiceField::Transcript) => self.pending.push((K_AUDIO, 0, s)),
                 Some(ChoiceField::Reasoning) => self.pending.push((K_REASONING, 0, s)),
@@ -723,13 +726,13 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
-        let prev_opaque = out.opaque_parts;
         let mut v = Ev {
             joiner: &mut joiner,
             out: &mut *out,
             buf,
             tools: &mut tools,
             ev_at: ev.data_start,
+            prefix_len: cx.prefix_len,
             choice: 0,
             tool: 0,
             finish: false,
@@ -758,9 +761,6 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         // A truncated event never closed its choice.
         v.flush_choice();
-        if ev.data_end <= cx.prefix_len {
-            out.opaque_parts = prev_opaque;
-        }
     }
     ensure_sse_events(
         buf,

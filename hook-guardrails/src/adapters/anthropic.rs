@@ -372,7 +372,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             b"text" => {
                 for &(f, s) in &b.texts {
                     match f {
-                        Field::Text => push_single(out, buf, s, role(b.msg), new, false),
+                        Field::Text => {
+                            super::push_snapshot(out, buf, s, role(b.msg), new, false, !request)
+                        }
                         // Quoted source text is assistant text (GUARDRAILS §2).
                         Field::Cited => {
                             let at = out.streams.len();
@@ -478,8 +480,8 @@ pub(crate) struct StreamEv<'b> {
     /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real block 0,
     /// so the event fails instead.
     pub(crate) bad_index: bool,
-    /// A `content_block_start` of a `redacted_thinking` block: opaque, as in a whole body.
-    pub(crate) redacted: bool,
+    /// Offset just after the last byte of the decoded event's `redacted_thinking` type value.
+    pub(crate) redacted_end: Option<usize>,
     /// Delta strings: `(family, kind, signed, string)`.
     pub(crate) deltas: Vec<(u32, SpanKind, bool, JStr)>,
     /// Whole strings outside joined deltas: `content_block.input` and `message_start` blocks.
@@ -500,7 +502,7 @@ impl<'b> StreamEv<'b> {
             ty: None,
             index: 0,
             bad_index: false,
-            redacted: false,
+            redacted_end: None,
             deltas: Vec::new(),
             singles: Vec::new(),
             cites: Vec::new(),
@@ -572,7 +574,7 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
         match rest {
             [Key(b"type")] => {
                 if &value(self.buf, s)[..] == b"redacted_thinking" {
-                    self.redacted = true;
+                    self.redacted_end = Some(s.raw_end);
                 }
             }
             [Key(b"citations"), Index(_), Key(b"cited_text")] => self.cites.push(s),
@@ -605,7 +607,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index {
             return Err(ParseError::Malformed("anthropic stream event"));
         }
-        if v.redacted {
+        if v.redacted_end.is_some_and(|end| end > cx.prefix_len) {
             out.opaque_parts += 1;
         }
         let idx = v.index;

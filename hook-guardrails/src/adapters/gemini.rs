@@ -626,7 +626,8 @@ fn emit_part(
                 kind,
                 new,
                 part.sig || text_signed,
-                matches!(part.owner, Owner::Cand(_)),
+                // An empty text part can carry only a thinking signature after a call.
+                matches!(part.owner, Owner::Cand(_)) && !part.sig,
             ),
             _ => emit_field(out, buf, part, f, s, kind, new),
         }
@@ -921,7 +922,7 @@ impl Joined {
                     }
                     continue;
                 }
-                if part.thought && s.complete && s.raw_start == s.raw_end {
+                if (part.thought || part.sig) && s.complete && s.raw_start == s.raw_end {
                     continue;
                 }
                 let i = self.get(out, cand, part.thought);

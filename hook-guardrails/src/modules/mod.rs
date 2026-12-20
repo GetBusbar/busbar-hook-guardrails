@@ -691,7 +691,15 @@ impl<'de> serde::de::Visitor<'de> for StreamIndexSeed {
 fn is_tool_data(key: &str) -> bool {
     matches!(
         key,
-        "tools" | "structuredContent" | "toolResult" | "error" | "params"
+        "tools"
+            | "structuredContent"
+            | "toolResult"
+            | "functionResponse"
+            | "function_response"
+            | "toolResponse"
+            | "tool_response"
+            | "error"
+            | "params"
     )
 }
 

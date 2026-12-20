@@ -399,10 +399,31 @@ impl Guardrails {
         {
             return Decision::Reject(RejectReason::Logprobs);
         }
-        for _ in 0..parsed.opaque_parts {
+        let release_len = input.release_len.unwrap_or(input.bytes.len());
+        let holdback_follows = release_len < input.bytes.len() && !input.is_final;
+        let reject_opaque = gate && self.scope.opaque == Opaque::Reject;
+        let binary = if reject_opaque || !holdback_follows || parsed.opaque_parts == 0 {
+            parsed.opaque_parts
+        } else if release_len == 0 {
+            0
+        } else {
+            // Count only parts the next window won't see as new. Reuse each adapter's
+            // replay boundary on the same bytes so a cut inside a JSON field or a base64
+            // quantum can't change how the part is classified. This pass is for metrics only.
+            let replay = Cx {
+                prefix_len: prefix_len + release_len,
+                ..cx
+            };
+            let mut held = Parsed::default();
+            match adapter.parse(buf, &replay, &mut held) {
+                Ok(()) => parsed.opaque_parts.saturating_sub(held.opaque_parts),
+                Err(_) => parsed.opaque_parts,
+            }
+        };
+        for _ in 0..binary {
             count(counts, Metric::Unscreened(Unscreened::Binary), None);
         }
-        if gate && parsed.opaque_parts > 0 && self.scope.opaque == Opaque::Reject {
+        if reject_opaque && parsed.opaque_parts > 0 {
             return Decision::Reject(RejectReason::Opaque);
         }
 
@@ -665,9 +686,6 @@ impl Guardrails {
         } else {
             prefix_len
         };
-        let release_len = input.release_len.unwrap_or(input.bytes.len());
-        let holdback_follows = release_len < input.bytes.len() && !input.is_final;
-
         for g in &groups {
             let st = &parsed.streams[g.stream as usize];
             let kind = st.kind;
