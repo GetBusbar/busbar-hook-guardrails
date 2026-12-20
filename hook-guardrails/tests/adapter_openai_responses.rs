@@ -543,6 +543,32 @@ fn responses_unknown_delta_is_counted_opaque() {
     assert_eq!(p.opaque_parts, 1);
 }
 
+#[test]
+fn unknown_delta_counts_once_across_late_json_type_splits() {
+    for header in ["event: response.future.delta\n", ""] {
+        let body = format!(
+            "{header}data: {{\"delta\":\"payload\",\"type\":\"response.future.delta\"}}\n\n"
+        );
+        let bytes = body.as_bytes();
+        let start = body.find("payload").unwrap();
+        let end = body.rfind('"').unwrap();
+        for cut in start..=end {
+            let mut cx = common::cx(Direction::Output, "/v1/responses", common::SSE);
+            cx.is_final = false;
+            let first = common::parse(&ADAPTER, &bytes[..cut], &cx);
+            cx.is_final = true;
+            cx.prefix_len = cut;
+            let replay = common::parse(&ADAPTER, bytes, &cx);
+            let identified = !header.is_empty() || cut == end;
+            assert_eq!(
+                (first.opaque_parts, replay.opaque_parts),
+                (u32::from(identified), u32::from(!identified)),
+                "{header:?} cut {cut}"
+            );
+        }
+    }
+}
+
 // R42: an item of a type the adapter doesn't know had its text dropped, neither screened nor counted.
 #[test]
 fn responses_unknown_item_type_text_is_screened() {

@@ -1461,6 +1461,48 @@ fn opaque_holdback_is_counted_on_release_and_still_rejected_immediately() {
 }
 
 #[test]
+fn held_document_media_is_counted_when_the_next_tail_loses_byte_zero() {
+    const TAIL: usize = 16 * 1024;
+    let g = common::open(common::ENFORCE_CARD);
+    let body = format!(
+        "{}{}",
+        " ".repeat(TAIL + 1),
+        r#"{"choices":[{"message":{"audio":{"data":"AAAA"}}}]}"#
+    );
+    let bytes = body.as_bytes();
+    let input = ro(bytes, Direction::Output, Role::Gate, "openai_chat", JSON);
+    for cut in [TAIL, TAIL + 1] {
+        let first = Input {
+            prior_tail: &bytes[..8192],
+            tail_at_start: true,
+            bytes: &bytes[8192..],
+            release_len: Some(cut - 8192),
+            is_final: false,
+            ..input
+        };
+        let next = Input {
+            prior_tail: &bytes[cut - TAIL..cut],
+            tail_at_start: cut == TAIL,
+            bytes: &bytes[cut..],
+            ..input
+        };
+        let lost_start = cut > TAIL;
+        for (window, expected) in [(first, lost_start), (next, !lost_start)] {
+            let v = g.screen(&window, &mut Scratch::default());
+            assert_eq!(v.decision, Decision::Abstain, "{v:?}");
+            assert_eq!(
+                v.counts
+                    .iter()
+                    .filter(|c| c.metric == Metric::Unscreened(Unscreened::Binary))
+                    .count(),
+                usize::from(expected),
+                "cut {cut}: {v:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn released_document_media_is_counted_before_the_tail_loses_the_start() {
     let g = common::open(common::ENFORCE_CARD);
     for (wire, doc, parts) in [
@@ -1878,6 +1920,62 @@ fn gemini_schema_joins_decoded_text_in_order_per_candidate() {
             Decision::Reject(RejectReason::Blocked(_))
         ));
     }
+}
+
+#[test]
+fn anthropic_stream_metadata_is_excluded_from_native_and_invoke_replies() {
+    let g = common::open(
+        r#"{"rules":{"content.json-schema":{"mode":"enforce"}},"params":{"content.json-schema":{"default":{"type":"object"}}}}"#,
+    );
+    let text =
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{}"}}"#;
+    for metadata in [
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","document_title":"Report","cited_text":"source prose"}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END"}}"#,
+    ] {
+        let native = format!("data: {text}\n\ndata: {metadata}\n\n");
+        let invoke = [common::es_chunk(text), common::es_chunk(metadata)].concat();
+        for (wire, ct, body) in [
+            ("anthropic", SSE, native.as_bytes()),
+            ("bedrock_invoke", common::ES, invoke.as_slice()),
+        ] {
+            let v = g.screen(
+                &ro(body, Direction::Output, Role::Gate, wire, ct),
+                &mut Scratch::default(),
+            );
+            assert_eq!(v.decision, Decision::Abstain, "{wire} {metadata} {v:?}");
+        }
+    }
+}
+
+#[test]
+fn native_anthropic_schema_joins_blocks_by_index_and_deltas_in_wire_order() {
+    let g = common::open(
+        r#"{"rules":{"content.json-schema":{"mode":"enforce"}},"params":{"content.json-schema":{"default":{"type":"object","required":["ok"]}}}}"#,
+    );
+    let body = concat!(
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"tr\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"ok\\\":\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"ue}\"}}\n\n",
+    );
+    let screen = |body: &str| {
+        g.screen(
+            &ro(
+                body.as_bytes(),
+                Direction::Output,
+                Role::Gate,
+                "anthropic",
+                SSE,
+            ),
+            &mut Scratch::default(),
+        )
+        .decision
+    };
+    assert_eq!(screen(body), Decision::Abstain);
+    assert!(matches!(
+        screen(&body.replace("ok", "other")),
+        Decision::Reject(RejectReason::Blocked(_))
+    ));
 }
 
 #[test]
