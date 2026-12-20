@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::json::{self, JStr, PathSeg};
-use crate::types::{Direction, SpanKind};
+use crate::types::{Direction, Role, SpanKind};
 use crate::view::{Enc, Stream};
 
 pub mod a2a;
@@ -91,6 +91,18 @@ pub trait Adapter: Sync {
     fn name(&self) -> &'static str;
     /// Parse `buf` (prefix included).
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError>;
+
+    /// Gates must screen bytes in their current context before releasing them.
+    /// Most formats use the same parse for gates and taps.
+    fn parse_for_role(
+        &self,
+        buf: &[u8],
+        cx: &Cx<'_>,
+        out: &mut Parsed,
+        _role: Role,
+    ) -> Result<(), ParseError> {
+        self.parse(buf, cx, out)
+    }
 }
 
 /// Normalize a wire format or content-type fallback value: drop `;params` and trim ASCII whitespace.
@@ -372,10 +384,16 @@ pub struct SseEvent<'a> {
 /// byte order mark at offset 0 is skipped: the WHATWG UTF-8 decode that SSE clients run strips it, so the first
 /// line still reads as a field there and must here too.
 pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
-    split_sse_events(buf, from, false)
+    split_sse_events(buf, from, |ev, _| ev)
 }
 
-fn split_sse_events(buf: &[u8], from: usize, preserve_event_offset: bool) -> Vec<SseEvent<'_>> {
+/// Project each event with the wire offset of its dispatching blank line.
+/// A trailing partial event can still receive a replacement `event:` field.
+fn split_sse_events<'a, T>(
+    buf: &'a [u8],
+    from: usize,
+    project: impl Fn(SseEvent<'a>, Option<usize>) -> T,
+) -> Vec<T> {
     let mut out = Vec::new();
     let mut i = from;
     if i == 0 && buf.starts_with(b"\xEF\xBB\xBF") {
@@ -405,12 +423,15 @@ fn split_sse_events(buf: &[u8], from: usize, preserve_event_offset: bool) -> Vec
         let line = &buf[i..le];
         if line.is_empty() && terminated {
             if let Some((s, e)) = data.take() {
-                out.push(SseEvent {
-                    event: event.take(),
-                    data_start: s,
-                    data_end: e,
-                    complete: true,
-                });
+                out.push(project(
+                    SseEvent {
+                        event: event.take(),
+                        data_start: s,
+                        data_end: e,
+                        complete: true,
+                    },
+                    Some(i),
+                ));
             }
             event = None;
         } else if let Some(rest) = line.strip_prefix(b"data:") {
@@ -422,25 +443,21 @@ fn split_sse_events(buf: &[u8], from: usize, preserve_event_offset: bool) -> Vec
                 Some((first, _)) => (first, e),
             });
         } else if let Some(rest) = line.strip_prefix(b"event:") {
-            let rest = rest.strip_prefix(b" ").unwrap_or(rest);
-            // A repeated name does not move the first byte that identified
-            // the event. Keep it through a window cut inside the repeat too.
-            let repeated = preserve_event_offset
-                && event
-                    .is_some_and(|prev| prev == rest || (!terminated && prev.starts_with(rest)));
-            if !repeated {
-                event = Some(rest);
-            }
+            // SSE uses the last event name, including when it replaces a stop.
+            event = Some(rest.strip_prefix(b" ").unwrap_or(rest));
         }
         i = next;
     }
     if let Some((s, e)) = data {
-        out.push(SseEvent {
-            event,
-            data_start: s,
-            data_end: e,
-            complete: false,
-        });
+        out.push(project(
+            SseEvent {
+                event,
+                data_start: s,
+                data_end: e,
+                complete: false,
+            },
+            None,
+        ));
     }
     out
 }

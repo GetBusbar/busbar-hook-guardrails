@@ -393,7 +393,9 @@ impl Guardrails {
                 }
             }
         } else {
-            let mut parse_err = adapter.parse(buf, &cx, &mut parsed).is_err()
+            let mut parse_err = adapter
+                .parse_for_role(buf, &cx, &mut parsed, input.role)
+                .is_err()
                 || parsed.malformed_text
                 || (input.is_final && parsed.truncated);
             if let Some(boundary) = sse_tap_fallback.filter(|_| parse_err) {
@@ -444,7 +446,7 @@ impl Guardrails {
                 ..cx
             };
             let mut held = Parsed::default();
-            match adapter.parse(buf, &replay, &mut held) {
+            match adapter.parse_for_role(buf, &replay, &mut held, input.role) {
                 Ok(()) => parsed.opaque_parts.saturating_sub(held.opaque_parts),
                 Err(_) => parsed.opaque_parts,
             }
@@ -725,14 +727,15 @@ impl Guardrails {
             // only when it lies wholly in the held-back tail, which leads the next window; anything earlier is
             // released by this call, so it is acted on now. A tap's next window carries it through PRIOR_TAIL.
             let at_end = g.end >= st.text.len() && st.open;
-            // A pending delta's left edge is provisional too. A preceding
-            // word character can invalidate a match or extend it on replay.
-            let defer = if gate {
-                at_end && holdback_follows && first_raw >= prefix_len + release_len
+            // An unresolved delta can change any match when joined or split
+            // into metadata. Decoded offsets alone cannot identify the affected
+            // matches (normalisation, punctuation and multi-field deltas).
+            let can_defer = if gate {
+                holdback_follows && first_raw >= prefix_len + release_len
             } else {
-                !input.is_final && (at_end || (st.pending_start && g.start == 0))
+                !input.is_final
             };
-            if defer {
+            if can_defer && (at_end || st.pending_start) {
                 continue;
             }
             // Released context: entirely before the content → already handled; straddling → split. A tap counts a
@@ -740,14 +743,11 @@ impl Guardrails {
             // the last text of its stream there (its raw end may precede the event's closing bytes), followed
             // only by text from this window, or by none while the stream is still open or closed in this window.
             if prefix_len > 0 && last_raw <= prefix_len {
-                // A late block index can connect two pieces of released text
-                // for the first time. Both edges were deferred, so include
-                // matches starting or ending exactly at the join.
+                // Replay the entire previously pending suffix, including a
+                // match ending exactly where the preceding stream resumed.
                 let deferred = !gate
                     && (last_raw == prefix_len
-                        || st
-                            .replay_join
-                            .is_some_and(|at| g.start <= at && at <= g.end)
+                        || st.replay_join.is_some_and(|at| g.end >= at)
                         || if g.end < st.text.len() {
                             st.raw_pieces(g.end, g.end + 1)
                                 .first()

@@ -21,7 +21,7 @@ use super::{
     SseEvent,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
-use crate::types::{Direction, SpanKind};
+use crate::types::{Direction, Role, SpanKind};
 use crate::view::SYSTEM_MSG;
 
 /// The adapter.
@@ -36,8 +36,18 @@ impl Adapter for Anthropic {
     }
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+        self.parse_for_role(buf, cx, out, Role::Tap)
+    }
+
+    fn parse_for_role(
+        &self,
+        buf: &[u8],
+        cx: &Cx<'_>,
+        out: &mut Parsed,
+        role: Role,
+    ) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
+            Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out, role),
             _ => parse_body(buf, cx, out),
         }
     }
@@ -559,7 +569,7 @@ impl<'b> StreamEv<'b> {
     }
 
     pub(crate) fn is_stop(&self, event: Option<&[u8]>) -> bool {
-        self.event_type_at(b"content_block_stop", event).is_some()
+        self.has_type(b"content_block_stop", event)
     }
 
     /// An omitted index defaults to zero only at the closing brace, excluding trailing whitespace.
@@ -571,26 +581,21 @@ impl<'b> StreamEv<'b> {
         Some(ev.data_start + data.trim_ascii_end().strip_suffix(b"}")?.len())
     }
 
-    /// JSON takes precedence, but when both fields agree the first one
-    /// already identified the event. A redundant field cannot delay closure.
-    fn event_type_at(&self, name: &[u8], header: Option<&[u8]>) -> Option<usize> {
-        if self.ty.is_some_and(|s| value(self.buf, s).as_ref() != name) {
-            return None;
+    /// A complete JSON type takes precedence over the SSE event name.
+    fn has_type(&self, name: &[u8], header: Option<&[u8]>) -> bool {
+        match self.ty {
+            Some(s) => value(self.buf, s).as_ref() == name,
+            None => header == Some(name),
         }
-        let json_at = self.ty.map(|s| s.raw_end);
-        let header_at = header
-            .filter(|&h| h == name)
-            .map(|h| super::buf_end_offset(self.buf, h) - 1);
-        json_at.into_iter().chain(header_at).min()
     }
 
     /// The event type can follow `delta`. Even a field named `text` in a message
     /// update is metadata and must never join the default block (index zero).
-    pub(crate) fn separate_message_metadata(&mut self, event: Option<&[u8]>) -> Option<usize> {
-        let at = self.event_type_at(b"message_delta", event)?;
-        self.metadata
-            .extend(self.deltas.drain(..).map(|(_, _, _, s)| s));
-        Some(at)
+    pub(crate) fn separate_message_metadata(&mut self, event: Option<&[u8]>) {
+        if self.has_type(b"message_delta", event) {
+            self.metadata
+                .extend(self.deltas.drain(..).map(|(_, _, _, s)| s));
+        }
     }
 }
 
@@ -672,11 +677,11 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
     }
 }
 
-fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed, role: Role) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     let mut text_blocks = Vec::new();
     let mut saw_event = false;
-    for ev in split_sse_events(buf, 0, true) {
+    for (ev, dispatch_at) in split_sse_events(buf, 0, |ev, at| (ev, at)) {
         saw_event = true;
         let mut v = StreamEv::new(buf, false);
         v.block.prefix_len = cx.prefix_len;
@@ -693,23 +698,33 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         // A partial JSON type cannot identify the event or override a header.
         v.ty = v.ty.filter(|s| s.complete);
+        // Only a JSON type is authoritative before SSE dispatch. An untyped
+        // object can receive a new event name even after its closing brace.
+        let type_at =
+            v.ty.map(|s| s.raw_end)
+                .or(dispatch_at)
+                .or(cx.is_final.then_some(buf.len()));
         let first_message_delta = v.metadata.len();
-        let message_at = v.separate_message_metadata(ev.event);
+        v.separate_message_metadata(ev.event);
         let idx = v.index;
-        let target_at = v.target_at(&ev, truncated);
-        // The only truncated event is the last one. Keep its text screenable
-        // under a distinct key while a trailing index could still arrive.
-        let pending = u32::from(target_at.is_none());
+        let resolved_at = v
+            .target_at(&ev, truncated)
+            .zip(type_at)
+            .map(|(a, b)| a.max(b));
+        // Taps keep a provisional event separate so it cannot settle the
+        // previous block's trailing match. Gates screen in the known block
+        // (default zero) when bytes must be released before the index arrives.
+        let pending = resolved_at.is_none();
+        let isolated = u32::from(pending && role == Role::Tap);
         for &(f, kind, signed, s) in &v.deltas {
             let prev_len = out.streams.len();
-            let (si, _) = joiner.push(out, buf, key(f, idx, pending), kind, signed, s);
+            let (si, _) = joiner.push(out, buf, key(f, idx, isolated), kind, signed, s);
             let st = &mut out.streams[si];
-            st.pending_start = target_at.is_none();
-            // The first string per family resolves the pending left edge,
-            // including offset zero if this block has no preceding text.
-            let resolved_on_replay =
-                s.raw_start < cx.prefix_len && target_at.is_some_and(|at| at >= cx.prefix_len);
-            if resolved_on_replay && st.replay_join.is_none() {
+            st.pending_start = pending;
+            if s.raw_start < cx.prefix_len
+                && resolved_at.is_some_and(|at| at >= cx.prefix_len)
+                && st.replay_join.is_none()
+            {
                 st.replay_join = st.segs.last().map(|seg| seg.dec_start as usize);
             }
             if f == F_META {
@@ -729,16 +744,14 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                 continue;
             };
             st.meta = true;
-            // Citations were always standalone. A reclassified delta was
-            // open until both its string and the message type were complete.
-            if let Some(type_at) = message_at.filter(|_| i >= first_message_delta) {
+            // Citations were always standalone. All other strings were
+            // deferred together until classification, independently of index.
+            if i >= first_message_delta {
+                st.pending_start = type_at.is_none();
                 if s.complete {
-                    st.closed_at = Some(type_at.max(s.raw_end));
+                    st.closed_at = type_at.map(|at| at.max(s.raw_end));
                 }
-                if s.raw_start < cx.prefix_len
-                    && type_at >= cx.prefix_len
-                    && target_at.is_none_or(|at| at >= cx.prefix_len)
-                {
+                if s.raw_start < cx.prefix_len && type_at.is_some_and(|at| at >= cx.prefix_len) {
                     st.replay_join = Some(0);
                 }
             }
@@ -749,10 +762,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                 _ => push_single(out, buf, s, SpanKind::ToolResult, true, false),
             }
         }
-        if let (Some(index_at), Some(type_at)) =
-            (target_at, v.event_type_at(b"content_block_stop", ev.event))
-        {
-            joiner.close_families(out, &F_ALL, idx, 0, index_at.max(type_at));
+        if let Some(at) = resolved_at.filter(|_| v.is_stop(ev.event)) {
+            joiner.close_families(out, &F_ALL, idx, 0, at);
         }
     }
     // Detection and edits retain first-seen stream order. Only the assembled
