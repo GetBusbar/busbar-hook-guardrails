@@ -734,7 +734,7 @@ impl Guardrails {
                 && members.iter().any(|m| {
                     m.end == g.end && c.variants[m.var as usize].gid.as_ref() == "pii.email"
                 }) {
-                email_boundary(&st.text, g.end)
+                email_boundary(st, g.end)
             } else {
                 g.end
             };
@@ -955,22 +955,28 @@ struct Group {
 
 /// Skip a possible unfinished domain suffix (e.g. `.` or `.u` after `a@b.co`).
 /// A delimiter, block close or final window settles the shorter address.
-fn email_boundary(text: &[u8], end: usize) -> usize {
-    let suffix = &text[end..];
+fn email_boundary(st: &Stream, end: usize) -> usize {
+    // Follow the same normalised separators as detection, then map only the
+    // deferral boundary back to the decoded coordinates used by the joiner.
+    let start = st.norm.as_ref().map_or(end, |n| n.suffix_start(end));
+    let suffix = &st.scan_text().0[start..];
     if !matches!(suffix.first(), Some(b'.' | b'-')) {
         return end;
     }
-    end + suffix
+    let len = suffix
         .iter()
         .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') || !b.is_ascii())
-        .count()
+        .count();
+    st.to_decoded(start, start + len).1
 }
 
-/// Whether `tail` starts with a plausible SSE field line (`data:`, `event:`, `id:`, `retry:`, or `:`).
+/// Whether `tail` starts with a plausible SSE field line, including an empty event name.
 fn looks_like_sse_start(tail: &[u8]) -> bool {
     let tail = tail.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(tail);
     tail.starts_with(b"data:")
         || tail.starts_with(b"event:")
+        || tail.starts_with(b"event\n")
+        || tail.starts_with(b"event\r")
         || tail.starts_with(b"id:")
         || tail.starts_with(b"retry:")
         || tail.starts_with(b":")

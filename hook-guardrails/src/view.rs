@@ -79,8 +79,8 @@ pub struct Stream {
     pub tap_only: bool,
     /// Still growing: a streamed delta stream with no end yet, or a string cut off at the end of the buffer.
     pub open: bool,
-    /// Wire offset in the parse buffer where this stream transitioned from open to closed, if closed by a
-    /// streaming event. Taps compare this against `prefix_len` so a deferred finding is counted once when
+    /// Wire offset of the closing event or snapshot quote. Taps compare this
+    /// against `prefix_len` so a deferred finding is counted once when
     /// the current window closes the stream without adding text.
     pub closed_at: Option<usize>,
     /// Decoded start of the first delta whose block or event type is still unresolved.
@@ -136,6 +136,23 @@ pub struct Norm {
 }
 
 impl Norm {
+    /// Find the normalised suffix after a decoded range returned by `to_decoded`.
+    /// Non-identity runs are always covered in full by that mapping.
+    pub(crate) fn suffix_start(&self, decoded_end: usize) -> usize {
+        let idx = self
+            .runs
+            .partition_point(|r| (r.src_start + r.src_len) as usize <= decoded_end);
+        let Some(run) = self.runs.get(idx) else {
+            return self.text.len();
+        };
+        let start = run.norm_start as usize;
+        if run.identity {
+            start + decoded_end.saturating_sub(run.src_start as usize)
+        } else {
+            start
+        }
+    }
+
     /// The decoded start offset corresponding to normalised byte position `pos` (`pos <= self.text.len()`).
     fn back_at(&self, pos: usize) -> usize {
         if pos >= self.text.len() {

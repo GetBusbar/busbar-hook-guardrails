@@ -322,6 +322,11 @@ pub(crate) fn push_snapshot(
     let mut st = Stream::new(kind, new, signed);
     st.from_structured_tool = kind == SpanKind::ToolDescription;
     push_json(&mut st, buf, s);
+    // The closing quote settles a snapshot even when the last match ended
+    // before trailing punctuation in the preceding window.
+    if s.complete {
+        st.closed_at = Some(s.raw_end);
+    }
     if !st.text.is_empty() || (completed_text && new && kind == SpanKind::Assistant && s.complete) {
         out.streams.push(st);
     }

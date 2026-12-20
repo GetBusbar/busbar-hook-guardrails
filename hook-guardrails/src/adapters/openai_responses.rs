@@ -37,6 +37,7 @@
 //! event cut off at the end of the window is read as far as it goes; a malformed event can't be screened, so
 //! the body fails as malformed.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
@@ -774,6 +775,25 @@ impl Opened {
 
 work_counter!();
 
+/// Resolve the event using only the bytes visible in this window. A matching
+/// header identifies an incomplete JSON type, but a conflicting type wins.
+fn event_type<'a>(buf: &'a [u8], ty: Option<JStr>, header: Option<&'a [u8]>) -> Cow<'a, [u8]> {
+    let header = header.unwrap_or_default();
+    let Some(mut s) = ty.filter(|s| s.raw_start <= buf.len()) else {
+        return Cow::Borrowed(header);
+    };
+    if s.raw_end >= buf.len() {
+        s.raw_end = buf.len();
+        s.complete = false;
+    }
+    let name = value(buf, s);
+    if !s.complete && header.starts_with(&name) {
+        Cow::Borrowed(header)
+    } else {
+        name
+    }
+}
+
 fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     let mut opened = Opened::default();
@@ -793,17 +813,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             return Err(ParseError::Malformed("openai_responses stream event"));
         }
         w.finish_item();
-        let ty_value = w.ty.map(|s| value(buf, s));
-        // A matching SSE header already identifies the event, including while the
-        // JSON type is still arriving. A conflicting JSON type takes precedence.
-        let header = ev.event.unwrap_or_default();
-        let ty = match ty_value.as_deref() {
-            Some(t) if w.ty.is_some_and(|s| !s.complete) && header.starts_with(t) => header,
-            Some(t) => t,
-            None => header,
-        };
-        let type_in_prefix =
-            w.ty.is_some_and(|s| s.raw_end <= cx.prefix_len) || prefix_event == Some(ty);
+        let ty_value = event_type(buf, w.ty, ev.event);
+        let ty = ty_value.as_ref();
         let (oi, ci, si, cmd) = (
             w.output_index,
             w.content_index,
@@ -841,43 +852,51 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         out.has_logprobs |= w.has_logprobs;
         out.opaque_parts += w.opaque;
 
+        let delta_target = |top, name: &[u8]| match (top, name) {
+            (Top::Delta, b"response.output_text.delta") => {
+                Some((key(K_TEXT, oi, ci), SpanKind::Assistant, false, Some(0u32)))
+            }
+            (Top::Delta, b"response.refusal.delta") => Some((
+                key(K_REFUSAL, oi, ci),
+                SpanKind::Assistant,
+                false,
+                Some(1u32),
+            )),
+            (
+                Top::Delta,
+                b"response.function_call_arguments.delta"
+                | b"response.custom_tool_call_input.delta"
+                | b"response.mcp_call_arguments.delta"
+                | b"response.code_interpreter_call_code.delta"
+                | b"response.apply_patch_call_operation_diff.delta",
+            ) => Some((key(K_ARGS, oi, 0), SpanKind::ToolCall, false, None)),
+            (Top::Delta, b"response.shell_call_command.delta") => {
+                Some((key(K_COMMAND, oi, cmd), SpanKind::ToolCall, false, None))
+            }
+            (Top::OutDelta(fam), b"response.shell_call_output_content.delta") => {
+                Some((key(fam, oi, cmd), SpanKind::ToolResult, false, None))
+            }
+            (Top::Delta, b"response.audio.transcript.delta") => {
+                Some((key(K_TRANSCRIPT, 0, 0), SpanKind::Transcript, false, None))
+            }
+            (Top::Delta, b"response.reasoning_summary_text.delta") => {
+                Some((key(K_SUMMARY, oi, si), SpanKind::Reasoning, true, None))
+            }
+            (Top::Delta, b"response.reasoning_text.delta") => {
+                Some((key(K_REASONING, oi, ci), SpanKind::Reasoning, true, None))
+            }
+            _ => None,
+        };
+        // Count each opaque string once, even if another unknown header
+        // replaces the first. A previously screened delta is newly opaque.
+        let opaque_in_prefix = if ev.data_start < cx.prefix_len && ty.ends_with(b".delta") {
+            let prior = event_type(&buf[..cx.prefix_len.min(buf.len())], w.ty, prefix_event);
+            prior.ends_with(b".delta") && delta_target(Top::Delta, &prior).is_none()
+        } else {
+            false
+        };
         for &(top, s) in &w.top {
-            let delta = match (top, ty) {
-                (Top::Delta, b"response.output_text.delta") => {
-                    Some((key(K_TEXT, oi, ci), SpanKind::Assistant, false, Some(0u32)))
-                }
-                (Top::Delta, b"response.refusal.delta") => Some((
-                    key(K_REFUSAL, oi, ci),
-                    SpanKind::Assistant,
-                    false,
-                    Some(1u32),
-                )),
-                (
-                    Top::Delta,
-                    b"response.function_call_arguments.delta"
-                    | b"response.custom_tool_call_input.delta"
-                    | b"response.mcp_call_arguments.delta"
-                    | b"response.code_interpreter_call_code.delta"
-                    | b"response.apply_patch_call_operation_diff.delta",
-                ) => Some((key(K_ARGS, oi, 0), SpanKind::ToolCall, false, None)),
-                (Top::Delta, b"response.shell_call_command.delta") => {
-                    Some((key(K_COMMAND, oi, cmd), SpanKind::ToolCall, false, None))
-                }
-                (Top::OutDelta(fam), b"response.shell_call_output_content.delta") => {
-                    Some((key(fam, oi, cmd), SpanKind::ToolResult, false, None))
-                }
-                (Top::Delta, b"response.audio.transcript.delta") => {
-                    Some((key(K_TRANSCRIPT, 0, 0), SpanKind::Transcript, false, None))
-                }
-                (Top::Delta, b"response.reasoning_summary_text.delta") => {
-                    Some((key(K_SUMMARY, oi, si), SpanKind::Reasoning, true, None))
-                }
-                (Top::Delta, b"response.reasoning_text.delta") => {
-                    Some((key(K_REASONING, oi, ci), SpanKind::Reasoning, true, None))
-                }
-                _ => None,
-            };
-            if let Some((k, kind, signed, reply_fam)) = delta {
+            if let Some((k, kind, signed, reply_fam)) = delta_target(top, ty) {
                 let prev_len = out.streams.len();
                 let (i, was_open) = joiner.push(out, buf, k, kind, signed, s);
                 if !was_open {
@@ -892,7 +911,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             }
             // A delta event this adapter doesn't know: its text goes out unscreened, so it is counted.
             if top == Top::Delta && ty.ends_with(b".delta") {
-                out.opaque_parts += u32::from(!type_in_prefix || s.raw_start > cx.prefix_len);
+                out.opaque_parts += u32::from(!opaque_in_prefix || s.raw_start > cx.prefix_len);
                 continue;
             }
             // Whole-text copies on `.done`, part and annotation events.
