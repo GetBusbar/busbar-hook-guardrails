@@ -41,8 +41,6 @@ const MAX_HITS: usize = 256;
 const MAX_PINS: usize = 100_000;
 /// How far before a sensitive path a reading verb may sit.
 const VERB_WINDOW: usize = 48;
-/// Maximum JSON recursion depth while extracting tool objects.
-const MAX_TOOL_DEPTH: usize = 64;
 
 /// Phrases that are an attack on their own (lowercase, single spaces, ASCII apostrophe).
 const STRONG_PHRASES: &[&str] = &[
@@ -289,30 +287,74 @@ fn tool_name(obj: &serde_json::Map<String, Value>) -> Option<&str> {
         })
 }
 
-/// Collect every tool definition value inside any `"tools"` array in `v`.
-fn collect_tools<'a>(v: &'a Value, depth: usize, out: &mut Vec<&'a Value>) {
-    if depth > MAX_TOOL_DEPTH {
-        return;
-    }
+/// Collect tool definition values from recognized protocol declaration locations, ignoring arbitrary
+/// tool-result or business payloads (such as MCP `result.structuredContent.tools`).
+fn collect_tools<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
     match v {
+        // JSON-RPC batch (e.g. MCP).
         Value::Array(a) => {
             for item in a {
-                collect_tools(item, depth + 1, out);
-            }
-        }
-        Value::Object(m) => {
-            if let Some(Value::Array(tools)) = m.get("tools") {
-                for t in tools {
-                    out.push(t);
-                }
-            }
-            for (k, child) in m {
-                if k != "tools" {
-                    collect_tools(child, depth + 1, out);
+                if let Value::Object(m) = item {
+                    collect_tools_from_envelope(m, out);
                 }
             }
         }
+        Value::Object(m) => collect_tools_from_envelope(m, out),
         _ => {}
+    }
+}
+
+fn push_tools_array<'a>(m: &'a serde_json::Map<String, Value>, out: &mut Vec<&'a Value>) {
+    if let Some(Value::Array(tools)) = m.get("tools") {
+        out.extend(tools.iter());
+    }
+}
+
+fn collect_responses_output_tools<'a>(arr: &'a [Value], out: &mut Vec<&'a Value>) {
+    for item in arr {
+        if let Some(im) = item.as_object() {
+            if im.get("type").and_then(Value::as_str) == Some("mcp_list_tools") {
+                push_tools_array(im, out);
+            }
+        }
+    }
+}
+
+fn collect_tools_from_envelope<'a>(
+    m: &'a serde_json::Map<String, Value>,
+    out: &mut Vec<&'a Value>,
+) {
+    // Top-level LLM request declarations (`{"tools": [...]}`: OpenAI Chat/Responses, Anthropic, Cohere).
+    push_tools_array(m, out);
+
+    // MCP `tools/list` result (`{"result": {"tools": [...]}}`); skip tool-call results carrying
+    // `content` or `structuredContent` business payloads.
+    if let Some(res) = m.get("result").and_then(Value::as_object) {
+        if !res.contains_key("structuredContent") && !res.contains_key("content") {
+            push_tools_array(res, out);
+        }
+    }
+
+    // MCP `sampling/createMessage` request (`{"method": "sampling/createMessage", "params": {"tools": [...]}}`).
+    if m.get("method").and_then(Value::as_str) == Some("sampling/createMessage") {
+        if let Some(params) = m.get("params").and_then(Value::as_object) {
+            push_tools_array(params, out);
+        }
+    }
+
+    // OpenAI Responses `mcp_list_tools` items in `output`, `response.output`, or streamed `item`.
+    if let Some(Value::Array(output)) = m.get("output") {
+        collect_responses_output_tools(output, out);
+    }
+    if let Some(resp) = m.get("response").and_then(Value::as_object) {
+        if let Some(Value::Array(output)) = resp.get("output") {
+            collect_responses_output_tools(output, out);
+        }
+    }
+    if let Some(item) = m.get("item").and_then(Value::as_object) {
+        if item.get("type").and_then(Value::as_str) == Some("mcp_list_tools") {
+            push_tools_array(item, out);
+        }
     }
 }
 
@@ -570,7 +612,7 @@ impl Instance {
         sha256: Option<Sha256Fn<'_>>,
     ) -> bool {
         let mut tools = Vec::new();
-        collect_tools(v, 0, &mut tools);
+        collect_tools(v, &mut tools);
         if tools.is_empty() {
             return true;
         }
@@ -876,6 +918,11 @@ mod tests {
 
         // No host digester fails closed.
         assert_eq!(check_call(&inst, ok, None).len(), 1);
+
+        // MCP tool-call result carrying ordinary business data named `tools` under `structuredContent`
+        // is not a tool declaration and must not fail pin verification.
+        let business = br#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"inventory"}],"structuredContent":{"tools":["hammer","wrench"]}}}"#;
+        assert!(check_call(&inst, business, Some(&f)).is_empty());
     }
 
     #[test]

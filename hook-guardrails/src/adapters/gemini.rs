@@ -1119,15 +1119,23 @@ fn parse_elements(
                 return Err(if i < prefix_len { i } else { usize::MAX });
             }
             Ok(End::Complete(end)) => {
+                let prev_opaque = out.opaque_parts;
                 w.finish();
                 j.chunk(out, buf, &w, i);
+                if end <= prefix_len {
+                    out.opaque_parts = prev_opaque;
+                }
                 saw_element = true;
                 i = end;
             }
             Ok(End::Truncated) => {
+                let prev_opaque = out.opaque_parts;
                 out.truncated = true;
                 w.finish();
                 j.chunk(out, buf, &w, i);
+                if buf.len() <= prefix_len {
+                    out.opaque_parts = prev_opaque;
+                }
                 break;
             }
             Err(_) => {
@@ -1651,5 +1659,26 @@ mod tests {
         assert_eq!(out.streams.len(), N);
         assert!(out.streams.iter().all(|s| !s.open));
         assert_eq!(w, N as u64, "work {w}");
+    }
+
+    #[test]
+    fn json_array_stream_does_not_recount_opaque_parts_in_released_prefix() {
+        let first = r#"[{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]}}]}"#;
+        let second = r#",{"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}]"#;
+        let combined = format!("{first}{second}");
+        let mut out = Parsed::default();
+        let c = Cx {
+            direction: Direction::Output,
+            path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            content_type: "application/json",
+            prefix_len: first.len(),
+            continued: true,
+            is_final: true,
+        };
+        ADAPTER
+            .parse(combined.as_bytes(), &c, &mut out)
+            .expect("parse");
+        assert_eq!(out.opaque_parts, 0);
+        assert_eq!(find(&texts(&out), "hello").0, SpanKind::Assistant);
     }
 }

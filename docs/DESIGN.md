@@ -521,7 +521,9 @@ GUARDRAILS.md specifies the catalogue. Any send or output plugin must:
 | A2A | JSON-RPC v0.3 and v1.0, HTTP+JSON, gRPC (uncompressed), ag-ui |
 | Other | decisions, OpenAI realtime WebSocket, gemini-live, twilio-media-streams (text events only) |
 
-The test kit asserts that every format word a plane declares has an adapter.
+Planned: a test-kit assertion verifying that every format word a plane declares has a registered adapter
+(several formats listed above, including `ui-message-stream` and `gemini-live`, are not yet implemented in
+the adapter registry).
 
 ## 6. Console work
 

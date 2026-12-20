@@ -109,8 +109,8 @@ impl ModuleInstance for Instance {
             && (self.default.is_some() || self.schemas.contains_key(path))
     }
 
-    fn requires_structured(&self, _dir: crate::types::Direction) -> bool {
-        true
+    fn requires_structured(&self, dir: crate::types::Direction) -> bool {
+        self.requires_whole(dir)
     }
 
     fn requires_structured_for(&self, dir: crate::types::Direction, path: &str) -> bool {

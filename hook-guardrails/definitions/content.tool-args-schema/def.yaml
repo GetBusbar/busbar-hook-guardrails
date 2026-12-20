@@ -8,7 +8,10 @@ description: >
   Bedrock Converse toolUse);
   at send it checks MCP `tools/call` requests. Configure `params."content.tool-args-schema"` as
   `{"tools": {"<tool name>": <JSON Schema>}, "unknown_tools": "allow"|"block"}`. At output this guardrail
-  needs enforce mode and `whole`, because a call is only checkable once its arguments are complete.
+  requires complete delivery because a call is only checkable once its arguments are complete: enforcing gates
+  require `whole` (failing closed on partial or continued windows), while monitor-mode taps validate complete
+  output delivered in a single final window with an empty prior tail (reporting findings without blocking) and
+  count `needs_whole` otherwise.
 applies_to:
   directions: [send, output]
   kinds: [tool_call, tool_args]

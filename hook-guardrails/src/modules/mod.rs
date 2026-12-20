@@ -130,7 +130,7 @@ pub trait ModuleInstance: Send + Sync {
     fn requires_structured(&self, _dir: Direction) -> bool {
         false
     }
-    /// Whether this module requires structured protocol parsing for `(dir, path)` at a gate.
+    /// Whether this module requires structured protocol parsing for `(dir, path)`.
     fn requires_structured_for(&self, dir: Direction, _path: &str) -> bool {
         self.requires_structured(dir)
     }
@@ -205,7 +205,7 @@ impl ModuleInstance for Inert {
     }
 }
 
-/// `s` in the form the engine's scan text holds it (per-character NFKC, default-ignorable characters dropped,
+/// `s` in the form the engine's scan text holds it (NFKC, default-ignorable characters dropped,
 /// decimal digits folded to ASCII), so an operator term or canary compares equal to the text it should match.
 pub fn scan_form(s: &str) -> String {
     let mut st = crate::view::Stream::new(SpanKind::User, true, false);

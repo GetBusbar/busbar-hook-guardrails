@@ -20,7 +20,8 @@ rank: 95
 mask:
   placeholder: '[REDACTED]'
 guarantee: >
-  Finds every occurrence of an operator canary in model output, matched case-insensitively and with all
+  Finds non-overlapping leftmost-longest occurrences of operator canaries in model output (when two configured
+  canaries overlap, the leftmost-longest match is reported), matched case-insensitively and with all
   whitespace (including Unicode spaces and line breaks) ignored; invisible characters and compatibility forms
   are removed by normalisation first. Not detected: canaries that are encoded (base64, hex, ROT13),
   translated, paraphrased, spelled with inserted punctuation or letters, or split across separate streamed

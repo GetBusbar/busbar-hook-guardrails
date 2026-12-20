@@ -41,14 +41,13 @@ struct Keywords {
     starter: Option<AhoCorasick>,
 }
 
-/// Normalise a term as the engine normalises the text (per-character NFKC, invisible characters dropped,
-/// decimal digits folded), lowercase, whitespace runs collapsed to one space, trimmed. Two forms: composed and
-/// decomposed accents, because the engine normalises per character and keeps the text's own form.
+/// Normalise a term as the engine normalises the text (NFKC, invisible characters dropped, decimal digits
+/// folded), lowercase, whitespace runs collapsed to one space, trimmed. Keep both composed (NFKC) and
+/// decomposed (NFD) forms so direct unit-test scans on unnormalised text also match.
 fn norm_term(s: &str) -> [String; 2] {
-    [
-        norm_form(&s.nfc().collect::<String>()),
-        norm_form(&s.nfd().collect::<String>()),
-    ]
+    let n = norm_form(s);
+    let decomposed: String = n.nfd().collect();
+    [n, decomposed]
 }
 
 fn norm_form(s: &str) -> String {

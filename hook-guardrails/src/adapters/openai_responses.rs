@@ -37,12 +37,12 @@
 //! event cut off at the end of the window is read as far as it goes; a malformed event can't be screened, so
 //! the body fails as malformed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     ensure_sse_events, is_schema_desc, is_top_key, key, mark_meta, push_base64_single, push_single,
-    set_index, sse_events, tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner,
-    ParseError, Parsed,
+    reorder_streams_by_key, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event,
+    Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -108,6 +108,7 @@ enum Field {
 #[derive(Default)]
 struct Item {
     idx: u32,
+    from_item: bool,
     ty: Vec<u8>,
     role: Vec<u8>,
     encrypted: bool,
@@ -280,6 +281,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
             self.finish_item();
             self.cur = Some(Item {
                 idx: index_at(p, d - 1).unwrap_or(0),
+                from_item: d == 1,
                 ..Item::default()
             });
         } else if is_part(&p[d..]) {
@@ -707,6 +709,9 @@ work_counter!();
 fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
     let mut opened = Opened::default();
+    let mut delta_parts: Vec<((u32, u32, u32), usize)> = Vec::new();
+    let mut part_snapshots: Vec<(u32, u32, usize)> = Vec::new();
+    let mut item_snapshots: Vec<(u32, Vec<usize>)> = Vec::new();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
@@ -739,7 +744,18 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             || matches!(part_ty, b"summary_text" | b"reasoning_text");
 
         for it in &w.items {
+            let from = out.streams.len();
             emit_item(out, buf, it, Side::Stream, true);
+            let assistant_indices: Vec<usize> = (from..out.streams.len())
+                .filter(|&i| {
+                    let st = &out.streams[i];
+                    st.kind == SpanKind::Assistant && st.new && !st.meta
+                })
+                .collect();
+            if !assistant_indices.is_empty() {
+                let item_oi = if it.from_item { oi } else { it.idx };
+                item_snapshots.push((item_oi, assistant_indices));
+            }
         }
         out.has_logprobs |= w.has_logprobs;
         out.opaque_parts += w.opaque;
@@ -747,11 +763,14 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         for &(top, s) in &w.top {
             let delta = match (top, ty) {
                 (Top::Delta, b"response.output_text.delta") => {
-                    Some((key(K_TEXT, oi, ci), SpanKind::Assistant, false))
+                    Some((key(K_TEXT, oi, ci), SpanKind::Assistant, false, Some(0u32)))
                 }
-                (Top::Delta, b"response.refusal.delta") => {
-                    Some((key(K_REFUSAL, oi, ci), SpanKind::Assistant, false))
-                }
+                (Top::Delta, b"response.refusal.delta") => Some((
+                    key(K_REFUSAL, oi, ci),
+                    SpanKind::Assistant,
+                    false,
+                    Some(1u32),
+                )),
                 (
                     Top::Delta,
                     b"response.function_call_arguments.delta"
@@ -759,28 +778,34 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                     | b"response.mcp_call_arguments.delta"
                     | b"response.code_interpreter_call_code.delta"
                     | b"response.apply_patch_call_operation_diff.delta",
-                ) => Some((key(K_ARGS, oi, 0), SpanKind::ToolCall, false)),
+                ) => Some((key(K_ARGS, oi, 0), SpanKind::ToolCall, false, None)),
                 (Top::Delta, b"response.shell_call_command.delta") => {
-                    Some((key(K_COMMAND, oi, cmd), SpanKind::ToolCall, false))
+                    Some((key(K_COMMAND, oi, cmd), SpanKind::ToolCall, false, None))
                 }
                 (Top::OutDelta(fam), b"response.shell_call_output_content.delta") => {
-                    Some((key(fam, oi, cmd), SpanKind::ToolResult, false))
+                    Some((key(fam, oi, cmd), SpanKind::ToolResult, false, None))
                 }
                 (Top::Delta, b"response.audio.transcript.delta") => {
-                    Some((key(K_TRANSCRIPT, 0, 0), SpanKind::Transcript, false))
+                    Some((key(K_TRANSCRIPT, 0, 0), SpanKind::Transcript, false, None))
                 }
                 (Top::Delta, b"response.reasoning_summary_text.delta") => {
-                    Some((key(K_SUMMARY, oi, si), SpanKind::Reasoning, true))
+                    Some((key(K_SUMMARY, oi, si), SpanKind::Reasoning, true, None))
                 }
                 (Top::Delta, b"response.reasoning_text.delta") => {
-                    Some((key(K_REASONING, oi, ci), SpanKind::Reasoning, true))
+                    Some((key(K_REASONING, oi, ci), SpanKind::Reasoning, true, None))
                 }
                 _ => None,
             };
-            if let Some((k, kind, signed)) = delta {
+            if let Some((k, kind, signed, reply_fam)) = delta {
+                let prev_len = out.streams.len();
                 let (i, was_open) = joiner.push(out, buf, k, kind, signed, s);
                 if !was_open {
                     opened.record(i, k, oi);
+                }
+                if let Some(fam) = reply_fam {
+                    if i == prev_len {
+                        delta_parts.push(((oi, ci, fam), i));
+                    }
                 }
                 continue;
             }
@@ -822,6 +847,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                 push_single(out, buf, s, kind, true, signed);
                 if top == Top::Annotation {
                     mark_meta(out, at);
+                } else if kind == SpanKind::Assistant && out.streams.len() > at {
+                    part_snapshots.push((oi, ci, at));
                 }
             }
         }
@@ -867,6 +894,38 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         saw_event,
         "openai_responses sse: non-empty body produced no events",
     )?;
+    // Assemble one authoritative reply per output item for whole-reply schema validation while retaining
+    // every snapshot stream for ordinary text scanning (redundant snapshots are marked `meta`).
+    let mut authoritative_items: HashSet<u32> = HashSet::new();
+    let mut authoritative_parts: HashSet<(u32, u32)> = HashSet::new();
+    let mut ordered_parts: Vec<((u32, u32, u32), usize)> = Vec::new();
+    for ((oi, ci, fam), si) in delta_parts {
+        out.streams[si].msg = Some(oi);
+        authoritative_items.insert(oi);
+        authoritative_parts.insert((oi, ci));
+        ordered_parts.push(((oi, ci, fam), si));
+    }
+    for (oi, ci, si) in part_snapshots.into_iter().rev() {
+        if authoritative_parts.insert((oi, ci)) {
+            out.streams[si].msg = Some(oi);
+            authoritative_items.insert(oi);
+            ordered_parts.push(((oi, ci, 2), si));
+        } else {
+            out.streams[si].meta = true;
+        }
+    }
+    for (item_oi, indices) in item_snapshots.into_iter().rev() {
+        if authoritative_items.insert(item_oi) {
+            for si in indices {
+                out.streams[si].msg = Some(item_oi);
+            }
+        } else {
+            for si in indices {
+                out.streams[si].meta = true;
+            }
+        }
+    }
+    reorder_streams_by_key(out, ordered_parts);
     Ok(())
 }
 
@@ -964,5 +1023,37 @@ mod tests {
         assert_eq!(out.streams.len(), N as usize);
         assert!(out.streams.iter().all(|s| !s.open));
         assert_eq!(w, u64::from(N), "work {w}");
+    }
+
+    #[test]
+    fn streamed_multipart_reply_assembles_authoritative_parts_and_marks_redundant_snapshots_meta() {
+        let mut body = String::new();
+        body.push_str(&text_delta(0, 1, "1}"));
+        body.push_str(&text_delta(0, 0, "{\\\"a\\\":"));
+        body.push_str("event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"content_index\":0,\"text\":\"{\\\"a\\\":\"}\n\n");
+        body.push_str("event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"{\\\"a\\\":\"}}\n\n");
+        body.push_str("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"a\\\":\"},{\"type\":\"output_text\",\"text\":\"1}\"}]}}\n\n");
+        body.push_str("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"a\\\":\"},{\"type\":\"output_text\",\"text\":\"1}\"}]}]}}\n\n");
+        let (out, _) = measured(body.as_bytes());
+        let auth: Vec<(Option<u32>, &[u8])> = out
+            .streams
+            .iter()
+            .filter(|st| st.kind == SpanKind::Assistant && !st.meta)
+            .map(|st| (st.msg, st.text.as_slice()))
+            .collect();
+        assert_eq!(
+            auth,
+            vec![
+                (Some(0), b"{\"a\":".as_slice()),
+                (Some(0), b"1}".as_slice())
+            ]
+        );
+        // Redundant snapshots remain present for ordinary text scanning, marked as metadata.
+        let meta_count = out
+            .streams
+            .iter()
+            .filter(|st| st.kind == SpanKind::Assistant && st.meta)
+            .count();
+        assert!(meta_count >= 5);
     }
 }

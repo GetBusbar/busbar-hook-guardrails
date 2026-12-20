@@ -179,12 +179,17 @@ impl<'a> AclState<'a> {
         }
     }
 
-    fn push_joined(&mut self, choice: u32, key: ToolCallKey, fragment: &str) {
+    fn push_joined(&mut self, choice: u32, key: ToolCallKey, fragment: &str, unindexed: bool) {
         if !self.joined.contains_key(&(choice, key)) && self.joined.len() >= MAX_CALLS {
             self.exhausted = true;
             return;
         }
         let entry = self.joined.entry((choice, key)).or_default();
+        // Unindexed streamed calls sharing an ID often repeat the same complete tool name in later chunks;
+        // deduplicate identical names instead of concatenating them into `read_fileread_file`.
+        if unindexed && !entry.is_empty() && entry == fragment {
+            return;
+        }
         if entry.len().saturating_add(fragment.len()) > MAX_JOINED_NAME_LEN {
             self.exhausted = true;
             return;
@@ -991,11 +996,12 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
                 .resolve(ci, dc.index, dc.id.as_deref(), has_name)
             {
                 Ok(key) => {
+                    let unindexed = dc.index == StreamIndex::Absent;
                     if let Some(ref n) = dc.func_name {
-                        self.state.push_joined(ci, key, n);
+                        self.state.push_joined(ci, key, n, unindexed);
                     }
                     if let Some(ref n) = dc.custom_name {
-                        self.state.push_joined(ci, key, n);
+                        self.state.push_joined(ci, key, n, unindexed);
                     }
                 }
                 Err(()) => {
@@ -1870,5 +1876,29 @@ mod tests {
         }
         body.push_str(r#"]}}"#);
         assert!(!blocked(deny(&["rm"]), Direction::Send, JSON, &body));
+    }
+
+    #[test]
+    fn unindexed_repeated_name_under_same_id_is_deduplicated() {
+        let repeated = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"p\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\\\"a\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(!blocked(
+            allow(&["read_file"]),
+            Direction::Output,
+            SSE,
+            repeated
+        ));
+
+        // Indexed calls still concatenate repeated fragments (e.g. `aa` + `aa` -> `aaaa`).
+        let indexed = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"aa\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"aa\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(blocked(deny(&["aaaa"]), Direction::Output, SSE, indexed));
+        assert!(!blocked(allow(&["aaaa"]), Direction::Output, SSE, indexed));
     }
 }

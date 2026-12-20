@@ -238,13 +238,20 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
                     i += 1;
                 }
                 let raw = &b[s..i];
-                if i >= b.len() && !frames.is_empty() {
-                    if valid_scalar_prefix(raw) {
-                        return Ok(End::Truncated);
+                if i >= b.len() {
+                    if !frames.is_empty() {
+                        if valid_scalar_prefix(raw) {
+                            return Ok(End::Truncated);
+                        }
+                        return Err(Malformed(s));
                     }
-                    return Err(Malformed(s));
-                }
-                if !valid_scalar(raw) {
+                    if !valid_scalar(raw) {
+                        if valid_scalar_prefix(raw) {
+                            return Ok(End::Truncated);
+                        }
+                        return Err(Malformed(s));
+                    }
+                } else if !valid_scalar(raw) {
                     return Err(Malformed(s));
                 }
                 v.scalar(&path, raw);
@@ -722,6 +729,35 @@ mod tests {
             br#"{"a":123xyz}"#.as_slice(),
             br#"{"a":01}"#.as_slice(),
         ] {
+            assert!(
+                walk(bad, 0, &mut Nop).is_err(),
+                "expected malformed for {:?}",
+                std::str::from_utf8(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn root_scalar_eof_distinguishes_complete_truncated_and_malformed() {
+        assert_eq!(walk(b"true", 0, &mut Nop), Ok(End::Complete(4)));
+        assert_eq!(walk(b"123", 0, &mut Nop), Ok(End::Complete(3)));
+        for truncated in [
+            b"tru".as_slice(),
+            b"fa".as_slice(),
+            b"nul".as_slice(),
+            b"-".as_slice(),
+            b"1.".as_slice(),
+            b"1e".as_slice(),
+            b"1e+".as_slice(),
+        ] {
+            assert_eq!(
+                walk(truncated, 0, &mut Nop),
+                Ok(End::Truncated),
+                "expected truncated for {:?}",
+                std::str::from_utf8(truncated)
+            );
+        }
+        for bad in [b"tru ".as_slice(), b"tfoo".as_slice(), b"01".as_slice()] {
             assert!(
                 walk(bad, 0, &mut Nop).is_err(),
                 "expected malformed for {:?}",

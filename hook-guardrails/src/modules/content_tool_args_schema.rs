@@ -729,13 +729,23 @@ impl Instance {
             }
             Value::Object(m) => {
                 if dir == Direction::Send {
-                    if m.get("method").and_then(|x| x.as_str()) == Some("tools/call") {
-                        if let Some(p) = m.get("params").and_then(|x| x.as_object()) {
-                            if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
-                                self.judge(name, p.get("arguments"), partial, out, exhausted);
-                                return;
+                    if let Some(method) = m.get("method").and_then(|x| x.as_str()) {
+                        if method == "tools/call" {
+                            if let Some(p) = m.get("params").and_then(|x| x.as_object()) {
+                                if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
+                                    self.judge(name, p.get("arguments"), partial, out, exhausted);
+                                }
                             }
                         }
+                        // Stop traversal inside recognized JSON-RPC request/notification envelopes so
+                        // unrelated payloads (e.g. `notifications/message` containing a `tools/call` example)
+                        // are not misread as actual tool calls.
+                        return;
+                    }
+                    if m.get("jsonrpc").and_then(|x| x.as_str()) == Some("2.0")
+                        && (m.contains_key("result") || m.contains_key("error"))
+                    {
+                        return;
                     }
                 } else {
                     // OpenAI chat tool_calls[].function / custom, Responses/Anthropic/Gemini/Bedrock shapes.
@@ -1960,5 +1970,35 @@ mod tests {
             m.check_call_with_sha256_checked(&cx, None, &mut out),
             ModuleOutcome::BudgetExhausted
         );
+    }
+
+    #[test]
+    fn non_tools_call_jsonrpc_envelope_does_not_descend_into_nested_examples() {
+        let block = inst(params("block")).unwrap();
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+                "data": {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "not_a_real_call", "arguments": {"bad": 1}}
+                }
+            }
+        });
+        assert!(run(&*block, Direction::Send, &notif).is_empty());
+
+        // Batch containing both a notification with an example and a real tools/call still checks the real call.
+        let batch = json!([
+            notif,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_weather", "arguments": {"city": 123}}
+            }
+        ]);
+        assert_eq!(run(&*block, Direction::Send, &batch), ["args-invalid"]);
     }
 }

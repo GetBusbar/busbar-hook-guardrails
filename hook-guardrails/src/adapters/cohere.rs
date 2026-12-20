@@ -40,8 +40,8 @@ use std::borrow::Cow;
 
 use super::{
     ensure_sse_events, is_schema_desc, is_top_key, key, last_at_by, last_key, last_role, mark_meta,
-    push_single, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx,
-    Joiner, ParseError, Parsed,
+    push_single, reorder_streams_by_key, set_index, sse_events, tag_msg, value, walk_one,
+    walk_sse_event_raw, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -550,6 +550,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     // closed since): `message-end` closes these only, so repeated `message-end` events don't each walk every
     // stream.
     let mut opened: Vec<usize> = Vec::new();
+    let mut text_blocks: Vec<(u32, usize)> = Vec::new();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
@@ -600,9 +601,16 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                     continue;
                 }
             };
+            let prev_len = out.streams.len();
             let (i, was_open) = joiner.push(out, buf, k, kind, false, s);
             if !was_open {
                 opened.push(i);
+            }
+            if d == Delta::Text {
+                out.streams[i].msg = Some(0);
+                if i == prev_len {
+                    text_blocks.push((idx, i));
+                }
             }
         }
         match ty {
@@ -627,6 +635,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         saw_event,
         "cohere sse: non-empty body produced no events",
     )?;
+    reorder_streams_by_key(out, text_blocks);
     Ok(())
 }
 
@@ -926,5 +935,20 @@ mod tests {
             "application/json",
         );
         assert_eq!(out.opaque_parts, 1);
+    }
+
+    #[test]
+    fn streamed_text_blocks_share_reply_msg_id_in_index_order() {
+        let body = concat!(
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":1,\"delta\":{\"message\":{\"content\":{\"text\":\"1}\"}}}}\n\n",
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"{\\\"a\\\":\"}}}}\n\n",
+            "event: message-end\ndata: {\"type\":\"message-end\"}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].msg, Some(0));
+        assert_eq!(out.streams[1].msg, Some(0));
+        assert_eq!(out.streams[0].text, b"{\"a\":");
+        assert_eq!(out.streams[1].text, b"1}");
     }
 }

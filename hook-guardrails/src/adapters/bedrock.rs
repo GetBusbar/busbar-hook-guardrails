@@ -53,8 +53,9 @@ use std::borrow::Cow;
 use base64::Engine;
 
 use super::{
-    anthropic, is_schema_desc, key, last_role, mark_meta, push_base64_single, push_single, role_at,
-    set_index, tag_msg, value, walk_one, Adapter, Cx, Joiner, ParseError, Parsed,
+    anthropic, is_schema_desc, key, last_role, mark_meta, push_base64_single, push_single,
+    reorder_streams_by_key, role_at, set_index, tag_msg, value, walk_one, Adapter, Cx, Joiner,
+    ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -252,6 +253,8 @@ fn sniff(buf: &[u8]) -> Result<Top, ParseError> {
 enum Cat {
     /// Follows the message role.
     Text,
+    /// Citation source prose: screened like text, marked metadata so it is excluded from reply schema checks.
+    Citation,
     Reasoning,
     ToolCall,
     ToolResult,
@@ -408,9 +411,11 @@ impl<'a> Visitor<'a> for Body<'a> {
                 [PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"guardContent"), PathSeg::Key(b"text"), PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"citationsContent"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")]
-                | [PathSeg::Key(b"citationsContent"), PathSeg::Key(b"citations"), PathSeg::Index(_), PathSeg::Key(b"sourceContent"), PathSeg::Index(_), PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"searchResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
                     Cat::Text
+                }
+                [PathSeg::Key(b"citationsContent"), PathSeg::Key(b"citations"), PathSeg::Index(_), PathSeg::Key(b"sourceContent"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
+                    Cat::Citation
                 }
                 [PathSeg::Key(b"reasoningContent"), PathSeg::Key(b"reasoningText"), PathSeg::Key(b"text")] => {
                     Cat::Reasoning
@@ -502,7 +507,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
     };
     for &(m, cat, s) in &v.items {
         let (kind, new, signed) = match cat {
-            Cat::Text => (role(m), is_new(m), false),
+            Cat::Text | Cat::Citation => (role(m), is_new(m), false),
             // The model's own reasoning (an assistant turn, or the response) is signed; in a caller's turn it
             // is that turn's text, which it would otherwise take out of screening.
             Cat::Reasoning if role(m) == SpanKind::Assistant => {
@@ -517,6 +522,9 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         };
         let from = out.streams.len();
         push_single(out, buf, s, kind, new, signed);
+        if cat == Cat::Citation {
+            mark_meta(out, from);
+        }
         // A multipart system prompt is one message; a response is one reply.
         let msg = match cat {
             Cat::System => Some(SYSTEM_MSG),
@@ -685,11 +693,8 @@ fn work_bound(buf: &[u8]) -> usize {
 /// The body is an event stream: by content type, or by a plausible first message.
 fn is_event_stream(buf: &[u8], cx: &Cx<'_>) -> bool {
     // A media type is case-insensitive (RFC 9110 §8.3.1); agree with `Cx::is_sse` and `Framing::detect`.
-    const ES: &[u8] = b"application/vnd.amazon.eventstream";
-    let ct = cx.content_type.trim_start().as_bytes();
-    if ct
-        .get(..ES.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(ES))
+    if crate::framing::media_type(cx.content_type)
+        .eq_ignore_ascii_case("application/vnd.amazon.eventstream")
     {
         return true;
     }
@@ -892,6 +897,7 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
         out.truncated = true;
     }
     let mut joiner = Joiner::default();
+    let mut text_blocks: Vec<(u32, usize)> = Vec::new();
     for f in frames {
         if f.end > buf.len() {
             out.truncated = true;
@@ -918,7 +924,16 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
         out.opaque_parts += v.opaque;
         let idx = v.index;
         for &(slot, kind, signed, s) in &v.found {
-            joiner.push(out, buf, key(slot, idx, 0), kind, signed, s);
+            let prev_len = out.streams.len();
+            let (si, _) = joiner.push(out, buf, key(slot, idx, 0), kind, signed, s);
+            if slot == SLOT_CITE {
+                out.streams[si].meta = true;
+            } else if slot == SLOT_TEXT {
+                out.streams[si].msg = Some(0);
+                if si == prev_len {
+                    text_blocks.push((idx, si));
+                }
+            }
         }
         let event = f.event_type.or(v.wrapper);
         let stop = match event {
@@ -933,6 +948,7 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
             invoke_chunk(buf, c, is_final, &mut joiner, out);
         }
     }
+    reorder_streams_by_key(out, text_blocks);
     Ok(())
 }
 
@@ -990,7 +1006,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
             emit_whole(c, &dec, SpanKind::ToolResult, s, out);
         }
     }
-    let found = v.deltas.iter().map(|&(f, kind, _, s)| (f, kind, s));
+    let found = v.deltas.iter().map(|&(f, kind, _, s)| (f, kind, false, s));
     emit_invoke(c, &dec, v.index, found, joiner, out);
     if v.is_stop() {
         close_invoke(v.index, c.raw_start, joiner, out);
@@ -1020,7 +1036,10 @@ fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &
         return;
     }
     out.opaque_parts += v.opaque;
-    let found = v.found.iter().map(|&(slot, kind, _, s)| (slot, kind, s));
+    let found = v
+        .found
+        .iter()
+        .map(|&(slot, kind, _, s)| (slot, kind, slot == SLOT_CITE, s));
     emit_invoke(c, dec, v.index, found, joiner, out);
     if v.wrapper == Some(&b"contentBlockStop"[..]) {
         close_invoke(v.index, c.raw_start, joiner, out);
@@ -1028,17 +1047,17 @@ fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &
 }
 
 /// Join the strings of one decoded invoke chunk `c` (`dec` is its decoded payload) into the read-only invoke
-/// streams of block `index`: each `(slot, kind, string)` maps to the whole base64 value on the wire.
+/// streams of block `index`: each `(slot, kind, meta, string)` maps to the whole base64 value on the wire.
 fn emit_invoke(
     c: JStr,
     dec: &[u8],
     index: u32,
-    found: impl Iterator<Item = (u32, SpanKind, JStr)>,
+    found: impl Iterator<Item = (u32, SpanKind, bool, JStr)>,
     joiner: &mut Joiner,
     out: &mut Parsed,
 ) {
     let raw_len = c.raw_end - c.raw_start;
-    for (slot, kind, s) in found {
+    for (slot, kind, meta, s) in found {
         let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
         if text.is_empty() {
             continue;
@@ -1046,6 +1065,11 @@ fn emit_invoke(
         // Read-only (signed): see the module docs.
         let i = joiner.get(out, key(SLOT_INVOKE + slot, index, 0), kind, true, true);
         let st: &mut Stream = &mut out.streams[i];
+        if meta {
+            st.meta = true;
+        } else if kind == SpanKind::Assistant {
+            st.msg = Some(0);
+        }
         st.push(c.raw_start, raw_len, Enc::Base64, &text, None);
         st.open = true;
     }

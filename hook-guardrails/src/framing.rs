@@ -39,21 +39,27 @@ pub enum Framing {
     Document,
 }
 
+/// Extract the media type before the first `;` parameter separator, trimmed of whitespace.
+#[inline]
+pub(crate) fn media_type(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or("").trim()
+}
+
 impl Framing {
     /// Detect from the content type, the path and the first bytes seen.
     pub fn detect(content_type: &str, path: &str, bytes: &[u8], tail: &[u8]) -> Framing {
-        let ct = content_type.trim().to_ascii_lowercase();
+        let mt = media_type(content_type);
         let starts = |b: &[u8], p: &[u8]| b.starts_with(p);
-        if ct.starts_with("application/vnd.amazon.eventstream") {
+        if mt.eq_ignore_ascii_case("application/vnd.amazon.eventstream") {
             return Framing::EventStream;
         }
-        if ct.starts_with("text/event-stream") {
+        if mt.eq_ignore_ascii_case("text/event-stream") {
             return Framing::Sse;
         }
         // The first bytes decide only when no content type is known: a stated type is authoritative (every
         // window carries the response head's), and text or a JSON string that happens to start a window with
         // `data:` is not an SSE stream.
-        if ct.is_empty()
+        if mt.is_empty()
             && (starts(bytes, b"data:")
                 || starts(bytes, b"event:")
                 || starts(tail, b"data:")
@@ -453,6 +459,27 @@ mod tests {
         assert_eq!(
             Framing::detect(" Text/Event-Stream", p, b"{", b""),
             Framing::Sse
+        );
+        assert_eq!(
+            Framing::detect("text/event-stream; charset=utf-8", p, b"{", b""),
+            Framing::Sse
+        );
+        assert_eq!(
+            Framing::detect("text/event-stream-extra", p, b"{", b""),
+            Framing::Document
+        );
+        assert_eq!(
+            Framing::detect(
+                "application/vnd.amazon.eventstream; charset=utf-8",
+                p,
+                b"{",
+                b""
+            ),
+            Framing::EventStream
+        );
+        assert_eq!(
+            Framing::detect("application/vnd.amazon.eventstream-extra", p, b"{", b""),
+            Framing::Document
         );
     }
 

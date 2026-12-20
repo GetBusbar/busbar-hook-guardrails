@@ -396,7 +396,13 @@ Every validator has parameters and official test vectors.
 
 **Format-only and context-weighted variants.** These **default to `log`**: MBI, NINO, IN PAN, SWIFT/BIC, passport numbers outside MRZ, CVV, expiry, DOB, email, phone, IP, SSN and ITIN. **DOB always requires a context word**, packs included. Phone numbers in national format need a **`default_region`** setting (default none, so only E.164 numbers are found). **CVV always requires a context word**, including in packs.
 
-**Phone detection.** Busbar has its own patterns for finding numbers in text; the Rust libphonenumber port has no number matcher. libphonenumber metadata (Apache-2.0) is used only to validate a candidate number.
+**Phone detection.** Busbar uses its own matcher with compact embedded numbering rules in
+`modules/pii_phone.rs` (no libphonenumber dependency). E.164 (`+`-prefixed) candidates are validated against
+assigned country calling codes and an 8–15 digit total length, plus embedded region rules (significant-number
+length, leading digits, and region-specific checks) for 14 regions (`US`, `CA`, `GB`, `DE`, `FR`, `ES`, `IT`,
+`NL`, `IN`, `AU`, `SG`, `JP`, `BR`, `MX`). National-format numbers (without `+`) are matched only for regions
+listed in `default_region` using those embedded trunk-prefix, length, and leading-digit rules, and require a
+nearby context word when written without separators.
 
 ## 4. Catalogue (Tier A)
 
@@ -509,17 +515,17 @@ Columns:
 
 **Scanning cost.** Overlap is rescanned on every window. At default settings, rescanning ranges from about **4× to 16×** the released bytes at 60 tokens per second or more. With 250 ms cuts the scanned rate is about 100 KB/s **per active stream**, whatever the token rate, so slow streams reach more than 40×. Size per active stream (W0f). With a 16 KiB `PRIOR_TAIL` and an 8 KiB holdback, a 1.6 KB time-cut window (Anthropic at about 60 tokens per second) rescans about 25.6 KB. The W0f throughput target includes this.
 
-**Window edges.** See §2. Gates hold back 8 KiB, so a split value of about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas) is masked whole. Taps see split values whole through `PRIOR_TAIL` and count them once.
+**Window edges.** See §2. Gates hold back 8 KiB, so a split value of about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas) is detected and blocked before release. In 1.6.0, operator `mask` and `strip` actions are refused at open, enforcing `mask`/`strip` defaults are converted to `block`, and no rewritten content is ever emitted; findings straddling already-released bytes count `split_unmasked` (or refuse under `split_finding: block`). Taps see split values whole through `PRIOR_TAIL` and count them once.
 
 **Guarantees per guardrail.** `whole` is always bounded: up to `max_content_bytes` (8 MiB at output), and only between the forced cuts caused by follow exchanges and upgrade commits.
 
 | Guardrail(s) | Monitor (tap) | Enforce gate, windowed | Enforce gate, `whole` |
 |---|---|---|---|
-| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Mask/strip:** values up to the 8 KiB holdback (about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas)) are masked whole. Longer split values are detected but not masked. **Block:** ends the stream, though a prefix may already be released. | Full, up to `max_content_bytes` and between forced cuts |
+| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Block only (1.6.0):** operator `mask` and `strip` actions are refused and enforcing `mask`/`strip` defaults become `block` (no content is rewritten). Values within the 8 KiB holdback (about 25–120 streamed characters; 25–50 on Gemini, Bedrock and tool-argument deltas) are stopped before release; longer split values end the stream though a prefix may already be released (counted as `split_unmasked`, or refused under `split_finding: block`). | Full blocking (no live rewriting in 1.6.0), up to `max_content_bytes` and between forced cuts |
 | secrets.private-key | Counted | The header variant blocks at output at the `BEGIN` line (its default); part of the key may already be released. If an operator sets the header variant to `log`, a streamed full key is detected but not stopped. | Full |
 | agent.\* | Counted, for arguments within the tail coverage | Arguments within the holdback: about 25 characters for OpenAI tool deltas (escaped twice), more on other formats. Longer ones need `whole`. | Full |
 | content.script, content.code | Counted, approximate | Per window, approximate | Full |
-| content.json-schema, content.tool-args-schema (output), injection.tool-description pinning | Inactive | Not run (`needs_whole`); best effort on a single-window JSON at `S_FINAL` | Full |
+| content.json-schema, content.tool-args-schema (output), injection.tool-description pinning | Runs when a single final window with empty `PRIOR_TAIL` delivers the complete unit; otherwise skipped and counted as `needs_whole` | Fails closed (`needs_whole`) on partial or continued windows; validates on a single final window with empty `PRIOR_TAIL` | Full |
 | content.refusal | The first 400 characters of the assistant text (streamed: the start of the response) | Same | Full |
 | Tier B at output | Not offered: no bounded cost per tap window, and a 1500 ms cap against sequential vendor calls | Not offered | Enforce only |
 
@@ -530,7 +536,7 @@ Columns:
 **Rules that follow:**
 - `whole` applies to the **unit**: any `whole` gate makes the unit `whole`. So enabling a guardrail that needs `whole` stops streaming for every unit in that scope. Console states this before the change is applied.
 - Attach those guardrails at a narrower scope, for example one MCP server or one pool.
-- Guardrails that need `whole` **can't run in monitor**. On a monitor instance, Console shows them as **inactive** and offers to enable them in enforce mode at a narrow scope.
+- On monitor taps, guardrails that need `whole` run only when a single final window with an empty `PRIOR_TAIL` delivers the complete unit; ineligible (incomplete or continued) windows are skipped and counted as `needs_whole`. For guaranteed coverage on streamed responses, enable them in enforce mode with `whole` at a narrow scope.
 - The test kit:
   - asserts "no released value" only under `whole`;
   - covers values split across 2 and 3 windows;

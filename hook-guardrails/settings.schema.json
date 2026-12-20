@@ -60,7 +60,7 @@
     },
     "params": {
       "type": "object",
-      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`); list-, schema-, or limit-driven guardrails stay inactive until they are set."
+      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`). For list-, schema-, or limit-driven guardrails (such as `leak.canary` or `content.tool-args-schema`), explicitly naming the guardrail in `rules` (`<id>`, `<id>/<variant>`, or `<id>/<prefix>*`) without `params` is rejected at open; when activated only via `pack` or broad selectors (`category.*`, `@family`), they stay inactive until `params` are set."
     }
   },
   "$defs": {
