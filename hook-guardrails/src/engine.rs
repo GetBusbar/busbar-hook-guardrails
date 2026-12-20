@@ -730,10 +730,11 @@ impl Guardrails {
             // A domain can grow past a dot even when the regex currently ends
             // before it. Use the same boundary for deferral and replay, without
             // widening the actual finding or its wire range.
-            let boundary = if !gate
+            let email = !gate
                 && members.iter().any(|m| {
                     m.end == g.end && c.variants[m.var as usize].gid.as_ref() == "pii.email"
-                }) {
+                });
+            let boundary = if email {
                 email_boundary(st, g.end)
             } else {
                 g.end
@@ -761,11 +762,15 @@ impl Guardrails {
                     && (last_raw == prefix_len
                         || st.replay_join.is_some_and(|at| boundary >= at)
                         || if boundary < st.text.len() {
-                            st.raw_pieces(boundary, boundary + 1)
-                                .first()
-                                .is_some_and(|p| p.1 as usize >= prefix_len)
+                            delimiter_in_window(st, boundary, prefix_len, email)
                         } else {
-                            st.open || st.closed_at.is_some_and(|at| at >= prefix_len)
+                            // A raw document has no closing token. EOF settles
+                            // its trailing suffix even in an empty window.
+                            st.open
+                                || st.closed_at.map_or(
+                                    input.is_final && (continued_doc || adapter.name() == "text"),
+                                    |at| at >= prefix_len,
+                                )
                         });
                 if !deferred {
                     continue;
@@ -953,6 +958,25 @@ struct Group {
     members: std::ops::Range<usize>,
 }
 
+/// A delimiter can start in the tail but finish in this window. Map the
+/// whole decoded character for emails so both UTF-8 and JSON escapes use
+/// their exclusive wire end, even across raw window segments.
+fn delimiter_in_window(st: &Stream, at: usize, prefix_len: usize, email: bool) -> bool {
+    let rest = &st.text[at..];
+    let width = if email && !rest[0].is_ascii() {
+        rest[..rest.len().min(4)]
+            .utf8_chunks()
+            .next()
+            .and_then(|chunk| chunk.valid().chars().next())
+            .map_or(1, char::len_utf8)
+    } else {
+        1
+    };
+    st.raw_pieces(at, at + width)
+        .last()
+        .is_some_and(|p| p.1 as usize >= prefix_len || p.2 as usize > prefix_len)
+}
+
 /// Skip a possible unfinished domain suffix (e.g. `.` or `.u` after `a@b.co`).
 /// A delimiter, block close or final window settles the shorter address.
 fn email_boundary(st: &Stream, end: usize) -> usize {
@@ -960,6 +984,14 @@ fn email_boundary(st: &Stream, end: usize) -> usize {
     // deferral boundary back to the decoded coordinates used by the joiner.
     let start = st.norm.as_ref().map_or(end, |n| n.suffix_start(end));
     let suffix = &st.scan_text().0[start..];
+    // Normalisation preserves the bytes of a cut-off scalar. It may
+    // become a domain separator (e.g. fullwidth dot) in the next window.
+    if suffix.len() < 4
+        && std::str::from_utf8(suffix)
+            .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+    {
+        return st.text.len();
+    }
     if !matches!(suffix.first(), Some(b'.' | b'-')) {
         return end;
     }

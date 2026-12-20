@@ -954,8 +954,19 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             }
         }
 
-        // Close finished delta streams.
-        let at = ev.data_start;
+        // Close at the first byte that identifies the completion. A JSON
+        // type needs its closing quote. A matching SSE name can settle it
+        // earlier, once the event also has data. Later framing bytes must
+        // not replay a close already seen in the previous window.
+        let json_at = w.ty.filter(|s| s.complete).map(|s| s.raw_end);
+        let header_at = ev.event.filter(|&name| name == ty).map(|name| {
+            super::buf_end_offset(buf, name)
+                .saturating_sub(1)
+                .max(ev.data_start)
+        });
+        let Some(at) = json_at.into_iter().chain(header_at).min() else {
+            continue;
+        };
         match ty {
             b"response.output_text.done" => joiner.close(out, key(K_TEXT, oi, ci), at),
             b"response.refusal.done" => joiner.close(out, key(K_REFUSAL, oi, ci), at),

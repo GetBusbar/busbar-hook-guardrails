@@ -498,7 +498,7 @@ fn parse_response(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(),
                         .push(Stream::new(SpanKind::Assistant, true, false));
                     out.streams.len() - 1
                 });
-                push_json(&mut out.streams[i], buf, s);
+                super::push_snapshot_text(&mut out.streams[i], buf, s);
             }
             RespItem::EmptyChoiceContent(c) => {
                 content_streams.entry(c).or_insert_with(|| {

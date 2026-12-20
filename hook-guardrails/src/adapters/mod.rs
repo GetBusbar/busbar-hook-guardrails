@@ -266,6 +266,13 @@ pub fn push_json(stream: &mut Stream, buf: &[u8], s: JStr) {
     }
 }
 
+/// A snapshot settles at its closing quote, even when the last match
+/// ended before trailing punctuation in the preceding window.
+fn push_snapshot_text(stream: &mut Stream, buf: &[u8], s: JStr) {
+    push_json(stream, buf, s);
+    stream.closed_at = s.complete.then_some(s.raw_end);
+}
+
 /// Decode base64 leniently across standard and URL-safe alphabets, with or without `=` padding
 /// (matching proto3 JSON and common API encoders).
 fn decode_base64_lenient(b64: &[u8]) -> Option<Vec<u8>> {
@@ -321,12 +328,7 @@ pub(crate) fn push_snapshot(
 ) {
     let mut st = Stream::new(kind, new, signed);
     st.from_structured_tool = kind == SpanKind::ToolDescription;
-    push_json(&mut st, buf, s);
-    // The closing quote settles a snapshot even when the last match ended
-    // before trailing punctuation in the preceding window.
-    if s.complete {
-        st.closed_at = Some(s.raw_end);
-    }
+    push_snapshot_text(&mut st, buf, s);
     if !st.text.is_empty() || (completed_text && new && kind == SpanKind::Assistant && s.complete) {
         out.streams.push(st);
     }
@@ -392,8 +394,8 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
     split_sse_events(buf, from, None, |ev, _, _| ev)
 }
 
-/// Apply one SSE field. An unfinished repetition must not make an already
-/// visible name disappear between windows and then become new again.
+/// Keep the last complete field until its replacement is complete. A
+/// divergent partial name must not erase the prior payload classification.
 fn event_name<'a>(previous: Option<&'a [u8]>, line: &'a [u8], complete: bool) -> Option<&'a [u8]> {
     let name = if line == b"event" {
         // A field without a colon has an empty value.
@@ -403,7 +405,7 @@ fn event_name<'a>(previous: Option<&'a [u8]>, line: &'a [u8], complete: bool) ->
     } else {
         return previous;
     };
-    if !complete && previous.is_some_and(|old| old.starts_with(name)) {
+    if !complete && previous.is_some() {
         return previous;
     }
     Some(name)
