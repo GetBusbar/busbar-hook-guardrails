@@ -652,7 +652,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             joiner.push(out, buf, key(f, idx, 0), kind, signed, s);
         }
         for &(kind, signed, s) in &v.singles {
-            push_single(out, buf, s, kind, true, signed);
+            // Assistant singles are prefilled message_start text, even when explicitly empty.
+            super::push_snapshot(out, buf, s, kind, true, signed, true);
         }
         for &s in &v.cites {
             let at = out.streams.len();

@@ -1012,10 +1012,11 @@ fn invoke_chunk(
         converse_chunk(c, &dec, decoded_prefix, unsure, joiner, text_blocks, out);
         return;
     };
-    // Both the block type and an outer type string must be visible before this
-    // walk can identify an Anthropic redaction. Either field can arrive first.
+    // Until the outer type is visible, the walk above defers Anthropic classification.
+    // A redaction or fetched document seen before that point is still new on replay.
+    let newly_visible = |offset: usize| u32::from(offset.max(ty.raw_start) > decoded_prefix);
     if let Some(end) = v.redacted_end {
-        out.opaque_parts += u32::from(end.max(ty.raw_start) > decoded_prefix);
+        out.opaque_parts += newly_visible(end);
     }
     for &(kind, _, s) in &v.singles {
         let at = out.streams.len();
@@ -1032,7 +1033,7 @@ fn invoke_chunk(
     }
     for &(f, s) in &v.block.texts {
         if f == anthropic::Field::Data {
-            out.opaque_parts += u32::from(s.raw_start > decoded_prefix);
+            out.opaque_parts += newly_visible(s.raw_start);
         } else {
             emit_whole(c, &dec, SpanKind::ToolResult, s, out);
         }

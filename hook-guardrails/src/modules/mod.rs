@@ -685,15 +685,17 @@ impl<'de> serde::de::Visitor<'de> for StreamIndexSeed {
     }
 }
 
-/// Definitions, results (including MCP `_meta` and A2A part `data`), diagnostics and
-/// server-initiated MCP params are not model invocations. Only the output walkers
-/// use this filter. On send, both policies still check tools/call params directly.
+/// Skip definitions, results, metadata, echoed Cohere history, diagnostics and
+/// server-initiated MCP params when looking for current output calls. On send,
+/// both policies still check tools/call params directly.
 fn is_tool_data(key: &str) -> bool {
     matches!(
         key,
         "tools"
             | "structuredContent"
             | "_meta"
+            | "metadata"
+            | "chat_history"
             | "data"
             | "toolResult"
             | "functionResponse"

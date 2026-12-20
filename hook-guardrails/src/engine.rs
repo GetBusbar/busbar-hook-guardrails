@@ -25,6 +25,16 @@ use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreen
 use crate::view::RawPiece;
 use crate::view::{Enc, Stream};
 
+/// Whether the host can identify a document tail that still starts at byte zero.
+/// This matters before the first release, when the current tail is empty either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentReplay {
+    /// The host reports the origin of subsequent tails via [`Input::tail_at_start`].
+    Supported,
+    /// Subsequent nonempty tails can only be scanned as raw text.
+    Unavailable,
+}
+
 /// One call's input: the wire bytes and core's facts (DESIGN §2.2).
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
@@ -181,9 +191,20 @@ impl Guardrails {
         scratch: &mut Scratch,
         sha256: Option<Sha256Fn<'_>>,
     ) -> Verdict {
+        self.screen_with_host(input, scratch, sha256, DocumentReplay::Supported)
+    }
+
+    /// Screen with the host's digest service and document replay capability.
+    pub fn screen_with_host(
+        &self,
+        input: &Input<'_>,
+        scratch: &mut Scratch,
+        sha256: Option<Sha256Fn<'_>>,
+        document_replay: DocumentReplay,
+    ) -> Verdict {
         let mut counts = Vec::new();
         let decision = match self.compiled_for(input.role, input.direction) {
-            Ok(c) => self.screen_with(c, input, sha256, scratch, &mut counts),
+            Ok(c) => self.screen_with(c, input, sha256, document_replay, scratch, &mut counts),
             Err(_) => {
                 counts.push(Count {
                     metric: Metric::Unscreened(Unscreened::ModuleError),
@@ -218,6 +239,7 @@ impl Guardrails {
         c: &Compiled,
         input: &Input<'_>,
         sha256: Option<Sha256Fn<'_>>,
+        document_replay: DocumentReplay,
         scratch: &mut Scratch,
         counts: &mut Vec<Count>,
     ) -> Decision {
@@ -406,6 +428,9 @@ impl Guardrails {
             parsed.opaque_parts
         } else if release_len == 0 {
             0
+        } else if framing == Framing::Document && document_replay == DocumentReplay::Unavailable {
+            // Once any bytes are released, the next raw window cannot identify held media.
+            parsed.opaque_parts
         } else {
             // Count only parts the next window won't see as new. Reuse each adapter's
             // replay boundary on the same bytes so a cut inside a JSON field or a base64

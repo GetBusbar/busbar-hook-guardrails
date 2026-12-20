@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+use busbar_hook_guardrails::engine::DocumentReplay;
 use busbar_hook_guardrails::modules::Sha256Fn;
 use busbar_hook_guardrails::{
     Count, Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, Role, Scratch,
@@ -164,7 +165,7 @@ pub(crate) fn decide(
         is_final: call.is_final,
         deadline,
     };
-    let verdict = g.screen_with_sha256(&input, scratch, sha256);
+    let verdict = g.screen_with_host(&input, scratch, sha256, DocumentReplay::Unavailable);
     // Honor S_RESEND failover deduplication: do not double-count findings already counted on an earlier attempt.
     let counts: Counts = if call.resend {
         Cow::Borrowed(&[])
