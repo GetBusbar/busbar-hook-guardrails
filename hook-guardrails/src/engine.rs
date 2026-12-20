@@ -326,7 +326,7 @@ impl Guardrails {
         // When `tail_at_start` is true, `prior_tail + bytes` begins at byte 0 of the document and can be
         // parsed structurally; only a mid-document continuation (`!tail_at_start`) degrades to raw text.
         let continued_doc = doc_with_tail && !input.tail_at_start;
-        let mut sse_tap_retried_from_zero = false;
+        let mut sse_tap_fallback = None;
         // Parse buffer: PRIOR_TAIL is prepended as read-only context: for SSE and JSON-array streams from the start
         // of the event (element) this window continues, for an AWS event stream and a document the whole tail.
         let (mut buf, mut prefix_len): (&[u8], usize) =
@@ -343,18 +343,16 @@ impl Guardrails {
                         input.prior_tail.len()
                     }
                 };
-                // On a tap with `tail_at_start == false` (the shipped door), a single complete SSE event in
-                // PRIOR_TAIL has its only blank line at the end (`r == prior_tail.len()`), which would drop the
-                // whole deferred event. When the tail starts with an SSE field line, try prepending it whole first
-                // and fall back to the window alone if the leading line turns out to be a mid-event fragment.
+                // A tap may need the first delta even when the tail also holds
+                // part of the next event. Try a plausible field start, keeping
+                // the proven boundary in case the leading field is a fragment.
                 if !gate
                     && framing == Framing::Sse
                     && !input.tail_at_start
-                    && r == input.prior_tail.len()
                     && looks_like_sse_start(input.prior_tail)
                 {
+                    sse_tap_fallback = Some(r);
                     r = 0;
-                    sse_tap_retried_from_zero = true;
                 }
                 let pre = &input.prior_tail[r..];
                 scratch.buf.clear();
@@ -398,11 +396,11 @@ impl Guardrails {
             let mut parse_err = adapter.parse(buf, &cx, &mut parsed).is_err()
                 || parsed.malformed_text
                 || (input.is_final && parsed.truncated);
-            if parse_err && sse_tap_retried_from_zero {
+            if let Some(boundary) = sse_tap_fallback.filter(|_| parse_err) {
                 parsed = Parsed::default();
-                buf = input.bytes;
-                prefix_len = 0;
-                cx.prefix_len = 0;
+                buf = &buf[boundary..];
+                prefix_len -= boundary;
+                cx.prefix_len = prefix_len;
                 parse_err = adapter.parse(buf, &cx, &mut parsed).is_err()
                     || parsed.malformed_text
                     || (input.is_final && parsed.truncated);
@@ -525,7 +523,7 @@ impl Guardrails {
             }
         }
         if is_whole && c.modules.iter().any(|cm| cm.instance.scans_reply()) {
-            let Some(replies) = assemble_replies(&parsed.streams, gate, || {
+            let Some(replies) = assemble_replies(&parsed, gate, || {
                 input.deadline.is_some_and(|d| Instant::now() >= d)
             }) else {
                 count(counts, Metric::Unscreened(Unscreened::Deadline), None);
@@ -903,16 +901,18 @@ impl Guardrails {
 /// Group assistant parts by message, retaining the first stream for finding attribution.
 /// Expiry discards the partial assembly so a truncated reply is never validated.
 fn assemble_replies(
-    streams: &[Stream],
+    parsed: &Parsed,
     gate: bool,
     mut expired: impl FnMut() -> bool,
 ) -> Option<Vec<(usize, Vec<u8>)>> {
     let mut replies: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut by_msg: HashMap<u32, usize> = HashMap::new();
-    for (si, st) in streams.iter().enumerate() {
+    for pos in 0..parsed.streams.len() {
         if expired() {
             return None;
         }
+        let si = parsed.reply_order.get(pos).copied().unwrap_or(pos);
+        let st = &parsed.streams[si];
         if st.kind != SpanKind::Assistant || !st.new || st.meta || (gate && st.tap_only) {
             continue;
         }
@@ -1193,19 +1193,19 @@ mod tests {
 
     #[test]
     fn reply_assembly_checks_deadline_between_parts() {
-        let mut streams = Vec::new();
+        let mut parsed = Parsed::default();
         for part in [b"{", b"}"] {
             let mut st = Stream::new(SpanKind::Assistant, true, false);
             st.msg = Some(0);
             st.text.extend_from_slice(part);
-            streams.push(st);
+            parsed.streams.push(st);
         }
         assert_eq!(
-            assemble_replies(&streams, true, || false),
+            assemble_replies(&parsed, true, || false),
             Some(vec![(0, b"{}".to_vec())])
         );
         let mut checks = 0;
-        let result = assemble_replies(&streams, true, || {
+        let result = assemble_replies(&parsed, true, || {
             checks += 1;
             checks == 2
         });

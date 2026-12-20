@@ -60,6 +60,8 @@ impl Cx<'_> {
 pub struct Parsed {
     /// The text streams.
     pub streams: Vec<Stream>,
+    /// Stream indices in reply assembly order, empty when it matches detection order.
+    pub reply_order: Vec<usize>,
     /// The request asks for logprobs (GUARDRAILS §2).
     pub wants_logprobs: bool,
     /// The response carries logprobs data (OpenAI Chat/Responses, Gemini `logprobsResult`, Cohere `logprobs`).
@@ -502,31 +504,34 @@ pub(crate) fn mark_meta(out: &mut Parsed, from: usize) {
     }
 }
 
-/// Reorder the streams recorded in `ordered` (`(sort_key, stream_index)`) so they occupy their existing
-/// positions in `out.streams` in ascending `sort_key` order (preserving relative order of equal keys and
-/// leaving all other streams untouched).
-pub(crate) fn reorder_streams_by_key<K: Ord + Copy>(
-    out: &mut Parsed,
-    mut ordered: Vec<(K, usize)>,
-) {
-    if ordered.len() <= 1 {
-        return;
-    }
+/// Map stream positions to source indices in ascending key order. Unlisted
+/// positions stay fixed. An empty map denotes the original order.
+fn stream_order_by_key<K: Ord + Copy>(len: usize, mut ordered: Vec<(K, usize)>) -> Vec<usize> {
     ordered.sort_by_key(|&(_, si)| si);
-    if ordered.windows(2).all(|w| w[0].0 <= w[1].0) {
-        return;
+    if ordered.is_sorted_by_key(|&(k, _)| k) {
+        return Vec::new();
     }
     let positions: Vec<usize> = ordered.iter().map(|&(_, si)| si).collect();
     ordered.sort_by_key(|&(k, _)| k);
-    let mut slots: Vec<Option<Stream>> = out.streams.drain(..).map(Some).collect();
-    let moved: Vec<Stream> = ordered
-        .into_iter()
-        .map(|(_, si)| slots[si].take().expect("unique stream index"))
-        .collect();
-    for (pos, st) in positions.into_iter().zip(moved) {
-        slots[pos] = Some(st);
+    let mut order: Vec<usize> = (0..len).collect();
+    for (pos, (_, si)) in positions.into_iter().zip(ordered) {
+        order[pos] = si;
     }
-    out.streams = slots.into_iter().flatten().collect();
+    order
+}
+
+/// Reorder only the listed streams, preserving relative order of equal keys.
+pub(crate) fn reorder_streams_by_key<K: Ord + Copy>(out: &mut Parsed, ordered: Vec<(K, usize)>) {
+    let order = stream_order_by_key(out.streams.len(), ordered);
+    if order.is_empty() {
+        return;
+    }
+    let mut slots: Vec<Option<Stream>> = out.streams.drain(..).map(Some).collect();
+    out.streams.extend(
+        order
+            .into_iter()
+            .map(|si| slots[si].take().expect("unique stream index")),
+    );
 }
 
 /// Walk one JSON value at `b[start..]` and require only whitespace after it. Returns `Ok(true)` when the

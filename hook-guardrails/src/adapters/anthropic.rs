@@ -16,8 +16,8 @@ use std::borrow::Cow;
 
 use super::{
     ensure_sse_events, is_schema_desc, is_text_media, is_top_key, key, last_role, mark_meta,
-    push_base64_single, push_single, reorder_streams_by_key, role_at, set_index, sse_events,
-    tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    push_base64_single, push_single, role_at, set_index, sse_events, stream_order_by_key, tag_msg,
+    value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError, Parsed, SseEvent,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -521,7 +521,7 @@ pub(crate) struct StreamEv<'b> {
     pub(crate) ty: Option<JStr>,
     pub(crate) index: u32,
     /// Wire offset of the delimiter that made the numeric index readable.
-    index_at: usize,
+    index_at: Option<usize>,
     /// An `index` that is not a whole `u32` (or `null`): keying it as 0 would join it with the real block 0,
     /// so the event fails instead.
     pub(crate) bad_index: bool,
@@ -546,7 +546,7 @@ impl<'b> StreamEv<'b> {
             buf,
             ty: None,
             index: 0,
-            index_at: 0,
+            index_at: None,
             bad_index: false,
             redacted_end: None,
             deltas: Vec::new(),
@@ -571,6 +571,31 @@ impl<'b> StreamEv<'b> {
         self.event_is(b"content_block_stop", event)
     }
 
+    /// First wire byte at which both the stop and its target are known.
+    fn stop_at(&self, ev: &SseEvent<'_>, truncated: bool) -> Option<usize> {
+        if !self.is_stop(ev.event) {
+            return None;
+        }
+        // A matching header already identified the stop. Without one, wait
+        // for the JSON closing quote, even if the visible prefix spells "stop".
+        let type_at = if ev.event == Some(b"content_block_stop") {
+            ev.data_start
+        } else {
+            self.ty.filter(|s| s.complete)?.raw_end
+        };
+        // A missing index defaults to zero only once the object has ended.
+        // On replay use the same delimiter, excluding any trailing whitespace.
+        let index_at = match self.index_at {
+            Some(at) => at,
+            None if truncated => return None,
+            None => {
+                let data = &self.buf[ev.data_start..ev.data_end];
+                ev.data_start + data.trim_ascii_end().strip_suffix(b"}")?.len()
+            }
+        };
+        Some(type_at.max(index_at))
+    }
+
     /// The event type can follow `delta`. Even a field named `text` in a message
     /// update is metadata and must never join the default block (index zero).
     pub(crate) fn separate_message_metadata(&mut self, event: Option<&[u8]>) {
@@ -584,7 +609,7 @@ impl<'b> StreamEv<'b> {
 impl<'a> Visitor<'a> for StreamEv<'_> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         if path_is(p, &["index"]) && set_index(raw, &mut self.index, &mut self.bad_index) {
-            self.index_at = super::buf_end_offset(self.buf, raw);
+            self.index_at = Some(super::buf_end_offset(self.buf, raw));
         }
     }
 
@@ -669,9 +694,12 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         v.block.prefix_len = cx.prefix_len;
         // An event that is not JSON (or carries several `data:` lines, or a second document after the first)
         // can't be screened: fail rather than pass it.
-        if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index {
+        let truncated = walk_sse_event_raw(buf, &ev, &mut v)
+            .map_err(|_| ParseError::Malformed("anthropic stream event"))?;
+        if v.bad_index {
             return Err(ParseError::Malformed("anthropic stream event"));
         }
+        out.truncated |= truncated;
         if v.redacted_end.is_some_and(|end| end > cx.prefix_len) {
             out.opaque_parts += 1;
         }
@@ -701,16 +729,13 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                 _ => push_single(out, buf, s, SpanKind::ToolResult, true, false),
             }
         }
-        // A cut immediately after `data:` leaves data_start in the next window.
-        if ev.data_start < ev.data_end && v.is_stop(ev.event) {
-            // Block zero is the default. A nonzero stop can only close its
-            // block once the index arrives, possibly in the replay window.
-            let at = if idx == 0 { ev.data_start } else { v.index_at };
+        if let Some(at) = v.stop_at(&ev, truncated) {
             joiner.close_families(out, &F_ALL, idx, 0, at);
         }
     }
-    // Keep the joiner's indices stable until all deltas have arrived, then order the reply by block.
-    reorder_streams_by_key(out, text_blocks);
+    // Detection and edits retain first-seen stream order. Only the assembled
+    // reply reads text blocks by index, with deltas in their original order.
+    out.reply_order = stream_order_by_key(out.streams.len(), text_blocks);
     tag_msg(out, 0, Some(0));
     ensure_sse_events(
         buf,
