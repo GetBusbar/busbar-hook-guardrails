@@ -840,6 +840,46 @@ fn a2a_tap_counts_finding_when_non_text_last_chunk_closes_artifact() {
 }
 
 #[test]
+fn unfinished_sse_counts_only_new_media_even_within_one_event() {
+    let cases: [(&dyn Adapter, &str, &str); 3] = [
+        (
+            &mcp::ADAPTER,
+            "/mcp",
+            r#"data: {"jsonrpc":"2.0","result":{"content":[{"type":"image","data":"AAAA"},{"type":"text","text":"later"},{"type":"image","data":"BBBB"}]}}"#,
+        ),
+        (
+            &openai_responses::ADAPTER,
+            "/v1/responses",
+            r#"data: {"type":"response.image_generation_call.partial_image","partial_image_b64":"AAAA","partial_image_index":0}"#,
+        ),
+        (
+            &openai_responses::ADAPTER,
+            "/v1/responses",
+            r#"data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"AAAA"},{"type":"image_generation_call","result":"BBBB"}]}}"#,
+        ),
+    ];
+    for (adapter, path, event) in cases {
+        let body = format!("{event}\n\n");
+        let mut cx = common::cx(Direction::Output, path, SSE);
+        let total = 1 + u32::from(event.contains("BBBB"));
+        let start = event.find("AAAA").expect("image");
+        for cut in start + 1..=start + 6 {
+            cx.prefix_len = 0;
+            cx.is_final = false;
+            let first = common::parse(adapter, &body.as_bytes()[..cut], &cx);
+            assert_eq!(first.opaque_parts, 1, "{event} at {cut}");
+            cx.prefix_len = cut;
+            cx.is_final = true;
+            let next = common::parse(adapter, body.as_bytes(), &cx);
+            assert_eq!(next.opaque_parts, total - 1, "{event} at {cut}");
+            if path == "/mcp" {
+                assert_eq!(find(&next, "later").kind, SpanKind::ToolResult);
+            }
+        }
+    }
+}
+
+#[test]
 fn openai_chat_schema_blocks_explicit_empty_reply_and_allows_multipart_json() {
     let settings = br#"{
         "rules": {"content.json-schema": {"mode": "enforce"}},

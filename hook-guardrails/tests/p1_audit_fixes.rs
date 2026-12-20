@@ -228,7 +228,7 @@ fn chat_prediction_content_is_screened_at_send_gate() {
 fn both_unscreened_reason_lists_document_budget_exhaustion() {
     let guide = include_str!("../../docs/GUARDRAILS.md");
     for marker in [
-        "guardrail_unscreened_total{reason}",
+        "guardrail_unscreened_total{reason,direction}",
         "`unscreened` reasons the plugin emits",
     ] {
         let list = guide
@@ -237,6 +237,43 @@ fn both_unscreened_reason_lists_document_budget_exhaustion() {
             .expect(marker);
         assert!(list.contains("`budget_exhausted`"), "{list}");
     }
+}
+
+#[test]
+fn guide_matches_plugin_counters_and_gate_short_tail_behavior() {
+    let guide = include_str!("../../docs/GUARDRAILS.md");
+    let section = guide
+        .split_once("**Metrics.**")
+        .expect("metrics")
+        .1
+        .split_once("**Console prerequisite")
+        .expect("end of metrics")
+        .0;
+    assert!(section.contains("{guardrail,direction}"));
+    for counter in [
+        "detected",
+        "blocked",
+        "logged",
+        "alerted",
+        "would_block",
+        "would_alert",
+    ] {
+        assert!(section.contains(&format!("guardrail_{counter}_total")));
+    }
+    for retired in ["masked", "stripped", "would_mask", "would_strip"] {
+        assert!(!section.contains(&format!("guardrail_{retired}_total")));
+    }
+    let o7 = guide
+        .lines()
+        .find(|l| l.starts_with("- **O7.**"))
+        .expect("O7");
+    assert!(o7.contains("guardrail_unscreened_total{reason,direction}"));
+    let cause = guide
+        .lines()
+        .find(|l| l.starts_with("   - ") && l.contains("`short_tail`"))
+        .expect("short tail");
+    assert!(cause.contains("Fail(Malformed)"));
+    assert!(!cause.contains("enforcing variant") && !cause.contains("split_finding: block"));
 }
 
 #[test]
@@ -1492,7 +1529,18 @@ fn responses_schema_checks_explicit_empty_snapshots_without_deltas() {
     let item_done = format!(r#"{{"type":"response.output_item.done","item":{item}}}"#);
     let completed = format!(r#"{{"type":"response.completed","response":{response}}}"#);
     let valid = completed.replace(r#""text":"""#, r#""text":"{}""#);
-    for event in [done, part, &item_done, &completed] {
+    let empty_array = r#"{"content":[ ],"role":"assistant","type":"message"}"#;
+    let array_done = format!(r#"{{"type":"response.output_item.done","item":{empty_array}}}"#);
+    let array_response = format!(r#"{{"output":[{empty_array}]}}"#);
+    let array_completed = format!(r#"{{"type":"response.completed","response":{array_response}}}"#);
+    for event in [
+        done,
+        part,
+        &item_done,
+        &completed,
+        &array_done,
+        &array_completed,
+    ] {
         let body = format!("data: {event}\n\n");
         assert!(
             matches!(
@@ -1511,7 +1559,104 @@ fn responses_schema_checks_explicit_empty_snapshots_without_deltas() {
         screen(&response, JSON),
         Decision::Reject(RejectReason::Blocked(_))
     ));
-    assert_eq!(screen(r#"{"output":[]}"#, JSON), Decision::Abstain);
+    assert!(matches!(
+        screen(&array_response, JSON),
+        Decision::Reject(RejectReason::Blocked(_))
+    ));
+    let added = array_done.replace("output_item.done", "output_item.added");
+    assert_eq!(
+        screen(&format!("data: {added}\n\n"), SSE),
+        Decision::Abstain
+    );
+    for body in [
+        r#"{"output":[]}"#,
+        r#"{"output":[{"type":"reasoning","content":[]}]}"#,
+        r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"image"}]}]}"#,
+    ] {
+        assert_eq!(screen(body, JSON), Decision::Abstain, "{body}");
+    }
+}
+
+#[test]
+fn schema_checks_explicit_empty_assistant_text_across_adapters() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {"content.json-schema": {"default": {"type": "object"}}}
+        }"#,
+    )
+    .expect("open");
+    let gemini = r#"{"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}]}"#;
+    let sse = format!("data: {gemini}\n\n");
+    let array = format!("[{gemini}]");
+    let invoke = common::es_chunk(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#,
+    );
+    let prefill = common::es_chunk(
+        r#"{"type":"message_start","message":{"content":[{"type":"text","text":""}]}}"#,
+    );
+    for (wire, ct, body) in [
+        ("gemini", JSON, gemini.as_bytes()),
+        ("gemini", SSE, sse.as_bytes()),
+        ("gemini", JSON, array.as_bytes()),
+        ("cohere", JSON, br#"{"text":""}"#.as_slice()),
+        (
+            "cohere",
+            JSON,
+            br#"{"message":{"content":[{"type":"text","text":""}]}}"#,
+        ),
+        (
+            "bedrock_converse",
+            JSON,
+            br#"{"output":{"message":{"role":"assistant","content":[{"text":""}]}}}"#,
+        ),
+        ("bedrock_invoke", common::ES, invoke.as_slice()),
+        ("bedrock_invoke", common::ES, prefill.as_slice()),
+    ] {
+        let v = g.screen(
+            &ro(body, Direction::Output, Role::Gate, wire, ct),
+            &mut Scratch::default(),
+        );
+        assert!(
+            matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "content.json-schema"),
+            "{wire} {ct} {v:?}"
+        );
+    }
+}
+
+#[test]
+fn gemini_schema_joins_decoded_text_in_order_per_candidate() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {"content.json-schema": {"default": {"type": "object", "required": ["ok"]}}}
+        }"#,
+    )
+    .expect("open");
+    let first = r#"{"candidates":[{"index":7,"content":{"parts":[{"text":"{"}]}}]}"#;
+    let middle = r#"{"candidates":[{"index":3,"content":{"parts":[{"text":"{\"ok\":1}"}]}},{"index":7,"content":{"parts":[{"inlineData":{"mimeType":"text/plain","data":"Im9rIjo="}}]}}]}"#;
+    let last = r#"{"candidates":[{"index":7,"content":{"parts":[{"text":"true}"}]},"finishReason":"STOP"}]}"#;
+    for (ct, body) in [
+        (JSON, format!("[{first},{middle},{last}]")),
+        (
+            SSE,
+            format!("data: {first}\n\ndata: {middle}\n\ndata: {last}\n\n"),
+        ),
+    ] {
+        let screen = |s: &str| {
+            g.screen(
+                &ro(s.as_bytes(), Direction::Output, Role::Gate, "gemini", ct),
+                &mut Scratch::default(),
+            )
+            .decision
+        };
+        assert_eq!(screen(&body), Decision::Abstain, "{body}");
+        let invalid = body.replace("Im9rIjo=", &common::b64(r#""other":"#));
+        assert!(matches!(
+            screen(&invalid),
+            Decision::Reject(RejectReason::Blocked(_))
+        ));
+    }
 }
 
 #[test]
@@ -1573,19 +1718,36 @@ fn tool_policies_ignore_mcp_result_data_but_check_custom_calls() {
     )
     .expect("open");
     let result = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[],"structuredContent":{"custom":{"name":"inventory"},"nested":{"tool_calls":[{"custom":{"name":"inventory"}}]}}}}"#;
+    let notification = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":{"function":{"name":"inventory","arguments":"{}"}}}}"#;
     let definitions = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"weather","inputSchema":{"type":"object","examples":[{"function":{"name":"inventory","arguments":"{}"}}]}}]}}"#;
     let diagnostic = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params","data":{"function":{"name":"inventory","arguments":"{}"}}}}"#;
     let call = br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"type":"custom","custom":{"name":"inventory","input":"{}"}}]}}]}"#;
     let function = br#"{"error":null,"choices":[{"message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"inventory","arguments":"{}"}}]}}]}"#;
-    for (wire, body, expected) in [
-        ("mcp", result.as_slice(), 0),
-        ("mcp", definitions.as_slice(), 0),
-        ("mcp", diagnostic.as_slice(), 0),
-        ("openai_chat", call.as_slice(), 1),
-        ("openai_chat", function.as_slice(), 1),
+    let result_frame = common::es_frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"toolResult":[{"json":{"function":{"name":"inventory","arguments":"{}"}}}]}}"#,
+    );
+    let mut with_call = result_frame.clone();
+    with_call.extend(common::es_frame(
+        "contentBlockStart",
+        r#"{"contentBlockIndex":1,"start":{"toolUse":{"name":"inventory","toolUseId":"1"}}}"#,
+    ));
+    with_call.extend(common::es_frame(
+        "contentBlockStop",
+        r#"{"contentBlockIndex":1}"#,
+    ));
+    for (wire, ct, body, expected) in [
+        ("mcp", JSON, result.as_slice(), 0),
+        ("mcp", JSON, definitions.as_slice(), 0),
+        ("mcp", JSON, diagnostic.as_slice(), 0),
+        ("mcp", JSON, notification.as_slice(), 0),
+        ("openai_chat", JSON, call.as_slice(), 1),
+        ("openai_chat", JSON, function.as_slice(), 1),
+        ("bedrock_converse", common::ES, result_frame.as_slice(), 0),
+        ("bedrock_converse", common::ES, with_call.as_slice(), 1),
     ] {
         let v = g.screen(
-            &ro(body, Direction::Output, Role::Tap, wire, JSON),
+            &ro(body, Direction::Output, Role::Tap, wire, ct),
             &mut Scratch::default(),
         );
         for gid in ["agent.tool-acl", "content.tool-args-schema"] {

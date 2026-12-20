@@ -974,22 +974,33 @@ fn invoke_stream_out_of_order_text_blocks_assemble_in_index_order() {
 }
 
 #[test]
-fn image_payload_is_counted_once_when_only_the_crc_is_pending() {
-    let image = frame(
-        "contentBlockDelta",
-        r#"{"contentBlockIndex":0,"delta":{"image":{"source":{"bytes":"AAAA"}}}}"#,
-    );
-    let both = [image.as_slice(), image.as_slice()].concat();
-    for cut in image.len() - 4..image.len() {
-        let first = parse(&image[..cut], &stream_cx(CONVERSE_STREAM, false));
-        assert!(first.truncated);
-        assert_eq!(first.opaque_parts, 1);
-        let next = Cx {
-            prefix_len: cut,
-            ..stream_cx(CONVERSE_STREAM, true)
-        };
-        assert_eq!(parse(&image, &next).opaque_parts, 0);
-        assert_eq!(parse(&both, &next).opaque_parts, 1);
+fn opaque_deltas_are_counted_once_at_every_payload_and_crc_split() {
+    for (payload, marker) in [
+        (
+            r#"{"contentBlockIndex":0,"delta":{"image":{"source":{"bytes":"AAAA"}}}}"#,
+            r#""image":"#,
+        ),
+        (
+            r#"{"contentBlockDelta":{"delta":{"reasoningContent":{"redactedContent":"AAAA"}}}}"#,
+            r#""redactedContent":"#,
+        ),
+    ] {
+        let media = frame("contentBlockDelta", payload);
+        let both = [media.as_slice(), media.as_slice()].concat();
+        let start = media.len() - 4 - payload.len();
+        let opening = start + payload.find(marker).expect("media field") + marker.len();
+        for cut in start + 1..media.len() {
+            let first = parse(&media[..cut], &stream_cx(CONVERSE_STREAM, false));
+            assert!(first.truncated);
+            let counted = u32::from(cut > opening);
+            assert_eq!(first.opaque_parts, counted, "{marker} at {cut}");
+            let next = Cx {
+                prefix_len: cut,
+                ..stream_cx(CONVERSE_STREAM, true)
+            };
+            assert_eq!(parse(&media, &next).opaque_parts, 1 - counted, "{cut}");
+            assert_eq!(parse(&both, &next).opaque_parts, 2 - counted, "{cut}");
+        }
     }
 }
 
