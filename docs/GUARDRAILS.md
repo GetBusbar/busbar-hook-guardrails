@@ -16,8 +16,8 @@ Audit history:
 Built on **DESIGN.md**, the 1.6.0 hook modifications. The facts this draft relies on:
 - Guardrails are gates at `send` (upstream-bound bytes) and `output` (caller-bound bytes).
 - They see wire bytes plus facts: `S_WIRE_FORMAT`, path, method, `S_CONTENT_TYPE`, `S_DEADLINE_MS`, `S_FINAL`, `S_RESEND`, `S_GRANT`, `S_RELEASE_LEN` and `PRIOR_TAIL`.
-- They answer `abstain`, `rewrite(x′)` or `reject`.
-- **Monitor runs as taps** (a copy after release, never in the path, isolated from gates). **Enforce runs as gates** (inline, fail closed). Gates hold only variants that enforce block, mask or strip.
+- **1.6.0 ships detection and blocking only.** Guardrails can abstain, reject or fail. They never rewrite content, even with a writable grant or whole delivery.
+- **Monitor runs as taps** (a copy after release, never in the path, isolated from gates). **Enforce runs as gates** (inline, fail closed). Gates block enforcing findings, including those from pack or definition defaults of `mask` or `strip`.
 - A unit has one output window, and any `whole` gate makes the unit `whole`. Gates hold back 8 KiB of each 16 KiB window. Taps use a copy-side tap window.
 - Nothing carries state from `send` to `output`, or across units.
 
@@ -46,7 +46,7 @@ Built on **DESIGN.md**, the 1.6.0 hook modifications. The facts this draft relie
 |---|---|---|
 | Calls per send point | One per guardrail, in sequence | 1 |
 | Parsing, copies, audit amendments | Per hook | Once |
-| Overlapping masks | Placeholders trip other detectors | Resolved together, one edit |
+| Overlapping findings | Multiple detectors report the same text | Resolve the strongest enforcing action once |
 | Artifacts | 60 | 1 |
 | One agent per guardrail | Yes | Still yes: a definition plus corpus, plus a module where one is needed |
 
@@ -65,20 +65,17 @@ Console and the website list each guardrail separately.
 - **Taps carry everything else.** Monitor-mode guardrails, plus variants whose action is `log` or `alert`, go into the same scope's **send and output taps** (`ro`, ≤ 1500 ms). Taps see a copy after release and never affect traffic.
 - **A gate exists only while at least one variant enforces, or while the scope needs the logprobs check** (§2: any windowed output gate that enforces on the scope requires a send gate carrying it). Removing the last reason moves the scope to tap-only, which is make-before-break (DESIGN C4).
 - **Moving a variant between tap and gate takes two PUTs.** Promoting: gate first, then tap. Demoting: tap first, then gate. That way the variant is never unscreened in between.
-- **Heavy modules** may be split into an extra gate instance with its own deadline. Overlapping masks across those instances are then resolved sequentially.
+- **Heavy modules** may be split into an extra gate instance with its own deadline.
 - **How the plugin knows its role.** It reads the call point (`POINT_NOTIFY` means tap) and `S_GRANT`, not its settings. Core ignores tap verdicts and fails a gate's `rewrite` under `ro`.
 
-**Grant (gates only).**
-- **Send gate:** `prompt: rw` when any guardrail in it enforces `mask` or `strip`, **or enforces `block` on a maskable guardrail** (PII, secrets, URL, keywords, custom regex). Those blocks need `rw` because a block in history is downgraded to a mask (§2). Blocks on guardrails that can't mask (`agent.tool-acl`, `content.size`, `content.params-limit`) don't need `rw`.
-- **Output gate:** `prompt: rw` only for `mask` or `strip`. A block needs no rewrite, and `rw` would strip `content-length` and `etag` (DESIGN E7).
-- Otherwise `prompt: ro`.
+**Gate grants.** Both send and output gates can run with `prompt: ro`. Neither blocking nor logging history requires a rewrite (§2).
 
 **Mode switches.**
 - Switching a scope between monitor and enforce changes the hook kind (tap ↔ gate), and a grant change is also immutable. Both are **make-before-break** (DESIGN C4).
-- **Moving a variant between monitor and enforce** means moving it between the scope's tap and its gate. If both instances exist and the gate's grant doesn't change, that's one settings PUT on each. Creating or removing an instance, or changing a gate's grant (for example enabling mask on an `ro` gate), is make-before-break (DESIGN C4).
+- **Moving a variant between monitor and enforce** means moving it between the scope's tap and its gate. If both instances exist and the gate's grant doesn't change, that's one settings PUT on each. Creating or removing an instance, or changing a gate's grant, is make-before-break (DESIGN C4).
 
 **Everything an enforce gate can refuse.** Taps never refuse; in the same conditions they drop their copy and count it.
-1. A guardrail verdict (`block`; or `mask` on signed content when `signed_finding: block`, §2).
+1. A guardrail block, including a block on a signed span (§2).
 2. Content in a format with no adapter (§2), and opaque parts when `opaque: reject` (§2).
 3. **Every core reason in DESIGN §2.6's table.** For a gate, each of these fails closed:
    - `encoded` (including caller-compressed request bodies, D12) and `partial`;
@@ -93,7 +90,7 @@ Console and the website list each guardrail separately.
    - a malformed or truncated body in an adapted format;
    - compressed gRPC frames;
    - a request for logprobs while a windowed output gate enforces on the scope (§2);
-   - under `split_finding: block`, a `short_tail` on an enforcing variant (the value couldn't be seen whole) (§2).
+   - a `short_tail` when the stream cannot be resynchronized from `PRIOR_TAIL`. Every gate returns `Fail(Malformed)` regardless of the variant or `split_finding` setting (§5).
 5. **Tier B**:
    - vendor errors, timeouts and authentication failures;
    - per-connector FETCH concurrency failing fast;
@@ -200,7 +197,7 @@ wire bytes ─► format adapter ─► spans (kind, position, raw text, read-on
 **Response-side kinds for MCP and A2A** are recognised by **result shape**, because JSON-RPC responses carry no method and the gate has no request to correlate with:
 - `result.tools[]`, `resources/list` and `prompts/list` descriptions are `tool_description`;
 - a `result.tools[]` array of `{name, description, inputSchema}` is `tool_description`;
-- `result.content[]` and **`result.structuredContent`** are `tool_result`. A value masked in `content[]` is also masked in `structuredContent`; if it can't be, the gate refuses.
+- `result.content[]` and **`result.structuredContent`** are `tool_result`. The gate screens both representations. An enforcing match in either can block the result.
 - `resources/read` `result.contents[]` (text; base64 blobs follow the base64 rules) and `prompts/get` `result.messages[]` are `tool_result`.
 - **Client→server MCP messages at send:** elicitation answers, sampling results, and `inputResponses` on retried calls are `user` spans.
 - **Relayed `inputRequests` (MRTR).** The MCP plane relays an upstream `InputRequiredResult` to the caller with `inputRequests` verbatim (`plane-tools/src/ask.rs:1259-1268`). Their text fields are `agent_message` spans at output: `result.inputRequests[*].params`, the elicitation `message`, and the sampling `messages` and `systemPrompt`.
@@ -213,33 +210,26 @@ wire bytes ─► format adapter ─► spans (kind, position, raw text, read-on
 
 **Raw and normalised views.** Matching runs on the normalised view, so zero-width and fullwidth evasions fail. `injection.hidden-text` reads the raw view.
 
-**Which spans each action applies to.**
+**Enforcement in 1.6.0**
 
-| Action | Spans |
+The settings parser rejects operator actions of `mask` or `strip`, including per-kind overrides. Gates treat those defaults in definitions and packs as `block`. Taps report what would have happened and never change traffic.
+
+| Span | Gate behavior for an enforcing finding |
 |---|---|
-| `mask`, `strip` | **Every span, every time, except signed spans.** Re-sent history is masked again, because the client keeps the originals. The test kit checks this: mask on turn 1, resend turn 1 as history, assert it's masked. |
-| `block` | **New spans only.** A block finding in **history** is **masked** instead. Otherwise a secret that entered the history (say an agent read `.env`) would refuse every later request forever. The test kit covers this. |
-| Counting, and choosing spans for Tier B | **New spans** (`count`, default `new`) |
+| New request text or model output | Block the call. A streamed response may already have released a prefix. |
+| Request history with `block_scope: new` (default) | Leave the content unchanged and record `detected` and `logged` (G5). Signed history also records `unscreened{reason="signed"}`. |
+| Request history with `block_scope: all` | Block the call, including findings in signed history. |
 
-**Signed spans are never edited.** Editing them invalidates the signature, and the caller's next turn is then rejected upstream.
-- The setting **`signed_finding: log | block`** decides what happens to a finding in a **new** signed span. The default is **`log`**, and packs keep it at `log`.
-  - With `block`, a mask- or strip-level finding in new signed output **blocks**, and a prefix may already have been released.
-  - With `log`, it is only counted.
-- In history, findings in signed spans are always only logged.
-- **Stated gap:** PII in signed spans (thinking, and Gemini parts or tool calls that carry signatures) isn't masked.
-- Fixtures cover Anthropic, Gemini (text and `functionCall` parts) and OpenAI.
+**Signed spans.** The gate applies `block_scope` first. The default `signed_finding: log` preserves an applicable block. With `signed_finding: block`, the gate reports a signed-span rejection and counts `unscreened{reason="signed"}`. Neither setting promotes a log-only rule to a block or overrides the history exemption.
 
 **Duplicated-text fields: logprobs and citations.**
 - **Logprobs.** OpenAI chat `logprobs`/`top_logprobs`, Gemini `responseLogprobs` → `logprobsResult`, and Cohere `logprobs` repeat the output text **token by token**, as token strings plus `bytes` integer arrays (busbar-plane-llm `dialects/openai_chat.toml:43-44`, `gemini.toml:18-19,101`, `cohere.toml:23,78`).
   - Masking them would be a structural edit, which DESIGN §5 forbids.
   - **Rule:** when any **windowed** output gate on the scope (Tier A or Tier B) enforces **any** action (`block`, `mask` or `strip`), the **send gate refuses requests that ask for logprobs**. Logprobs shrink the visible text per window to a few characters, so a block could never see a secret whole. A `whole` output gate that enforces only `block` is exempt, because it sees the whole answer. It uses the same mechanism as `content.params-limit`, and Console previews it. The logprobs field list is **generated from every dialect row with `prim = "logprobs"`**, including OpenAI Responses `top_logprobs` and logprobs requested through `include` (`openai_responses.toml:28`). Each line of a batch JSONL upload is checked.
   - Without such a guardrail, logprobs pass, and an output tap counts findings in the token strings.
-- **Citations and annotations.** Anthropic citation `cited_text`, Responses `annotations` text, and Gemini grounding snippets are plain text strings. Adapters treat them as `assistant` spans and mask them like any other text.
+- **Citations and annotations.** Anthropic citation `cited_text`, Responses `annotations` text, and Gemini grounding snippets are plain text strings. Adapters screen them as `assistant` spans and exclude citation metadata from whole-reply JSON validation.
 
-**Gap: "new" is decided by the client.**
-- History is supplied by the caller. A payload placed in a fabricated earlier turn is never blocked (it's downgraded to a mask) and never counted.
-- For guardrails that can't mask, this is a **bypass**: injection, keywords and agent heuristics on request history. It's stated per guardrail in §5 and in the packs.
-- Operators who accept refusals on history can set `block_scope: all`. (`count: all` is not implemented yet: the settings parser refuses it at open, see §6.)
+**Client-supplied history.** A caller can put content in an earlier turn to avoid a span-based block under the default scope. The gate still records the finding. Set `block_scope: all` to enforce on history too. Normal monitor counting covers new spans only. The settings parser rejects `count: all` (§6).
 
 **"New" per adapter family:**
 
@@ -256,7 +246,7 @@ wire bytes ─► format adapter ─► spans (kind, position, raw text, read-on
 - embeddings;
 - batch JSONL;
 - multipart text parts (`multipart/form-data`, for Files API uploads);
-- **base64 `text/*` parts**, which are **decoded and screened**. Examples are Anthropic `document` `text/plain` and OpenAI file inputs whose media type is text. Masking re-encodes them.
+- **base64 `text/*` parts**, which are **decoded and screened**. Examples are Anthropic `document` `text/plain` and OpenAI file inputs whose media type is text.
 
 Other opaque parts, such as images, audio, PDFs and binary files, follow **`opaque: pass | reject`**:
 - The default is **`pass`**: the part is counted as `binary`.
@@ -267,16 +257,16 @@ Content in a format **with no adapter** is rejected when the plugin runs **as a 
 
 **Window edges (gates): hold back the tail** (DESIGN v11 §2.2).
 - Gates use **16 KiB windows with an 8 KiB holdback** (`output_holdback_bytes`). Core keeps the last 8 KiB of x′ unreleased, and those bytes lead the next window.
-- A value whose wire bytes straddle a window boundary is **seen whole and maskable** if it fits in the holdback. In streamed SSE that is about **40–120 text characters** (§5), which covers PANs, IBANs, emails and JWT headers. Longer keys (OpenAI `sk-proj` about 164 characters, Anthropic about 108, GitHub fine-grained 93) can exceed it when streamed.
-- Longer values (long JWTs, PEM bodies, long URLs) can still split. They are detected through `PRIOR_TAIL` but not masked. `secrets.private-key`'s header variant blocks them instead.
+- A value whose wire bytes straddle a window boundary is **visible for blocking before release** if it fits in the holdback. In streamed SSE that is about **40–120 text characters** (§5), which covers PANs, IBANs, emails and JWT headers. Longer keys (OpenAI `sk-proj` about 164 characters, Anthropic about 108, GitHub fine-grained 93) can exceed it when streamed.
+- Longer values (long JWTs, PEM bodies, long URLs) can still split. The gate can detect them through `PRIOR_TAIL` after a prefix has been released. The private-key header variant can block at the opening line.
 - This is a fixed byte holdback. WSO2 instead holds the assembled text until a placeholder can't be completing, which a stateless gate can't do.
 - **Acting and counting rule** (the same in DESIGN §2.2 and §5).
-  - **Act on every complete finding in the content, the holdback included.** `S_RELEASE_LEN` never limits block, mask or strip.
+  - **Act on every complete finding in the content, the holdback included.** `S_RELEASE_LEN` does not limit blocking.
   - The **only** deferral: a gate defers a match that **reaches the end of the content** in a non-final window only when it **starts in the held-back tail** (at or after `S_RELEASE_LEN`), because only there may it be truncated. A match that starts earlier is released by this call, so it is acted on now. A deferred match isn't acted on yet, and the holdback carries it whole into the next window.
-  - **A finding is counted when it is acted on.** A masked value can't be found again, so each value is counted once.
+  - **A finding is counted when it is acted on.**
   - **Remaining case.** A **later** gate on the same unit grows the tail by more than (8 KiB − value length), which moves an unfinished match into the released part. Console orders `busbar-guardrails` gates **last** in their unit's chain, so no later gate can move the boundary. A guardrails gate placed earlier by an operator is flagged as a warning.
-  - A value longer than the holdback that splits and can't be fully masked is counted as `guardrail_unscreened_total{reason="split_unmasked"}`. With `split_finding: block` (optional), the gate blocks instead. **It also blocks on `short_tail` for enforcing variants**, which is when the tail is too short to see a value whole. So a long secret written through a streamed tool call fails closed instead of going out uncounted.
-  - `signed_finding` governs signed spans, and wins over `split_finding` there.
+  - If an enforcing match straddles released bytes, the gate records `split_unmasked` and blocks. With `split_finding: block`, the rejection specifically identifies the split. A signed rejection takes precedence when `signed_finding: block` applies.
+
 - The test kit covers values split across 2 and 3 windows, and a later gate that grows the tail.
 
 **Taps (monitor).**
@@ -331,7 +321,7 @@ corpus: corpus/pii.payment-card/
 - Structural rules are added where they exist. For example, Aadhaar's first digit is 2–9, and NHS numbers are 10 digits starting 3–9.
 - PAN qualifies **without context** only when Luhn, a known network prefix and a valid length all agree.
 
-**Per-kind actions.** Any key level can also set **`action_by_kind`**, a map from span kind to action. For example:
+**Per-kind actions.** Any key level can also set **`action_by_kind`**, a map from span kind to action. This example shows pack defaults that all enforce as blocks in 1.6.0.
 
 ```yaml
 secrets.gitleaks: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask } }
@@ -396,7 +386,13 @@ Every validator has parameters and official test vectors.
 
 **Format-only and context-weighted variants.** These **default to `log`**: MBI, NINO, IN PAN, SWIFT/BIC, passport numbers outside MRZ, CVV, expiry, DOB, email, phone, IP, SSN and ITIN. **DOB always requires a context word**, packs included. Phone numbers in national format need a **`default_region`** setting (default none, so only E.164 numbers are found). **CVV always requires a context word**, including in packs.
 
-**Phone detection.** Busbar has its own patterns for finding numbers in text; the Rust libphonenumber port has no number matcher. libphonenumber metadata (Apache-2.0) is used only to validate a candidate number.
+**Phone detection.** Busbar uses its own matcher with compact embedded numbering rules in
+`modules/pii_phone.rs` (no libphonenumber dependency). E.164 (`+`-prefixed) candidates are validated against
+assigned country calling codes and an 8–15 digit total length, plus embedded region rules (significant-number
+length, leading digits, and region-specific checks) for 14 regions (`US`, `CA`, `GB`, `DE`, `FR`, `ES`, `IT`,
+`NL`, `IN`, `AU`, `SG`, `JP`, `BR`, `MX`). National-format numbers (without `+`) are matched only for regions
+listed in `default_region` using those embedded trunk-prefix, length, and leading-digit rules, and require a
+nearby context word when written without separators.
 
 ## 4. Catalogue (Tier A)
 
@@ -459,7 +455,7 @@ Columns:
 | injection.hidden-text | send, output | M | **Strips** U+202A–202E and the tag block, except valid emoji tag sequences. **Logs** isolates, directional-mark runs, zero-width runs and variation-selector runs; a single ZWJ and homoglyphs are not reported. |
 | injection.encoded-payload | send | M | log |
 | injection.tool-result | send (tool_result) / output (tool_result) / output (agent_message) | M | log |
-| injection.tool-description | — / output (tool_description) / — | M | **Heuristics:** log, windowed. **Pinning:** compares a host-digest SHA-256 of each canonical tool definition JSON (`name`, `description`, `inputSchema`, etc.) keyed by tool name with **operator-configured** hashes. Pinning **requires enforce and `whole`** on that MCP scope (§5). |
+| injection.tool-description | — / output (tool_description) / — | M | **Heuristics:** log, windowed. **Pinning:** compares a host-digest SHA-256 of each canonical tool definition JSON (`name`, `description`, `inputSchema`, etc.) keyed by tool name with **operator-configured** hashes. Pinning **requires a complete unit (`whole`)** (on monitor taps it runs only when a single final window with empty `PRIOR_TAIL` delivers the complete unit; otherwise skipped and counted as `needs_whole`; §5). |
 | leak.canary | output | L | block. The operator puts canary tokens (secret references) in their system prompt. |
 | exfil.markdown | output (assistant) | M | log |
 | agent.tool-acl | output (tool_call) / send (tool_args) / — | L | block. Checked when a tool is called. `tools/list` isn't filtered, because that would be a structural edit. |
@@ -467,15 +463,15 @@ Columns:
 | agent.shell, agent.sql, agent.path | output (tool_call) / send (tool_args) / — | M | log |
 
 **Bypass through client-supplied history (§2).**
-- Content in a fabricated earlier turn is never blocked or counted on these guardrails, except `leak.canary` and `agent.*` at output, which see model output only.
+- With the default scope, gates log enforcing span findings in earlier turns. This exemption applies only to request history.
 - Operators can set `block_scope: all` to close this.
 
 ### 4.4 Structure, content and URLs (`content.*`, `url.*`)
 
 | ID | Dir | Kind | Default |
 |---|---|---|---|
-| content.json-schema | output. The operator's schema is keyed by instance or path. **Requires enforce and `whole`.** | M | block |
-| content.tool-args-schema | output (LLM tool_call) / send (MCP). The operator supplies a schema per tool. At output it **requires enforce and `whole`**. At send it runs in any mode. | M | block |
+| content.json-schema | output. The operator's schema is keyed by instance or path. **Requires a complete unit (`whole`)** (runs on monitor taps only when a single final window with empty `PRIOR_TAIL` delivers the complete unit; otherwise skipped and counted as `needs_whole`; §5). | M | block |
+| content.tool-args-schema | output (LLM tool_call) / send (MCP). The operator supplies a schema per tool. At output it **requires a complete unit (`whole`)** (runs on monitor taps only when a single final window with empty `PRIOR_TAIL` delivers the complete unit; otherwise skipped and counted as `needs_whole`; §5). At send it runs in any mode. | M | block |
 | content.custom-regex | send, output | D | (operator) |
 | content.keywords | send, output. Operator lists, plus an optional toxicity starter list. It must be under a permissive licence (CC0 or CC-BY, attributed in NOTICE); CC-BY-SA and NC licences are excluded. | L | (operator) |
 | content.script | send, output | M | log |
@@ -493,7 +489,7 @@ Columns:
 **Overlap.**
 - `PRIOR_TAIL` holds the last `output_overlap_bytes` of wire bytes released in the unit, across windows and forced cuts (DESIGN v8). Guardrails set this to 16384.
 - Wire bytes include framing, so how much **decoded text** 16 KiB carries depends heavily on the format.
-- **The SDK computes that coverage on every call.** If it's shorter than needed **and a keyword or prefilter hit reaches back into the tail**, the guardrail counts `unscreened{reason="short_tail"}` for that window.
+- If the adapter cannot locate the start of the continued event or array element in `PRIOR_TAIL`, the plugin counts `short_tail`. Every gate fails closed with `Fail(Malformed)`. A tap skips the leading fragment and continues screening.
 
 **Typical coverage, which is conditional and not guaranteed.** These are estimates; W0e replaces them with figures measured from recorded fixtures.
 
@@ -509,28 +505,28 @@ Columns:
 
 **Scanning cost.** Overlap is rescanned on every window. At default settings, rescanning ranges from about **4× to 16×** the released bytes at 60 tokens per second or more. With 250 ms cuts the scanned rate is about 100 KB/s **per active stream**, whatever the token rate, so slow streams reach more than 40×. Size per active stream (W0f). With a 16 KiB `PRIOR_TAIL` and an 8 KiB holdback, a 1.6 KB time-cut window (Anthropic at about 60 tokens per second) rescans about 25.6 KB. The W0f throughput target includes this.
 
-**Window edges.** See §2. Gates hold back 8 KiB, so a split value of about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas) is masked whole. Taps see split values whole through `PRIOR_TAIL` and count them once.
+**Window edges.** See §2. Gates hold back 8 KiB, so a split value of about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas) is detected and blocked before release. In 1.6.0, operator `mask` and `strip` actions are refused at open, enforcing `mask`/`strip` defaults are converted to `block`, and no rewritten content is ever emitted. An enforcing match that straddles already-released bytes counts `split_unmasked` and blocks. With `split_finding: block`, the rejection identifies the split. Taps see split values whole through `PRIOR_TAIL` and count them once.
 
 **Guarantees per guardrail.** `whole` is always bounded: up to `max_content_bytes` (8 MiB at output), and only between the forced cuts caused by follow exchanges and upgrade commits.
 
 | Guardrail(s) | Monitor (tap) | Enforce gate, windowed | Enforce gate, `whole` |
 |---|---|---|---|
-| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Mask/strip:** values up to the 8 KiB holdback (about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas)) are masked whole. Longer split values are detected but not masked. **Block:** ends the stream, though a prefix may already be released. | Full, up to `max_content_bytes` and between forced cuts |
+| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Block only (1.6.0):** operator `mask` and `strip` actions are refused and enforcing `mask`/`strip` defaults become `block` (no content is rewritten). Values within the 8 KiB holdback (about 25–120 streamed characters; 25–50 on Gemini, Bedrock and tool-argument deltas) are stopped before release; longer split values end the stream though a prefix may already be released. Both policies count `split_unmasked` and `split_finding: block` gives a split-specific rejection. | Full blocking (no live rewriting in 1.6.0), up to `max_content_bytes` and between forced cuts |
 | secrets.private-key | Counted | The header variant blocks at output at the `BEGIN` line (its default); part of the key may already be released. If an operator sets the header variant to `log`, a streamed full key is detected but not stopped. | Full |
 | agent.\* | Counted, for arguments within the tail coverage | Arguments within the holdback: about 25 characters for OpenAI tool deltas (escaped twice), more on other formats. Longer ones need `whole`. | Full |
 | content.script, content.code | Counted, approximate | Per window, approximate | Full |
-| content.json-schema, content.tool-args-schema (output), injection.tool-description pinning | Inactive | Not run (`needs_whole`); best effort on a single-window JSON at `S_FINAL` | Full |
+| content.json-schema, content.tool-args-schema (output), injection.tool-description pinning | Runs when a single final window with empty `PRIOR_TAIL` delivers the complete unit; otherwise skipped and counted as `needs_whole` | Fails closed (`needs_whole`) on partial or continued windows; validates on a single final window with empty `PRIOR_TAIL` | Full |
 | content.refusal | The first 400 characters of the assistant text (streamed: the start of the response) | Same | Full |
 | Tier B at output | Not offered: no bounded cost per tap window, and a 1500 ms cap against sequential vendor calls | Not offered | Enforce only |
 
 **Stated gaps:**
 - Base64 `text/*` documents **are** decoded and screened (§2). **Opaque** parts (images, audio, PDFs, binary files) aren't screened; `opaque` decides whether they pass (default) or are refused.
-- Signed reasoning is not masked (§2).
+- Signed reasoning is subject to the same blocking scope as other text (§2).
 
 **Rules that follow:**
 - `whole` applies to the **unit**: any `whole` gate makes the unit `whole`. So enabling a guardrail that needs `whole` stops streaming for every unit in that scope. Console states this before the change is applied.
 - Attach those guardrails at a narrower scope, for example one MCP server or one pool.
-- Guardrails that need `whole` **can't run in monitor**. On a monitor instance, Console shows them as **inactive** and offers to enable them in enforce mode at a narrow scope.
+- On monitor taps, guardrails that need `whole` run only when a single final window with an empty `PRIOR_TAIL` delivers the complete unit; ineligible (incomplete or continued) windows are skipped and counted as `needs_whole`. For guaranteed coverage on streamed responses, enable them in enforce mode with `whole` at a narrow scope.
 - The test kit:
   - asserts "no released value" only under `whole`;
   - covers values split across 2 and 3 windows;
@@ -565,14 +561,14 @@ custom: [ ...at most 20... ]   # not implemented yet
   - A rotated value takes effect when the hook is reopened.
 
 **Metrics.**
-- Ten counters, each labelled `{guardrail}`:
-  - `guardrail_detected_total` (every finding counted, whatever its action);
-  - `guardrail_masked_total`, `guardrail_blocked_total`, `guardrail_stripped_total`;
-  - `guardrail_would_block_total`, `guardrail_would_mask_total`, `guardrail_would_strip_total`, `guardrail_would_alert_total`;
-  - `guardrail_logged_total`, `guardrail_alerted_total`.
-- Each counter has at most about **73** label sets: 45 built-in, 8 curated secrets families, and at most 20 custom. Guardrail ids are at most 64 bytes.
-- Plus `guardrail_unscreened_total{reason}`, where `reason` is `binary`, `unknown_format`, `deadline`, `module_error`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` (a finding in a signed span left unedited; it carries the guardrail) or `degraded` (a window that started mid-document, scanned as raw text). Variants whose action is `log` count in `guardrail_logged_total` whatever their mode, so there is no `would_log`.
-- That's about **730 series per instance** (10 × 73), plus the unscreened series. DESIGN C5a sizes Console ingest from this figure.
+- The plugin exports six counters with labels `{guardrail,direction}`. The direction is `send` or `output`.
+  - `guardrail_detected_total` counts findings across all actions.
+  - `guardrail_blocked_total` includes blocks, masks and strips.
+  - `guardrail_would_block_total` includes would-block, would-mask and would-strip findings.
+  - `guardrail_logged_total` counts logged findings in either mode.
+  - `guardrail_alerted_total` and `guardrail_would_alert_total` count alerts and monitor-mode alerts respectively.
+- `guardrail_unscreened_total{reason,direction}` counts events by reason and direction only. The reasons are `binary`, `unknown_format`, `deadline`, `module_error`, `budget_exhausted`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` and `degraded`.
+- For 73 guardrail ids and two directions, the six guardrail counters have up to 876 series per instance (6 × 73 × 2). The ten unscreened reasons add up to 20 series.
 
 **Console prerequisite (DESIGN C5a, hard).** Labelled series must be kept. Today the Console agent:
 - keeps only `MAX_HOOK_METRICS = 64` entries per hook;
@@ -612,7 +608,7 @@ Frames are already split at 256 samples / 56 KiB (`state.rs:503-545`), so frame 
 
 **Timeouts.** Tier B gates above 2 s must declare `D_CEILING` ≥ timeout ÷ 20, or the bind check refuses them.
 
-**Block at `send`.** It checks new spans only. The history-to-mask downgrade doesn't apply, because a block-only connector has an `ro` grant.
+**Block at `send`.** It checks new spans only. A block requires only an `ro` grant.
 
 **At `output`.**
 - Tier B runs **only in enforce mode with `whole`**: each unit is one gate call, chunked within the cap. Content beyond the cap refuses. Examples: Azure Content Safety holds about 80k characters (8 × 10k); Web Risk checks one URL per lookup. Console previews this.
@@ -628,15 +624,17 @@ Frames are already split at 256 samples / 56 KiB (`state.rs:503-545`), so frame 
 
 Packs are versioned data in the plugin. Console selects **one pack per scope**; the pack spans that scope's tap and gate instances. To combine packs, use further scopes or operator keys; combine packs by attaching more instances, or by adding operator keys. A pack sets the pack layer (§3), and it selects by variant. Coding agents also keeps the four path-dependent Gitleaks rules at `log`.
 
-| Pack | Mode | Actions set | Does not cover |
+**Pack behavior in 1.6.0.** The table describes effective actions. All enforcing `mask` and `strip` defaults block, including on signed output such as Gemini text after a thought part. No pack rewrites content. Whole delivery lets the gate decide before releasing a prefix, within the limits in §5. All packs use the history rules in §2.
+
+| Pack | Mode | Effective actions | Does not cover |
 |---|---|---|---|
-| PCI PAN starter | enforce | pii.payment-card (mask); pii.card-aux/track (mask); pii.card-aux/cvv (mask, context required); pii.bank/iban (mask); secrets.gitleaks (block, **except the four path-dependent rules, which stay `log`**), secrets.private-key (full key: block; header variant: block at output, log at send), secrets.db-uri (block); secrets.jwt-bearer (mask). **Not** secrets.entropy. | **Gemini output after a thought part (signed scope, §2): counted, not masked.** **PII skips tool calls and tool arguments by default, so there is no coverage on MCP send or LLM tool calls.** Cardholder names; PIN blocks; non-text channels; opaque parts (images, PDFs) unless `opaque: reject`. Output masking is guaranteed only under `whole`. A block may already have released a prefix. |
-| HIPAA identifiers starter | enforce (pii.ip: monitor) | pii.us-ssn/ssn and pii.us-ssn/ssn-bare (context required), pii.dob (context required), pii.us-health/mbi, pii.email, pii.phone (mask, `default_region: US`); pii.ip (log) | **Gemini output after a thought part (signed scope): counted, not masked.** **There is no default coverage of tool calls or tool arguments.** Names; geographic subdivisions and ZIP; date elements other than DOB; ages over 89; fax; medical record numbers; health plan numbers other than MBI; account numbers; certificate and licence numbers; vehicle and device IDs; URLs; biometrics; photos; other unique IDs. NPI and DEA are excluded (provider identifiers). Output masking only under `whole`. |
-| EU identifiers starter | enforce | pii.eu (Steuer-ID, NIR, DNI/NIE, CF, BSN; context-required variants as in §3), pii.bank/iban, pii.email, pii.phone (mask, `default_region: [DE, FR, ES, IT, NL]`) | **Gemini output after a thought part: counted, not masked.** **There is no default coverage of tool calls or tool arguments.** Names, addresses, other countries. Output only under `whole`. |
-| India DPDP starter | enforce | pii.in/aadhaar (context required), pii.in/gstin (mask), pii.in/pan (mask, context required); pii.email, pii.phone (mask, `default_region: [IN]`) | **Gemini output after a thought part: counted, not masked.** **There is no default coverage of tool calls or tool arguments.** Names, addresses, IN PAN without context |
-| OWASP LLM Top 10 (2025) | **monitor** (the operator promotes) | **LLM01 (partial, no semantic detection):** injection.*. **LLM02:** pii.*, secrets.* except entropy. **LLM05:** exfil.markdown. **LLM06:** agent.*. **LLM07:** leak.canary. **LLM10:** content.size, content.params-limit. **content.json-schema, content.tool-args-schema (output) and injection.tool-description pinning are inactive until promoted** to enforce with `whole` (§5). | LLM03, LLM04, LLM08, LLM09. Semantic LLM01 needs Tier B. The fabricated-history bypass. |
-| Coding agents | enforce for secrets and SSRF; monitor for the rest | `secrets.gitleaks`, `secrets.db-uri`, `secrets.jwt-bearer` and the **full-key** variant `secrets.private-key/full` with `action: block` and **`action_by_kind: {tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask}`**, plus **`split_finding: block`** on output kinds. The **header variant `secrets.private-key/header` is not overridden**: it keeps block at output and log at send. So a private key in output is **always refused** (every kind, streamed or not): at its `BEGIN` line, with a prefix possibly released. It is never half-masked. An agent that reads `.env` keeps working. Blocks happen only on new `user` spans (caller `system` is history, O12); history is masked; agent.ssrf (block); agent.shell, agent.path, injection.tool-result (log); injection.tool-description heuristics (log). **Not** secrets.entropy. | **A streamed private key in output is refused, not masked. A streamed Gitleaks secret longer than the holdback is blocked (`split_finding: block`).** **Signed spans** (Gemini `functionCall` arguments with `thoughtSignature`, Anthropic thinking): counted, not masked. A blocked user turn still refuses the request until the user changes it. Semantic injection; DNS rebinding; obfuscated shell; long streamed arguments without `whole`; tool-description pinning (needs enforce and `whole`); the fabricated-history bypass |
-| Agent safety | monitor | agent.*, injection.tool-result, injection.tool-description heuristics, injection.hidden-text, url.domains | Secrets and PII (use other packs); semantic injection; DNS rebinding; obfuscated shell; long streamed arguments without `whole`; tool-description pinning; signed spans; URL reputation (needs Tier B) |
+| PCI PAN starter | enforce | Block PANs, track data, contextual CVVs, IBANs, Gitleaks matches (four path-dependent rules log), full private keys, database URIs and JWT/bearer secrets. Private-key headers block at output and log at send. | Cardholder names, PIN blocks, entropy detection, PII in tool calls or arguments, non-text channels and opaque parts unless `opaque: reject`. |
+| HIPAA identifiers starter | enforce (pii.ip monitors) | Block SSNs (bare numbers require context), contextual dates of birth, MBIs, email and US phone numbers. Log IP addresses. | Tool calls and arguments, names, addresses, ZIP codes, dates other than DOB, ages over 89, fax, medical record numbers, other health plan numbers, account and licence numbers, vehicle and device IDs, URLs, biometrics, photos, other unique IDs, NPI and DEA. |
+| EU identifiers starter | enforce | Block supported national identifiers (DE, FR, ES, IT, NL), IBANs, email and phone numbers for the configured regions. Context requirements follow §3. | Tool calls and arguments, names, addresses and national identifiers of other countries. |
+| India DPDP starter | enforce | Block contextual Aadhaar and PAN numbers, GSTINs, email and Indian phone numbers. | Tool calls and arguments, names, addresses and PANs without context. |
+| OWASP LLM Top 10 (2025) | **monitor** (the operator promotes) | **LLM01 (partial, no semantic detection):** injection.*. **LLM02:** pii.*, secrets.* except entropy. **LLM05:** exfil.markdown. **LLM06:** agent.*. **LLM07:** leak.canary. **LLM10:** content.size, content.params-limit. **content.json-schema, content.tool-args-schema (output) and injection.tool-description pinning require a complete unit (`whole`)** (on monitor taps they run only when a single final window with empty `PRIOR_TAIL` delivers the complete unit, and otherwise skip and count `needs_whole`; enable them in enforce mode with `whole` for guaranteed coverage on streamed responses; §5). | LLM03, LLM04, LLM08, LLM09. Semantic LLM01 needs Tier B. The fabricated-history bypass. |
+| Coding agents | enforce for secrets and SSRF, monitor for the rest | Block Gitleaks matches (four path-dependent rules log), database URIs, JWT/bearer secrets, full private keys and SSRF. Per-kind secret defaults also block tool results, arguments and model output. Private-key headers block at output and log at send. Split findings use `split_finding: block`. Log shell, path, tool-result and tool-description heuristics. | Entropy detection, semantic injection, DNS rebinding, obfuscated shell, long streamed arguments without `whole`, tool-description pinning and fabricated history under the default scope. Reading a secret from a file can block the agent's next request. |
+| Agent safety | monitor | agent.*, injection.tool-result, injection.tool-description heuristics, injection.hidden-text, url.domains | Secrets and PII (use other packs); semantic injection; DNS rebinding; obfuscated shell; long streamed arguments without `whole`; tool-description pinning; URL reputation (needs Tier B) |
 
 ## 9. Build plan
 
@@ -648,7 +646,7 @@ Packs are versioned data in the plugin. Console selects **one pack per scope**; 
 | W0b | Validators with official test vectors. Confidence graded by check strength. |
 | W0c | Definition registry: one directory per guardrail. The collision corpus is generated from it. |
 | W0d | Settings JSON Schema. Tests for the settings budget and for secret-reference size. |
-| W0e | Test kit: resend-masking; block-in-history; signed reasoning; injected module panic; split values across 2 and 3 windows; `logprobs` and CJK fixtures; streaming vs `whole`; nested escapes; structural invariance; evasions. |
+| W0e | Test kit: history logging and opt-in blocking, signed reasoning, injected module panic; split values across 2 and 3 windows; `logprobs` and CJK fixtures; streaming vs `whole`; nested escapes; structural invariance; evasions. |
 | W0f | Benign corpus: about 50 MB of permissively licensed code and logs plus synthetic chat. The false-positive budget is at most 1 per MB per guardrail, measured against a **labelled** corpus, so real emails and IPs that are true positives for log-default variants don't count against it. **Throughput target: at least 50 MB/s, including tail rescans.** Publish a sizing table. |
 | W0g | Gitleaks import: counts, allowlists (with parity notes), `regexTarget` and `condition`, `regex::bytes` with ASCII classes, repeat caps, parity tests against the Go test cases. Packs data. |
 | W0h | Licences and NOTICE: Gitleaks (MIT); libphonenumber metadata (Apache-2.0); card prefixes (ISO/IEC 7812 major-industry identifiers plus networks' own published documentation, no Wikipedia); toxicity list (CC0 or CC-BY only); corpora. |
@@ -671,7 +669,7 @@ Packs are versioned data in the plugin. Console selects **one pack per scope**; 
 | Secrets | Gitleaks v8.30.1 (222) | — | Gitleaks (221 of 222) plus private key (streaming-safe header), JWT, DB URI, entropy |
 | Injection and agent safety | Vendors; LLM-judge Prompt Guardrails; regex and secrets before and after MCP calls | Regex; semantic guard (ML); MCP ACL and tool schema; URL; JSON Schema; word, sentence and length; vendors | Deterministic: tool-call screening at output, operator-pinned descriptions, SSRF, shell, SQL, path, hidden Unicode |
 | Compressed bodies | — | Decompresses gzip, br, zstd and deflate, then screens | Not screened; gates refuse, taps drop (DESIGN D12) |
-| Streaming | Buffers segments; holds the stream when a rule can block | Restores masked values in streams (listed formats) | Gates: 8 KiB holdback masks split values up to about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas); `whole` for strict. Taps: counting only. |
+| Streaming | Buffers segments; holds the stream when a rule can block | Restores masked values in streams (listed formats) | Gates: 8 KiB holdback stops (blocks; no live masking in 1.6.0) split values up to about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas); `whole` for strict. Taps: counting only. |
 | Monitor mode | Output only | Yes, on `typesafe-jev-*` policies (`mode: monitor`) | Per guardrail |
 | ML or LLM judge | Yes | Yes | No, deliberately |
 | Reversible masking | Three modes, including `runtime_reversible`. Originals can be revealed only in Bifrost logs. | Yes (streamed and non-streamed, listed formats) | Gap |
@@ -683,9 +681,9 @@ Packs are versioned data in the plugin. Console selects **one pack per scope**; 
 - **G2. Tier B at output.** **Enforce with `whole` only.** Taps aren't offered at output: there is no bounded cost per tap window, and the 1500 ms cap conflicts with sequential vendor calls.
 - **G3. Custom definitions limit.** **20.**
 - **G4. Format-only, context and single-check variants.** These **need context or default to `log`**. Packs enforce them.
-- **G5. `block` on history.** **Downgraded to mask by default.** `block_scope: all` is opt-in.
+- **G5. `block` on history.** **Logged instead of blocking by default in 1.6.0** (design target: downgraded to mask; no live rewriting in 1.6.0). `block_scope: all` is opt-in.
 - **G7. Opaque parts** (images, audio, PDFs, binary files). **`opaque: pass` by default, counted as `binary`.** `reject` is opt-in for strict DLP.
-- **G6. Guardrails that need `whole`.** **They run only in a gate (enforce) instance with `whole`.** Console shows them as **inactive** on taps and on windowed gates. `needs_whole` is counted only on windowed gates.
+- **G6. Guardrails that need `whole`.** **They require a complete unit (single final window with empty `PRIOR_TAIL`, or `whole`).** On monitor taps and windowed gates, partial or continued windows cannot run them: monitor taps skip and count `needs_whole`, while enforce gates fail closed with `needs_whole` (§5). For guaranteed coverage on streamed responses, run them in an enforce gate with `whole`.
 
 ## 11a. Open issues for the build (implementation-level)
 
@@ -704,7 +702,7 @@ These are settled in implementation, each with a red-then-green test in CI. None
 - **O6.** Timeout defaults are set per kind. Taps: 1500 ms. Gates: from W0f measurements. The budget-wait formula is not circular: the wait takes at most half the deadline, and the scan gets the rest.
 
 **Metrics**
-- **O7.** `guardrail_unscreened_total` gets a `guardrail` label **only for `short_tail`, `needs_whole` and `split_unmasked`**, as separate metrics, to stay under 256 label sets.
+- **O7.** The plugin exports `guardrail_unscreened_total{reason,direction}` for all reasons, including `short_tail`, `needs_whole` and `split_unmasked`. It omits the guardrail id from this counter.
 
 **Mapping, licences and performance**
 - **O8.** In the OWASP mapping, LLM05 also lists `content.script`, `content.code`, `agent.sql`, `agent.shell` and `url.exfil-shape`.
@@ -724,10 +722,10 @@ These are settled in implementation, each with a red-then-green test in CI. None
 - **O22. Gemini JSON-array streams.** Resync on element boundaries using `PRIOR_TAIL`. Only a fragment that can't be resynced fails closed.
 - **O23. A variant that enforces for some kinds and only logs for others** belongs in the gate, which counts its log kinds inline.
 - **O24. Two guardrails gates on one unit.** The heavy-module split instance is ordered first. Placeholder growth from an earlier guardrails gate is bounded and small.
-- **O25. Holdback recounts.** Findings left unedited in the holdback (signed spans under `signed_finding: log`, and `split_unmasked`) are counted only when they end before `S_RELEASE_LEN`, or at `S_FINAL`. "Counted when acted on" applies to output windows; history masks at send follow `count`.
+- **O25. Holdback recounts.** Deferred findings in the holdback are counted when acted on. Send-side history follows G5.
 - **O26. W0d schema.** Add `split_finding` and `action_by_kind` to §6 and to the schema.
 - **O27. Editorial.** Remove the repeated pack-combining sentence in §8, and order the audit history newest-first.
-- **O12.** The caller-supplied `system` prompt counts as history, not "new". For guardrails that can't mask, it's covered by the fabricated-history bypass (§2); `block_scope: all` closes it.
+- **O12.** The caller-supplied `system` prompt counts as history, not "new". The default scope logs enforcing span findings there. Use `block_scope: all` to block them.
 - **O13.** Holdback has no idle flush, so during server-side tool or reasoning pauses the last 8 KiB (about 40 tokens) waits. This is documented. An idle flush that releases the holdback unscreened would be unsafe, so none is added.
 - **O14.** Monitor taps on realtime voice see audio only, because transcription is enabled only by the gated-unit flag (DESIGN O5). This is a stated gap.
 - **O15.** §11 lists G7 before G6; reorder them.
@@ -780,7 +778,7 @@ These are settled in implementation, each with a red-then-green test in CI. None
 
 9. **Remove "plane kind" from the §2.2 fact list.** `S_PLANE` is retired, and the plane is inferred from the format.
 10. **§2.2 and §5 unadapted formats.** Superseded by DESIGN v10: a gate rejects an unadapted format, and a tap counts it.
-11. **The `unscreened` reasons the plugin emits** (`needs_whole`, `short_tail`, `split_unmasked`, `signed`, `degraded`, `module_error`, `unknown_format`, `binary`, `deadline`). These are the plugin's own metric, distinct from core's `busbar_hook_unscreened_total`.
+11. **The `unscreened` reasons the plugin emits** (`needs_whole`, `short_tail`, `split_unmasked`, `signed`, `degraded`, `module_error`, `budget_exhausted`, `unknown_format`, `binary`, `deadline`). These are the plugin's own metric, distinct from core's `busbar_hook_unscreened_total`.
 
 **Requested in v7, applied in DESIGN v10:**
 

@@ -543,6 +543,93 @@ fn responses_unknown_delta_is_counted_opaque() {
     assert_eq!(p.opaque_parts, 1);
 }
 
+#[test]
+fn unknown_delta_counts_once_across_repeated_event_headers() {
+    let first = "data: {\"delta\":\"payload\"}\nevent: response.future.delta\n";
+    let body = format!("{first}event: response.future.delta\n\n");
+    for cut in first.find("event:").unwrap()..=body.len() {
+        let mut cx = common::cx(Direction::Output, "/v1/responses", common::SSE);
+        cx.is_final = false;
+        let initial = common::parse(&ADAPTER, &body.as_bytes()[..cut], &cx);
+        cx.is_final = true;
+        cx.prefix_len = cut;
+        let replay = common::parse(&ADAPTER, body.as_bytes(), &cx);
+        assert_eq!(initial.opaque_parts + replay.opaque_parts, 1, "cut {cut}");
+        if cut == first.len() {
+            assert_eq!((initial.opaque_parts, replay.opaque_parts), (1, 0));
+        }
+    }
+}
+
+#[test]
+fn replaced_delta_header_counts_only_previously_unseen_opaque_payloads() {
+    for (name, expected) in [
+        ("response.first.delta", (1, 0)),
+        ("response.output_text.delta", (0, 1)),
+    ] {
+        let first = format!("data: {{\"delta\":\"payload\"}}\nevent: {name}\n");
+        let body = format!("{first}event: response.second.delta\n\n");
+        let mut cx = common::cx(Direction::Output, "/v1/responses", common::SSE);
+        cx.is_final = false;
+        let initial = common::parse(&ADAPTER, first.as_bytes(), &cx);
+        cx.is_final = true;
+        cx.prefix_len = first.len();
+        let replay = common::parse(&ADAPTER, body.as_bytes(), &cx);
+        assert_eq!(
+            (initial.opaque_parts, replay.opaque_parts),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_replacement_header_preserves_the_previous_opaque_count() {
+    let first = "data: {\"delta\":\"payload\"}\nevent: response.first.delta\n";
+    let body = format!("{first}event: response.second.delta\n\n");
+    for cut in first.len() + 1..body.len() {
+        let mut cx = common::cx(Direction::Output, "/v1/responses", common::SSE);
+        cx.is_final = false;
+        let initial = common::parse(&ADAPTER, first.as_bytes(), &cx);
+        cx.prefix_len = first.len();
+        let middle = common::parse(&ADAPTER, &body.as_bytes()[..cut], &cx);
+        cx.prefix_len = cut;
+        cx.is_final = true;
+        let last = common::parse(&ADAPTER, body.as_bytes(), &cx);
+        assert_eq!(
+            (initial.opaque_parts, middle.opaque_parts, last.opaque_parts),
+            (1, 0, 0),
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn unknown_delta_counts_once_across_late_json_type_splits() {
+    for header in ["event: response.future.delta\n", ""] {
+        let body = format!(
+            "{header}data: {{\"delta\":\"payload\",\"type\":\"response.future.delta\"}}\n\n"
+        );
+        let bytes = body.as_bytes();
+        let start = body.find("payload").unwrap();
+        let end = body.rfind('"').unwrap();
+        for cut in start..=end {
+            let mut cx = common::cx(Direction::Output, "/v1/responses", common::SSE);
+            cx.is_final = false;
+            let first = common::parse(&ADAPTER, &bytes[..cut], &cx);
+            cx.is_final = true;
+            cx.prefix_len = cut;
+            let replay = common::parse(&ADAPTER, bytes, &cx);
+            let identified = !header.is_empty() || cut == end;
+            assert_eq!(
+                (first.opaque_parts, replay.opaque_parts),
+                (u32::from(identified), u32::from(!identified)),
+                "{header:?} cut {cut}"
+            );
+        }
+    }
+}
+
 // R42: an item of a type the adapter doesn't know had its text dropped, neither screened nor counted.
 #[test]
 fn responses_unknown_item_type_text_is_screened() {

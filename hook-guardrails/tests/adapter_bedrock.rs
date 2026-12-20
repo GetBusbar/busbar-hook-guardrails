@@ -923,3 +923,154 @@ fn invoke_stream_compaction_delta_is_screened() {
         (SpanKind::Assistant, true, false)
     );
 }
+
+#[test]
+fn invoke_stream_out_of_order_text_blocks_assemble_in_index_order() {
+    // Anthropic-shaped base64 InvokeModel text blocks arriving out of index order must sort by index.
+    let anthropic_body = [
+        chunk(r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":",\"b\":2}"}}"#),
+        chunk(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"a\":1"}}"#),
+        chunk(r#"{"type":"content_block_stop","index":1}"#),
+        chunk(r#"{"type":"content_block_stop","index":0}"#),
+    ]
+    .concat();
+    let out = parse(&anthropic_body, &stream_cx(INVOKE_STREAM, true));
+    let parts: Vec<(Option<u32>, &[u8])> = out
+        .streams
+        .iter()
+        .filter(|s| s.kind == SpanKind::Assistant && !s.meta)
+        .map(|s| (s.msg, s.text.as_slice()))
+        .collect();
+    assert_eq!(
+        parts,
+        vec![
+            (Some(0), b"{\"a\":1".as_slice()),
+            (Some(0), b",\"b\":2}".as_slice()),
+        ]
+    );
+
+    // Converse-shaped (Nova) base64 InvokeModel text blocks arriving out of index order must sort too.
+    let nova_body = [
+        chunk(r#"{"contentBlockDelta":{"delta":{"text":",\"b\":2}"},"contentBlockIndex":1}}"#),
+        chunk(r#"{"contentBlockDelta":{"delta":{"text":"{\"a\":1"},"contentBlockIndex":0}}"#),
+        chunk(r#"{"contentBlockStop":{"contentBlockIndex":1}}"#),
+        chunk(r#"{"contentBlockStop":{"contentBlockIndex":0}}"#),
+    ]
+    .concat();
+    let out_nova = parse_nova(&nova_body);
+    let nova_parts: Vec<(Option<u32>, &[u8])> = out_nova
+        .streams
+        .iter()
+        .filter(|s| s.kind == SpanKind::Assistant && !s.meta)
+        .map(|s| (s.msg, s.text.as_slice()))
+        .collect();
+    assert_eq!(
+        nova_parts,
+        vec![
+            (Some(0), b"{\"a\":1".as_slice()),
+            (Some(0), b",\"b\":2}".as_slice()),
+        ]
+    );
+}
+
+#[test]
+fn opaque_deltas_are_counted_once_at_every_payload_and_crc_split() {
+    for (payload, marker) in [
+        (
+            r#"{"contentBlockIndex":0,"delta":{"image":{"source":{"bytes":"AAAA"}}}}"#,
+            r#""image":"#,
+        ),
+        (
+            r#"{"contentBlockDelta":{"delta":{"reasoningContent":{"redactedContent":"AAAA"}}}}"#,
+            r#""redactedContent":"#,
+        ),
+    ] {
+        let media = frame("contentBlockDelta", payload);
+        let both = [media.as_slice(), media.as_slice()].concat();
+        let start = media.len() - 4 - payload.len();
+        let opening = start + payload.find(marker).expect("media field") + marker.len();
+        for cut in start + 1..media.len() {
+            let first = parse(&media[..cut], &stream_cx(CONVERSE_STREAM, false));
+            assert!(first.truncated);
+            let counted = u32::from(cut > opening);
+            assert_eq!(first.opaque_parts, counted, "{marker} at {cut}");
+            let next = Cx {
+                prefix_len: cut,
+                ..stream_cx(CONVERSE_STREAM, true)
+            };
+            assert_eq!(parse(&media, &next).opaque_parts, 1 - counted, "{cut}");
+            assert_eq!(parse(&both, &next).opaque_parts, 2 - counted, "{cut}");
+        }
+    }
+}
+
+#[test]
+fn invoke_opaque_blocks_count_once_across_base64_splits_in_either_field_order() {
+    for event in [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"AAAAAAAAAAAAAAAA"}}"#,
+        r#"{"content_block":{"type":"redacted_thinking","data":"AAAAAAAAAAAAAAAA"},"index":0,"type":"content_block_start"}"#,
+        r#"{"type":"content_block_start","content_block":{"type":"web_fetch_tool_result","content":{"content":{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAAAAAAAAAAAAAA"}}}}}"#,
+        r#"{"content_block":{"type":"web_fetch_tool_result","content":{"content":{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAAAAAAAAAAAAAA"}}}},"type":"content_block_start"}"#,
+    ] {
+        let media = chunk(event);
+        let start = media.len() - 4 - 2 - b64(event).len();
+        for cut in start..media.len() {
+            let first = parse(&media[..cut], &stream_cx(INVOKE_STREAM, false));
+            let next = Cx {
+                prefix_len: cut,
+                ..stream_cx(INVOKE_STREAM, true)
+            };
+            let replay = parse(&media, &next);
+            assert_eq!(
+                first.opaque_parts + replay.opaque_parts,
+                1,
+                "{event} at {cut}"
+            );
+        }
+        let data = event.find("AAAAAAAA").expect("data");
+        let cut = start + (data / 3 + 2) * 4;
+        let first = parse(&media[..cut], &stream_cx(INVOKE_STREAM, false));
+        assert_eq!(
+            first.opaque_parts,
+            u32::from(event.starts_with(r#"{"type""#))
+        );
+    }
+}
+
+#[test]
+fn complete_opaque_frame_in_prior_tail_does_not_recount_opaque_parts() {
+    let img = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":0,"delta":{"image":{"source":{"bytes":"AAAA"}}}}"#,
+    );
+    let txt = frame(
+        "contentBlockDelta",
+        r#"{"contentBlockIndex":1,"delta":{"text":"hello"}}"#,
+    );
+    let prefix_len = img.len();
+    let buf = [img, txt].concat();
+    let c = Cx {
+        prefix_len,
+        continued: true,
+        ..cx(Direction::Output, CONVERSE_STREAM, ES)
+    };
+    let out = parse(&buf, &c);
+    assert_eq!(out.opaque_parts, 0);
+    assert_eq!(find(&out, "hello").kind, SpanKind::Assistant);
+
+    // InvokeModel chunk carrying an opaque payload entirely inside PRIOR_TAIL is not recounted either.
+    let prior_opaque = chunk(r#"{"outputText":"ignored","index":0}"#);
+    let new_text = chunk(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}"#,
+    );
+    let invoke_prefix_len = prior_opaque.len();
+    let invoke_buf = [prior_opaque, new_text].concat();
+    let c_inv = Cx {
+        prefix_len: invoke_prefix_len,
+        continued: true,
+        ..cx(Direction::Output, INVOKE_STREAM, ES)
+    };
+    let out_inv = parse(&invoke_buf, &c_inv);
+    assert_eq!(out_inv.opaque_parts, 0);
+    assert_eq!(find(&out_inv, "world").kind, SpanKind::Assistant);
+}

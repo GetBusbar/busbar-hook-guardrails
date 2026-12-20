@@ -30,6 +30,32 @@ fn parse_sse(buf: &[u8]) -> Parsed {
     common::parse_at(&gemini::ADAPTER, buf, Direction::Output, STREAM_PATH, SSE)
 }
 
+#[test]
+fn replayed_media_in_an_unfinished_element_is_counted_once() {
+    for media in [
+        r#"{"inlineData":{"mimeType":"image/png","data":"AAAA"}}"#,
+        r#"{"fileData":{"fileUri":"gs://bucket/old"}}"#,
+        r#"{"functionResponse":{"parts":[{"inlineData":{"data":"AAAA"}}]}}"#,
+    ] {
+        let prefix = [r#"[{"candidates":[{"content":{"parts":["#, media].concat();
+        let body = [
+            prefix.as_str(),
+            r#",{"text":"hello"},{"fileData":{"fileUri":"gs://bucket/new"}}]}}]}]"#,
+        ]
+        .concat();
+        let mut cx = common::cx(Direction::Output, STREAM_PATH, JSON);
+        cx.is_final = false;
+        let first = common::parse(&gemini::ADAPTER, prefix.as_bytes(), &cx);
+        assert!(first.truncated);
+        assert_eq!(first.opaque_parts, 1);
+        cx.prefix_len = prefix.len();
+        cx.is_final = true;
+        let next = common::parse(&gemini::ADAPTER, body.as_bytes(), &cx);
+        assert_eq!(next.opaque_parts, 1, "{media}");
+        assert_eq!(find(&next, "hello").kind, SpanKind::Assistant);
+    }
+}
+
 /// R2: a server-side tool call's arguments and its response are screened like `functionCall` /
 /// `functionResponse`, in camelCase and snake_case.
 #[test]

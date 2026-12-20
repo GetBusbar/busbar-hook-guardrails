@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::json::{self, JStr, PathSeg};
-use crate::types::{Direction, SpanKind};
+use crate::types::{Direction, Role, SpanKind};
 use crate::view::{Enc, Stream};
 
 pub mod a2a;
@@ -48,12 +48,8 @@ pub struct Cx<'a> {
 impl Cx<'_> {
     /// Whether the body is an SSE stream.
     pub fn is_sse(&self, buf: &[u8]) -> bool {
-        // A media type is case-insensitive; agree with `Framing::detect`, which trims and lowercases.
-        let ct = self.content_type.trim_start().as_bytes();
-        ct.get(..17)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"text/event-stream"))
-            || buf.starts_with(b"data:")
-            || buf.starts_with(b"event:")
+        crate::framing::Framing::detect(self.content_type, self.path, buf, &[])
+            == crate::framing::Framing::Sse
     }
 }
 
@@ -62,11 +58,15 @@ impl Cx<'_> {
 pub struct Parsed {
     /// The text streams.
     pub streams: Vec<Stream>,
+    /// Stream indices in reply assembly order, empty when it matches detection order.
+    pub reply_order: Vec<usize>,
     /// The request asks for logprobs (GUARDRAILS §2).
     pub wants_logprobs: bool,
     /// The response carries logprobs data (OpenAI Chat/Responses, Gemini `logprobsResult`, Cohere `logprobs`).
     pub has_logprobs: bool,
-    /// Parts no detector can read (images, PDFs, audio).
+    /// Parts no detector can read (images, PDFs, audio). Count only parts newly
+    /// visible after `Cx::prefix_len`. The engine replays with a longer prefix to
+    /// separate released parts from holdback, including for single JSON bodies.
     pub opaque_parts: u32,
     /// The structure couldn't be followed (a window starting mid-document); streams are raw text.
     pub degraded: bool,
@@ -89,6 +89,18 @@ pub trait Adapter: Sync {
     fn name(&self) -> &'static str;
     /// Parse `buf` (prefix included).
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError>;
+
+    /// Gates must screen bytes in their current context before releasing them.
+    /// Most formats use the same parse for gates and taps.
+    fn parse_for_role(
+        &self,
+        buf: &[u8],
+        cx: &Cx<'_>,
+        out: &mut Parsed,
+        _role: Role,
+    ) -> Result<(), ParseError> {
+        self.parse(buf, cx, out)
+    }
 }
 
 /// Normalize a wire format or content-type fallback value: drop `;params` and trim ASCII whitespace.
@@ -233,6 +245,15 @@ impl Joiner {
     }
 }
 
+/// Exclusive end offset of subslice `slice` inside `buf`.
+#[inline]
+fn buf_end_offset(buf: &[u8], slice: &[u8]) -> usize {
+    let base = buf.as_ptr() as usize;
+    let ptr = slice.as_ptr() as usize;
+    debug_assert!(ptr >= base && ptr + slice.len() <= base + buf.len());
+    ptr.saturating_sub(base) + slice.len()
+}
+
 /// Append a JSON string token to a stream.
 pub fn push_json(stream: &mut Stream, buf: &[u8], s: JStr) {
     let raw = &buf[s.raw_start..s.raw_end];
@@ -241,6 +262,13 @@ pub fn push_json(stream: &mut Stream, buf: &[u8], s: JStr) {
     if !s.complete {
         stream.open = true;
     }
+}
+
+/// A snapshot settles at its closing quote, even when the last match
+/// ended before trailing punctuation in the preceding window.
+fn push_snapshot_text(stream: &mut Stream, buf: &[u8], s: JStr) {
+    push_json(stream, buf, s);
+    stream.closed_at = s.complete.then_some(s.raw_end);
 }
 
 /// Decode base64 leniently across standard and URL-safe alphabets, with or without `=` padding
@@ -282,13 +310,26 @@ pub fn push_base64(stream: &mut Stream, buf: &[u8], s: JStr) -> bool {
 
 /// Push a single JSON string as its own stream.
 pub fn push_single(out: &mut Parsed, buf: &[u8], s: JStr, kind: SpanKind, new: bool, signed: bool) {
+    push_snapshot(out, buf, s, kind, new, signed, false);
+}
+
+/// Preserve explicit empty assistant replies for schema validation, while dropping empty
+/// history, metadata, incomplete strings and placeholders on added events.
+pub(crate) fn push_snapshot(
+    out: &mut Parsed,
+    buf: &[u8],
+    s: JStr,
+    kind: SpanKind,
+    new: bool,
+    signed: bool,
+    completed_text: bool,
+) {
     let mut st = Stream::new(kind, new, signed);
     st.from_structured_tool = kind == SpanKind::ToolDescription;
-    push_json(&mut st, buf, s);
-    if st.text.is_empty() {
-        return;
+    push_snapshot_text(&mut st, buf, s);
+    if !st.text.is_empty() || (completed_text && new && kind == SpanKind::Assistant && s.complete) {
+        out.streams.push(st);
     }
-    out.streams.push(st);
 }
 
 /// Decode a base64 JSON string for a declared `text/*` part as a single stream.
@@ -348,7 +389,37 @@ pub struct SseEvent<'a> {
 /// byte order mark at offset 0 is skipped: the WHATWG UTF-8 decode that SSE clients run strips it, so the first
 /// line still reads as a field there and must here too.
 pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
+    split_sse_events(buf, from, None, |ev, _, _| ev)
+}
+
+/// Keep the last complete field until its replacement is complete. A
+/// divergent partial name must not erase the prior payload classification.
+fn event_name<'a>(previous: Option<&'a [u8]>, line: &'a [u8], complete: bool) -> Option<&'a [u8]> {
+    let name = if line == b"event" {
+        // A field without a colon has an empty value.
+        &line[5..]
+    } else if let Some(rest) = line.strip_prefix(b"event:") {
+        rest.strip_prefix(b" ").unwrap_or(rest)
+    } else {
+        return previous;
+    };
+    if !complete && previous.is_some() {
+        return previous;
+    }
+    Some(name)
+}
+
+/// Project each event with its dispatch offset and the name visible at the
+/// previous window boundary. The last field can repeat or replace an earlier one.
+fn split_sse_events<'a, T>(
+    buf: &'a [u8],
+    from: usize,
+    window: Option<&Cx<'_>>,
+    project: impl Fn(SseEvent<'a>, Option<usize>, Option<&'a [u8]>) -> T,
+) -> Vec<T> {
     let mut out = Vec::new();
+    let prefix_len = window.map_or(0, |cx| cx.prefix_len);
+    let is_final = window.is_none_or(|cx| cx.is_final);
     let mut i = from;
     if i == 0 && buf.starts_with(b"\xEF\xBB\xBF") {
         i = 3;
@@ -366,6 +437,7 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
         }
     }
     let mut event: Option<&[u8]> = None;
+    let mut prefix_event = None;
     let mut data: Option<(usize, usize)> = None;
     while i < buf.len() {
         let line_end = memchr::memchr2(b'\n', b'\r', &buf[i..]).map(|o| i + o);
@@ -377,14 +449,19 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
         let line = &buf[i..le];
         if line.is_empty() && terminated {
             if let Some((s, e)) = data.take() {
-                out.push(SseEvent {
-                    event: event.take(),
-                    data_start: s,
-                    data_end: e,
-                    complete: true,
-                });
+                out.push(project(
+                    SseEvent {
+                        event: event.take(),
+                        data_start: s,
+                        data_end: e,
+                        complete: true,
+                    },
+                    Some(i),
+                    prefix_event,
+                ));
             }
             event = None;
+            prefix_event = None;
         } else if let Some(rest) = line.strip_prefix(b"data:") {
             let skip = usize::from(rest.first() == Some(&b' '));
             let s = i + 5 + skip;
@@ -393,19 +470,26 @@ pub fn sse_events(buf: &[u8], from: usize) -> Vec<SseEvent<'_>> {
                 None => (s, e),
                 Some((first, _)) => (first, e),
             });
-        } else if let Some(rest) = line.strip_prefix(b"event:") {
-            let rest = rest.strip_prefix(b" ").unwrap_or(rest);
-            event = Some(rest);
+        } else {
+            event = event_name(event, line, terminated || is_final);
+            if i < prefix_len {
+                prefix_event =
+                    event_name(prefix_event, &buf[i..le.min(prefix_len)], le < prefix_len);
+            }
         }
         i = next;
     }
     if let Some((s, e)) = data {
-        out.push(SseEvent {
-            event,
-            data_start: s,
-            data_end: e,
-            complete: false,
-        });
+        out.push(project(
+            SseEvent {
+                event,
+                data_start: s,
+                data_end: e,
+                complete: false,
+            },
+            None,
+            prefix_event,
+        ));
     }
     out
 }
@@ -425,8 +509,8 @@ impl SseEvent<'_> {
 }
 
 /// Ensure a non-empty SSE buffer that yielded no `data:` events contains only SSE comments (`:`-prefixed
-/// lines), whitespace, or (on non-final windows) incomplete BOM / SSE field prefixes, failing closed on
-/// mislabelled plain JSON or malformed text.
+/// lines), whitespace, complete SSE control fields (`event:`, `id:`, `retry:`), or (on non-final windows)
+/// incomplete BOM / SSE field prefixes, failing closed on mislabelled plain JSON or malformed text.
 pub(crate) fn ensure_sse_events(
     buf: &[u8],
     is_final: bool,
@@ -434,6 +518,7 @@ pub(crate) fn ensure_sse_events(
     msg: &'static str,
 ) -> Result<(), ParseError> {
     const BOM: &[u8] = b"\xEF\xBB\xBF";
+    const CONTROL_FIELDS: [&[u8]; 3] = [b"event:", b"id:", b"retry:"];
     const FIELDS: [&[u8]; 4] = [b"event:", b"id:", b"retry:", b"data:"];
     if saw_event || (!is_final && BOM.starts_with(buf)) {
         return Ok(());
@@ -445,10 +530,12 @@ pub(crate) fn ensure_sse_events(
         if t.is_empty() || t.starts_with(b":") {
             continue;
         }
+        if line == b"event" || CONTROL_FIELDS.iter().any(|field| line.starts_with(field)) {
+            continue;
+        }
         if !is_final
-            && FIELDS.iter().any(|field| {
-                line.starts_with(field) || (lines.peek().is_none() && field.starts_with(line))
-            })
+            && (line.starts_with(b"data:")
+                || (lines.peek().is_none() && FIELDS.iter().any(|field| field.starts_with(line))))
         {
             continue;
         }
@@ -475,6 +562,36 @@ pub(crate) fn mark_meta(out: &mut Parsed, from: usize) {
     for st in out.streams.iter_mut().skip(from) {
         st.meta = true;
     }
+}
+
+/// Map stream positions to source indices in ascending key order. Unlisted
+/// positions stay fixed. An empty map denotes the original order.
+fn stream_order_by_key<K: Ord + Copy>(len: usize, mut ordered: Vec<(K, usize)>) -> Vec<usize> {
+    ordered.sort_by_key(|&(_, si)| si);
+    if ordered.is_sorted_by_key(|&(k, _)| k) {
+        return Vec::new();
+    }
+    let positions: Vec<usize> = ordered.iter().map(|&(_, si)| si).collect();
+    ordered.sort_by_key(|&(k, _)| k);
+    let mut order: Vec<usize> = (0..len).collect();
+    for (pos, (_, si)) in positions.into_iter().zip(ordered) {
+        order[pos] = si;
+    }
+    order
+}
+
+/// Reorder only the listed streams, preserving relative order of equal keys.
+pub(crate) fn reorder_streams_by_key<K: Ord + Copy>(out: &mut Parsed, ordered: Vec<(K, usize)>) {
+    let order = stream_order_by_key(out.streams.len(), ordered);
+    if order.is_empty() {
+        return;
+    }
+    let mut slots: Vec<Option<Stream>> = out.streams.drain(..).map(Some).collect();
+    out.streams.extend(
+        order
+            .into_iter()
+            .map(|si| slots[si].take().expect("unique stream index")),
+    );
 }
 
 /// Walk one JSON value at `b[start..]` and require only whitespace after it. Returns `Ok(true)` when the
@@ -680,5 +797,28 @@ mod format_path_tests {
                 "alias {alias} on /v1/chat/completions"
             );
         }
+    }
+
+    #[test]
+    fn is_sse_matches_complete_media_type_only() {
+        assert!(test_cx(Direction::Output, "/v1/chat", "text/event-stream").is_sse(b"{}"));
+        assert!(test_cx(
+            Direction::Output,
+            "/v1/chat",
+            "Text/Event-Stream; charset=utf-8"
+        )
+        .is_sse(b"{}"));
+        assert!(!test_cx(Direction::Output, "/v1/chat", "text/event-stream-extra").is_sse(b"{}"));
+    }
+
+    #[test]
+    fn ensure_sse_events_accepts_complete_control_fields_on_final_window() {
+        assert!(ensure_sse_events(b"retry: 5000\n\n", true, false, "bad").is_ok());
+        assert!(ensure_sse_events(b"id: 42\n\n", true, false, "bad").is_ok());
+        assert!(ensure_sse_events(b"event: ping\n\n", true, false, "bad").is_ok());
+        // Incomplete field prefixes remain rejected on final windows, accepted on non-final windows.
+        assert!(ensure_sse_events(b"ret", true, false, "bad").is_err());
+        assert!(ensure_sse_events(b"ret", false, false, "bad").is_ok());
+        assert!(ensure_sse_events(b"{\"a\":1}", true, false, "bad").is_err());
     }
 }

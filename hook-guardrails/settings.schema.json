@@ -37,7 +37,7 @@
     "split_finding": {
       "type": "string",
       "enum": ["count", "block"],
-      "description": "A value split across windows: count `split_unmasked` (default), or refuse."
+      "description": "When an enforcing match straddles already-released bytes, the gate counts `split_unmasked` and blocks. The default `count` uses the normal block reason. Choose `block` for a split-specific rejection."
     },
     "block_scope": {
       "type": "string",
@@ -60,7 +60,7 @@
     },
     "params": {
       "type": "object",
-      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`); list-, schema-, or limit-driven guardrails stay inactive until they are set."
+      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`). Explicitly enabling `leak.canary`, `content.custom-regex`, `content.size`, or `content.tool-args-schema` in `rules` (`<id>`, `<id>/<variant>`, or `<id>/<prefix>*`) without `params` is rejected at open. Rules disabled with `action: off` need no parameters. When selected only via `pack` or broad selectors (`category.*`, `@family`), they stay inactive until `params` are set. Other parameterised modules without built-in rules (such as `content.json-schema`, `agent.tool-acl`, `content.keywords`, `content.params-limit`, and `url.domains`) open without `params` and remain inactive until configured."
     }
   },
   "$defs": {

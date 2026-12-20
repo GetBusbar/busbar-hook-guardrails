@@ -5,7 +5,9 @@ title: Structured output matches a schema
 description: >
   The assistant's reply must be JSON that validates against the operator's JSON Schema for the request path
   (`params."content.json-schema".schemas`, keyed by path, with an optional `default`). A single ```json fence around the JSON is
-  accepted. Needs enforce mode and `whole`; inactive on taps and windowed gates.
+  accepted. Requires complete delivery: enforcing gates need `whole` and fail closed on partial or continued
+  windows, while monitor taps validate complete replies delivered in a single final window with an empty prior
+  tail (reporting findings without blocking) and count `needs_whole` otherwise.
 applies_to:
   directions: [output]
   kinds: [assistant]

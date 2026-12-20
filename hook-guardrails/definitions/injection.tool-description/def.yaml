@@ -14,7 +14,7 @@ applies_to:
 variants:
   - id: heuristics
     class: module
-    module: injection_tool_description
+    module: injection_tool_heuristics
     default_action: log
   - id: pinning
     class: module

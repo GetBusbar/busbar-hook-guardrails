@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 id: india-identifiers
 title: India identifiers
-summary: "Mask Aadhaar, GSTIN and PAN numbers, email and phone numbers."
+summary: "Block Aadhaar, GSTIN and PAN numbers, email and phone numbers."
 helps_with: [DPDP Act]
 default_mode: enforce
 settings:
   default_region: [IN]
 does_not_cover:
+  - "No live redaction. Enforcing findings block even on signed output. Request history is logged by default."
   - "Names and addresses."
   - "PAN numbers without a context word nearby."
   - "Tool calls and tool arguments."
-  - "Gemini output after a thought part (counted, not masked)."
 rules:
   pii.in/aadhaar: { action: mask }
   pii.in/gstin: { action: mask }

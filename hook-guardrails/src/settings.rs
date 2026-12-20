@@ -29,9 +29,9 @@ pub struct RuleSettings {
     /// Per-kind actions.
     #[serde(default)]
     pub action_by_kind: BTreeMap<SpanKind, Action>,
-    /// Overrides the definition threshold.
+    /// Overrides the definition threshold (kept as `f64` for exact range validation before `f32` conversion).
     #[serde(default)]
-    pub threshold: Option<f32>,
+    pub threshold: Option<f64>,
 }
 
 /// What a gate does with findings in signed spans.
@@ -45,14 +45,14 @@ pub enum SignedFinding {
     Block,
 }
 
-/// What a gate does with a split value it can't mask whole.
+/// How a gate reports an enforcing match that straddles already-released bytes.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitFinding {
-    /// Mask what it can and count `split_unmasked` (default).
+    /// Count `split_unmasked` and still block the match (default).
     #[default]
     Count,
-    /// Refuse.
+    /// Count `split_unmasked` and reject with a split-specific reason.
     Block,
 }
 
@@ -67,11 +67,11 @@ pub enum Opaque {
     Reject,
 }
 
-/// Whether a block on history spans blocks or masks.
+/// Whether to block or log enforcing findings in request history.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockScope {
-    /// Block only new spans; history findings are masked (default).
+    /// Block only new spans and log history findings (default).
     #[default]
     New,
     /// Block any span.
@@ -378,7 +378,7 @@ pub fn threshold(
     op_keys
         .iter()
         .chain(pack_keys.iter())
-        .find_map(|(_, r)| r.threshold)
+        .find_map(|(_, r)| r.threshold.map(|t| t as f32))
         .unwrap_or(def.threshold)
 }
 
@@ -443,6 +443,9 @@ pub fn resolve(
         if kinds_allowed & k.bit() == 0 {
             // A kind the definition does not list stays off unless the operator opts it in with an explicit
             // `action_by_kind` entry (GUARDRAILS §4.1: tool calls and arguments are opt-in per guardrail).
+            // Once opted in, resolve the winning operator action in normal specificity order across both
+            // `action_by_kind` and plain `action` so a more-specific rule (for example `pii.email: { action: off }`)
+            // still overrides a broader opt-in (`pii.*: { action_by_kind: { tool_args: log } }`).
             let opted_in = op_keys
                 .iter()
                 .any(|(_, r)| r.action_by_kind.get(&k).is_some_and(|&a| a != Action::Off));
@@ -662,11 +665,62 @@ mod tests {
             r#"{"rules": {"pii.payment_card": {"mode": "enforce"}}}"#,
             r#"{"rules": {"@nope": {}}}"#,
             r#"{"rules": {"pii.payment-card": {"threshold": 1.5}}}"#,
+            r#"{"rules": {"pii.payment-card": {"threshold": 1.00000001}}}"#,
             r#"{"params": {"no.such-guardrail": {}}}"#,
             r#"{"params": {"pii.email": {"allow": ["example.com"]}}}"#,
         ] {
             let s = Settings::parse(bad.as_bytes()).expect("parse");
             assert!(s.check(&cat.definitions).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn more_specific_plain_action_overrides_broader_opt_in_action_by_kind() {
+        let cat = registry::catalogue().expect("catalogue");
+        let def = cat
+            .definitions
+            .iter()
+            .find(|d| d.id == "pii.email")
+            .expect("pii.email");
+        let v = &def.variants[0];
+        let allowed = def
+            .applies_to
+            .kinds
+            .iter()
+            .fold(0u16, |acc, k| acc | k.bit());
+        assert_eq!(allowed & SpanKind::ToolArgs.bit(), 0);
+
+        let r = resolve(
+            &rules(
+                r#"{
+                    "pii.*": {"action_by_kind": {"tool_args": "log"}},
+                    "pii.email": {"action": "off"}
+                }"#,
+            ),
+            None,
+            None,
+            def,
+            v,
+            Direction::Send,
+            allowed,
+        );
+        assert_eq!(r.per_kind[SpanKind::ToolArgs.idx()].1, Action::Off);
+
+        // Without any opt-in, a plain action does not enable a non-default kind.
+        let r2 = resolve(
+            &rules(
+                r#"{
+                    "pii.*": {"action_by_kind": {"tool_args": "off"}},
+                    "pii.email": {"action": "block"}
+                }"#,
+            ),
+            None,
+            None,
+            def,
+            v,
+            Direction::Send,
+            allowed,
+        );
+        assert_eq!(r2.per_kind[SpanKind::ToolArgs.idx()].1, Action::Off);
     }
 }

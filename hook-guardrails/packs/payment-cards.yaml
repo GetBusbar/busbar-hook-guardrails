@@ -1,17 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 id: payment-cards
 title: Payment cards
-summary: "Mask card numbers, track data and bank accounts, and block secrets, in prompts, answers and tool results."
+summary: "Block card numbers, track data, IBANs and secrets in prompts, answers and tool results."
 helps_with: [PCI DSS]
 default_mode: enforce
 does_not_cover:
+  - "No live redaction. Enforcing findings block even on signed output. Request history is logged by default."
   - "Cardholder names and PIN blocks."
   - "Tool calls and tool arguments (PII guardrails skip them by default)."
-  - "Gemini output after a thought part (signed, so never masked; enforcing block actions still block)."
   - "Non-text channels."
   - "Images, PDFs and other opaque parts, unless the scope sets opaque to reject."
   - "A block on a streamed answer may come after a prefix was already released."
-  - "Streamed answers are masked whole only for values that fit the holdback; strict masking needs whole mode."
 rules:
   pii.payment-card: { action: mask }
   pii.card-aux/track: { action: mask }

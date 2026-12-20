@@ -3,6 +3,7 @@
 
 //! The engine: one [`Guardrails`] per instance, one [`Guardrails::screen`] per send or output call.
 
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,6 +24,19 @@ use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreen
 #[cfg(test)]
 use crate::view::RawPiece;
 use crate::view::{Enc, Stream};
+
+/// Core retains this many released wire bytes in PRIOR_TAIL (GUARDRAILS §5, DESIGN D10).
+const PRIOR_TAIL_BYTES: usize = 16 * 1024;
+
+/// Whether the host can identify a document tail that still starts at byte zero.
+/// This matters before the first release, when the current tail is empty either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentReplay {
+    /// The host reports the origin of subsequent tails via [`Input::tail_at_start`].
+    Supported,
+    /// Subsequent nonempty tails can only be scanned as raw text.
+    Unavailable,
+}
 
 /// One call's input: the wire bytes and core's facts (DESIGN §2.2).
 #[derive(Clone, Copy, Debug)]
@@ -180,9 +194,20 @@ impl Guardrails {
         scratch: &mut Scratch,
         sha256: Option<Sha256Fn<'_>>,
     ) -> Verdict {
+        self.screen_with_host(input, scratch, sha256, DocumentReplay::Supported)
+    }
+
+    /// Screen with the host's digest service and document replay capability.
+    pub fn screen_with_host(
+        &self,
+        input: &Input<'_>,
+        scratch: &mut Scratch,
+        sha256: Option<Sha256Fn<'_>>,
+        document_replay: DocumentReplay,
+    ) -> Verdict {
         let mut counts = Vec::new();
         let decision = match self.compiled_for(input.role, input.direction) {
-            Ok(c) => self.screen_with(c, input, sha256, scratch, &mut counts),
+            Ok(c) => self.screen_with(c, input, sha256, document_replay, scratch, &mut counts),
             Err(_) => {
                 counts.push(Count {
                     metric: Metric::Unscreened(Unscreened::ModuleError),
@@ -217,6 +242,7 @@ impl Guardrails {
         c: &Compiled,
         input: &Input<'_>,
         sha256: Option<Sha256Fn<'_>>,
+        document_replay: DocumentReplay,
         scratch: &mut Scratch,
         counts: &mut Vec<Count>,
     ) -> Decision {
@@ -300,7 +326,7 @@ impl Guardrails {
         // When `tail_at_start` is true, `prior_tail + bytes` begins at byte 0 of the document and can be
         // parsed structurally; only a mid-document continuation (`!tail_at_start`) degrades to raw text.
         let continued_doc = doc_with_tail && !input.tail_at_start;
-        let mut sse_tap_retried_from_zero = false;
+        let mut sse_tap_fallback = None;
         // Parse buffer: PRIOR_TAIL is prepended as read-only context: for SSE and JSON-array streams from the start
         // of the event (element) this window continues, for an AWS event stream and a document the whole tail.
         let (mut buf, mut prefix_len): (&[u8], usize) =
@@ -317,18 +343,16 @@ impl Guardrails {
                         input.prior_tail.len()
                     }
                 };
-                // On a tap with `tail_at_start == false` (the shipped door), a single complete SSE event in
-                // PRIOR_TAIL has its only blank line at the end (`r == prior_tail.len()`), which would drop the
-                // whole deferred event. When the tail starts with an SSE field line, try prepending it whole first
-                // and fall back to the window alone if the leading line turns out to be a mid-event fragment.
+                // A tap may need the first delta even when the tail also holds
+                // part of the next event. Try a plausible field start, keeping
+                // the proven boundary in case the leading field is a fragment.
                 if !gate
                     && framing == Framing::Sse
                     && !input.tail_at_start
-                    && r == input.prior_tail.len()
                     && looks_like_sse_start(input.prior_tail)
                 {
+                    sse_tap_fallback = Some(r);
                     r = 0;
-                    sse_tap_retried_from_zero = true;
                 }
                 let pre = &input.prior_tail[r..];
                 scratch.buf.clear();
@@ -364,19 +388,21 @@ impl Guardrails {
             if adapter.name() != "text" {
                 parsed.degraded = true;
                 count(counts, Metric::Unscreened(Unscreened::Degraded), None);
-                if gate && degraded_blocks_enforcing(c, dir, input.path, kind) {
+                if gate && degraded_blocks_enforcing(c, dir, kind, input.path) {
                     return Decision::Fail(FailReason::Malformed);
                 }
             }
         } else {
-            let mut parse_err = adapter.parse(buf, &cx, &mut parsed).is_err()
+            let mut parse_err = adapter
+                .parse_for_role(buf, &cx, &mut parsed, input.role)
+                .is_err()
                 || parsed.malformed_text
                 || (input.is_final && parsed.truncated);
-            if parse_err && sse_tap_retried_from_zero {
+            if let Some(boundary) = sse_tap_fallback.filter(|_| parse_err) {
                 parsed = Parsed::default();
-                buf = input.bytes;
-                prefix_len = 0;
-                cx.prefix_len = 0;
+                buf = &buf[boundary..];
+                prefix_len -= boundary;
+                cx.prefix_len = prefix_len;
                 parse_err = adapter.parse(buf, &cx, &mut parsed).is_err()
                     || parsed.malformed_text
                     || (input.is_final && parsed.truncated);
@@ -398,10 +424,37 @@ impl Guardrails {
         {
             return Decision::Reject(RejectReason::Logprobs);
         }
-        for _ in 0..parsed.opaque_parts {
+        let release_len = input.release_len.unwrap_or(input.bytes.len());
+        let holdback_follows = release_len < input.bytes.len() && !input.is_final;
+        let reject_opaque = gate && self.scope.opaque == Opaque::Reject;
+        let binary = if reject_opaque || !holdback_follows || parsed.opaque_parts == 0 {
+            parsed.opaque_parts
+        } else if release_len == 0 {
+            0
+        } else if framing == Framing::Document
+            && (document_replay == DocumentReplay::Unavailable
+                || prefix_len + release_len > PRIOR_TAIL_BYTES)
+        {
+            // Even a replay-capable host loses structural parsing once byte zero falls out of the tail.
+            parsed.opaque_parts
+        } else {
+            // Count only parts the next window won't see as new. Reuse each adapter's
+            // replay boundary on the same bytes so a cut inside a JSON field or a base64
+            // quantum can't change how the part is classified. This pass is for metrics only.
+            let replay = Cx {
+                prefix_len: prefix_len + release_len,
+                ..cx
+            };
+            let mut held = Parsed::default();
+            match adapter.parse_for_role(buf, &replay, &mut held, input.role) {
+                Ok(()) => parsed.opaque_parts.saturating_sub(held.opaque_parts),
+                Err(_) => parsed.opaque_parts,
+            }
+        };
+        for _ in 0..binary {
             count(counts, Metric::Unscreened(Unscreened::Binary), None);
         }
-        if gate && parsed.opaque_parts > 0 && self.scope.opaque == Opaque::Reject {
+        if reject_opaque && parsed.opaque_parts > 0 {
             return Decision::Reject(RejectReason::Opaque);
         }
 
@@ -472,22 +525,17 @@ impl Guardrails {
             }
         }
         if is_whole && c.modules.iter().any(|cm| cm.instance.scans_reply()) {
-            let mut replies: Vec<(Option<u32>, usize, Vec<u8>)> = Vec::new();
-            for (si, st) in parsed.streams.iter().enumerate() {
-                if st.kind != SpanKind::Assistant || !st.new || st.meta || (gate && st.tap_only) {
-                    continue;
-                }
-                if let Some(id) = st.msg {
-                    if let Some((_, _, buf_reply)) =
-                        replies.iter_mut().find(|(mid, _, _)| *mid == Some(id))
-                    {
-                        buf_reply.extend_from_slice(&st.text);
-                        continue;
-                    }
-                }
-                replies.push((st.msg, si, st.text.clone()));
-            }
-            for (_, first_si, reply_bytes) in replies {
+            let Some(replies) = assemble_replies(&parsed, gate, || {
+                input.deadline.is_some_and(|d| Instant::now() >= d)
+            }) else {
+                count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                return if gate {
+                    Decision::Fail(FailReason::Deadline)
+                } else {
+                    Decision::Abstain
+                };
+            };
+            for (first_si, reply_bytes) in replies {
                 let st = &parsed.streams[first_si];
                 let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {
                     let job = StreamJob {
@@ -669,9 +717,6 @@ impl Guardrails {
         } else {
             prefix_len
         };
-        let release_len = input.release_len.unwrap_or(input.bytes.len());
-        let holdback_follows = release_len < input.bytes.len() && !input.is_final;
-
         for g in &groups {
             let st = &parsed.streams[g.stream as usize];
             let kind = st.kind;
@@ -681,14 +726,29 @@ impl Guardrails {
             // Deferral: a match running into the end of a still-growing stream may be truncated. A gate defers it
             // only when it lies wholly in the held-back tail, which leads the next window; anything earlier is
             // released by this call, so it is acted on now. A tap's next window carries it through PRIOR_TAIL.
-            let at_end = g.end >= st.text.len() && st.open;
-            let defer = at_end
-                && if gate {
-                    holdback_follows && first_raw >= prefix_len + release_len
-                } else {
-                    !input.is_final
-                };
-            if defer {
+            let members = &scratch.findings[g.members.clone()];
+            // A domain can grow past a dot even when the regex currently ends
+            // before it. Use the same boundary for deferral and replay, without
+            // widening the actual finding or its wire range.
+            let email = !gate
+                && members.iter().any(|m| {
+                    m.end == g.end && c.variants[m.var as usize].gid.as_ref() == "pii.email"
+                });
+            let boundary = if email {
+                email_boundary(st, g.end)
+            } else {
+                g.end
+            };
+            let at_end = boundary >= st.text.len() && st.open;
+            // A pending delta can change a finding touching its left edge or
+            // inside it. Earlier findings in the same block are already settled.
+            let pending = st.pending_start.is_some_and(|at| boundary >= at);
+            let can_defer = if gate {
+                holdback_follows && first_raw >= prefix_len + release_len
+            } else {
+                !input.is_final
+            };
+            if can_defer && (at_end || pending) {
                 continue;
             }
             // Released context: entirely before the content → already handled; straddling → split. A tap counts a
@@ -696,14 +756,21 @@ impl Guardrails {
             // the last text of its stream there (its raw end may precede the event's closing bytes), followed
             // only by text from this window, or by none while the stream is still open or closed in this window.
             if prefix_len > 0 && last_raw <= prefix_len {
+                // Replay the entire previously pending suffix, including a
+                // match ending exactly where the preceding stream resumed.
                 let deferred = !gate
                     && (last_raw == prefix_len
-                        || if g.end < st.text.len() {
-                            st.raw_pieces(g.end, g.end + 1)
-                                .first()
-                                .is_some_and(|p| p.1 as usize >= prefix_len)
+                        || st.replay_join.is_some_and(|at| boundary >= at)
+                        || if boundary < st.text.len() {
+                            delimiter_in_window(st, boundary, prefix_len, email)
                         } else {
-                            st.open || st.closed_at.is_some_and(|at| at >= prefix_len)
+                            // A raw document has no closing token. EOF settles
+                            // its trailing suffix even in an empty window.
+                            st.open
+                                || st.closed_at.map_or(
+                                    input.is_final && (continued_doc || adapter.name() == "text"),
+                                    |at| at >= prefix_len,
+                                )
                         });
                 if !deferred {
                     continue;
@@ -715,7 +782,6 @@ impl Guardrails {
             let held = holdback_follows && last_raw > prefix_len + release_len;
 
             // Label: highest confidence, then rank.
-            let members = &scratch.findings[g.members.clone()];
             let label = members
                 .iter()
                 .max_by(|a, b| {
@@ -855,6 +921,36 @@ impl Guardrails {
     }
 }
 
+/// Group assistant parts by message, retaining the first stream for finding attribution.
+/// Expiry discards the partial assembly so a truncated reply is never validated.
+fn assemble_replies(
+    parsed: &Parsed,
+    gate: bool,
+    mut expired: impl FnMut() -> bool,
+) -> Option<Vec<(usize, Vec<u8>)>> {
+    let mut replies: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut by_msg: HashMap<u32, usize> = HashMap::new();
+    for pos in 0..parsed.streams.len() {
+        if expired() {
+            return None;
+        }
+        let si = parsed.reply_order.get(pos).copied().unwrap_or(pos);
+        let st = &parsed.streams[si];
+        if st.kind != SpanKind::Assistant || !st.new || st.meta || (gate && st.tap_only) {
+            continue;
+        }
+        if let Some(id) = st.msg {
+            if let Some(&ri) = by_msg.get(&id) {
+                replies[ri].1.extend_from_slice(&st.text);
+                continue;
+            }
+            by_msg.insert(id, replies.len());
+        }
+        replies.push((si, st.text.clone()));
+    }
+    Some(replies)
+}
+
 struct Group {
     stream: u32,
     start: usize,
@@ -862,10 +958,57 @@ struct Group {
     members: std::ops::Range<usize>,
 }
 
-/// Whether `tail` starts with a plausible SSE field line (`data:`, `event:`, `id:`, `retry:`, or `:`).
+/// A delimiter can start in the tail but finish in this window. Map the
+/// whole decoded character for emails so both UTF-8 and JSON escapes use
+/// their exclusive wire end, even across raw window segments.
+fn delimiter_in_window(st: &Stream, at: usize, prefix_len: usize, email: bool) -> bool {
+    let rest = &st.text[at..];
+    let width = if email && !rest[0].is_ascii() {
+        rest[..rest.len().min(4)]
+            .utf8_chunks()
+            .next()
+            .and_then(|chunk| chunk.valid().chars().next())
+            .map_or(1, char::len_utf8)
+    } else {
+        1
+    };
+    st.raw_pieces(at, at + width)
+        .last()
+        .is_some_and(|p| p.1 as usize >= prefix_len || p.2 as usize > prefix_len)
+}
+
+/// Skip a possible unfinished domain suffix (e.g. `.` or `.u` after `a@b.co`).
+/// A delimiter, block close or final window settles the shorter address.
+fn email_boundary(st: &Stream, end: usize) -> usize {
+    // Follow the same normalised separators as detection, then map only the
+    // deferral boundary back to the decoded coordinates used by the joiner.
+    let start = st.norm.as_ref().map_or(end, |n| n.suffix_start(end));
+    let suffix = &st.scan_text().0[start..];
+    // Normalisation preserves the bytes of a cut-off scalar. It may
+    // become a domain separator (e.g. fullwidth dot) in the next window.
+    if suffix.len() < 4
+        && std::str::from_utf8(suffix)
+            .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+    {
+        return st.text.len();
+    }
+    if !matches!(suffix.first(), Some(b'.' | b'-')) {
+        return end;
+    }
+    let len = suffix
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') || !b.is_ascii())
+        .count();
+    st.to_decoded(start, start + len).1
+}
+
+/// Whether `tail` starts with a plausible SSE field line, including an empty event name.
 fn looks_like_sse_start(tail: &[u8]) -> bool {
+    let tail = tail.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(tail);
     tail.starts_with(b"data:")
         || tail.starts_with(b"event:")
+        || tail.starts_with(b"event\n")
+        || tail.starts_with(b"event\r")
         || tail.starts_with(b"id:")
         || tail.starts_with(b"retry:")
         || tail.starts_with(b":")
@@ -874,11 +1017,11 @@ fn looks_like_sse_start(tail: &[u8]) -> bool {
 fn degraded_blocks_enforcing(
     c: &Compiled,
     dir: Direction,
-    path: &str,
     fallback_kind: SpanKind,
+    path: &str,
 ) -> bool {
-    // Any active enforcing module that requires structured JSON parsing cannot safely enforce on a
-    // degraded raw-text fragment.
+    // Any active enforcing module that requires structured JSON parsing for this path cannot safely
+    // enforce on a degraded raw-text fragment.
     let structured_module_enforcing = c.modules.iter().any(|cm| {
         cm.instance.requires_structured_for(dir, path)
             && cm.variants.iter().any(|&(_, vi)| {
@@ -1117,6 +1260,28 @@ fn inside_escape(buf: &[u8], at: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_assembly_checks_deadline_between_parts() {
+        let mut parsed = Parsed::default();
+        for part in [b"{", b"}"] {
+            let mut st = Stream::new(SpanKind::Assistant, true, false);
+            st.msg = Some(0);
+            st.text.extend_from_slice(part);
+            parsed.streams.push(st);
+        }
+        assert_eq!(
+            assemble_replies(&parsed, true, || false),
+            Some(vec![(0, b"{}".to_vec())])
+        );
+        let mut checks = 0;
+        let result = assemble_replies(&parsed, true, || {
+            checks += 1;
+            checks == 2
+        });
+        assert!(result.is_none());
+        assert_eq!(checks, 2);
+    }
 
     #[test]
     fn open_compiles_every_slot() {

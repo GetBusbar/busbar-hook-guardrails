@@ -704,6 +704,607 @@ fn tap_counts_a_deferred_sse_finding_in_the_next_window() {
     assert_eq!(n(&v2, Metric::WouldMask), 1, "{:?}", v2.counts);
 }
 
+fn anthropic_tap_split(
+    g: &Guardrails,
+    body: &str,
+    cut: usize,
+    tail_at_start: bool,
+) -> (usize, usize) {
+    let (v1, v2) = anthropic_tap_windows(g, body, cut, tail_at_start);
+    (n(&v1, Metric::WouldMask), n(&v2, Metric::WouldMask))
+}
+
+fn anthropic_tap_windows(
+    g: &Guardrails,
+    body: &str,
+    cut: usize,
+    tail_at_start: bool,
+) -> (Verdict, Verdict) {
+    tap_windows(g, "anthropic_messages", SSE, body, cut, tail_at_start)
+}
+
+fn tap_windows(
+    g: &Guardrails,
+    wire: &str,
+    ct: &str,
+    body: &str,
+    cut: usize,
+    tail_at_start: bool,
+) -> (Verdict, Verdict) {
+    let (first, rest) = body.as_bytes().split_at(cut);
+    let mut i = out_input(first, Role::Tap, wire, ct);
+    i.is_final = false;
+    let v1 = g.screen(&i, &mut Scratch::default());
+
+    let mut i = out_input(rest, Role::Tap, wire, ct);
+    i.prior_tail = first;
+    i.tail_at_start = tail_at_start;
+    let v2 = g.screen(&i, &mut Scratch::default());
+    (v1, v2)
+}
+
+#[test]
+fn plain_tap_settles_a_trailing_domain_dot_on_empty_final() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    for tail_at_start in [false, true] {
+        for (body, expected) in [("john@acme.co.", (0, 1)), ("john@acme.co. ", (1, 0))] {
+            let (before, after) =
+                tap_windows(&g, "text", "text/plain", body, body.len(), tail_at_start);
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(
+                    (n(&before, metric), n(&after, metric)),
+                    expected,
+                    "{body:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn plain_tap_waits_for_a_complete_utf8_domain_separator_or_delimiter() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = "john@acme.co";
+    for (ch, rest) in [('．', "uk now"), ('－', "uk.org now"), ('！', " now")] {
+        let body = format!("{first}{ch}{rest}");
+        for cut in first.len() + 1..first.len() + ch.len_utf8() {
+            for tail_at_start in [false, true] {
+                let (before, after) =
+                    tap_windows(&g, "text", "text/plain", &body, cut, tail_at_start);
+                for metric in [Metric::Detected, Metric::Logged] {
+                    assert_eq!(
+                        (n(&before, metric), n(&after, metric)),
+                        (0, 1),
+                        "{ch} cut {cut}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn chat_tap_settles_a_snapshot_email_at_the_content_quote() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let body = r#"{"choices":[{"message":{"content":"john@acme.co."}}]}"#;
+    let quote = body.rfind('"').unwrap();
+    for cut in quote..=body.len() {
+        let (before, after) = tap_windows(&g, "openai_chat", JSON, body, cut, true);
+        let expected = if cut == quote { (0, 1) } else { (1, 0) };
+        for metric in [Metric::Detected, Metric::Logged] {
+            assert_eq!(
+                (n(&before, metric), n(&after, metric)),
+                expected,
+                "cut {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_tap_settles_an_email_when_an_escaped_delimiter_finishes() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = r#"data: {"type":"response.output_text.done","text":"john@acme.co."#;
+    for escape in [r"\u0020", r"\n", r"\u3000"] {
+        let body = format!("{first}{escape}\"}}\n\n");
+        let end = first.len() + escape.len();
+        for cut in first.len()..=end {
+            let (before, after) = tap_windows(&g, "openai_responses", SSE, &body, cut, true);
+            let expected = if cut < end { (0, 1) } else { (1, 0) };
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(
+                    (n(&before, metric), n(&after, metric)),
+                    expected,
+                    "{escape} cut {cut}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn responses_tap_counts_a_delta_email_once_across_completion_type_splits() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"john@acme.co.\"}\n\n";
+    let body = format!("{first}data: {{\"type\":\"response.completed\"}}\n\n");
+    let end = body.rfind('"').unwrap();
+    for cut in first.len()..=body.len() {
+        for tail_at_start in [false, true] {
+            let (before, after) =
+                tap_windows(&g, "openai_responses", SSE, &body, cut, tail_at_start);
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(n(&before, metric) + n(&after, metric), 1, "cut {cut}");
+                if cut < end {
+                    assert_eq!(n(&before, metric), 0, "cut {cut}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn responses_tap_counts_a_deferred_email_when_the_snapshot_string_closes() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = r#"data: {"type":"response.output_text.done","text":"john@acme.co."#;
+    let body = format!("{first}\"}}\n\n");
+    for cut in first.len()..=body.len() {
+        for tail_at_start in [false, true] {
+            let (before, after) =
+                tap_windows(&g, "openai_responses", SSE, &body, cut, tail_at_start);
+            let expected = if cut == first.len() { (0, 1) } else { (1, 0) };
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(
+                    (n(&before, metric), n(&after, metric)),
+                    expected,
+                    "cut={cut}, tail_at_start={tail_at_start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_resyncs_at_a_bare_event_field_before_a_stop() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    for eol in ["\n", "\r", "\r\n"] {
+        let first = format!(
+            "event{eol}data: {{\"index\":0,\"delta\":{{\"text\":\"pay 4111 1111 1111 1111\"}}}}{eol}{eol}"
+        );
+        let body = format!("{first}event: content_block_stop\ndata: {{\"index\":0}}\n\n");
+        assert_eq!(anthropic_tap_split(&g, &body, first.len(), false), (0, 1));
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_a_trailing_card_once_across_stop_type_splits() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    for (index, stop) in [
+        (0, r#"{"type":"content_block_stop","index":0}"#),
+        (1, r#"{"index":1,"type":"content_block_stop"}"#),
+        (1, r#"{"type":"content_block_stop","index":1}"#),
+    ] {
+        let body = format!(
+            "event: content_block_delta\n\
+             data: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"text\":\"pay 4111 1111 1111 1111\"}}}}\n\n\
+             event: content_block_stop\ndata: {stop}\n\n"
+        );
+        let start = body.rfind("content_block_stop").unwrap();
+        for cut in start..=start + "content_block_stop".len() {
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_split(&g, &body, cut, tail_at_start);
+                assert_eq!(
+                    before + after,
+                    1,
+                    "{stop} at {cut}, tail_at_start={tail_at_start}: {before} then {after}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_waits_for_the_stop_index_before_closing_block_zero() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    );
+    let start = body.find("data: {\"type\":\"content_block_stop").unwrap();
+    let end = body.find("\"index\":1}").unwrap() + "\"index\":1".len();
+    for cut in start..=end {
+        for tail_at_start in [false, true] {
+            assert_eq!(
+                anthropic_tap_split(&g, body, cut, tail_at_start),
+                (0, 1),
+                "at {cut}, tail_at_start={tail_at_start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn anthropic_data_only_tap_counts_the_stop_when_both_type_and_index_are_known() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    // A known index needs the type's closing quote. A trailing number needs
+    // its delimiter, and an omitted index only defaults to zero at object end.
+    for (stop, delimiter) in [
+        (r#"{"index":0,"type":"content_block_stop"}"#, '"'),
+        (r#"{"type":"content_block_stop","index":0}"#, '}'),
+        (r#"{"type":"content_block_stop"}"#, '}'),
+    ] {
+        let body = format!(
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"text\":\"pay 4111 1111 1111 1111\"}}}}\n\n\
+             data: {stop}\n\n"
+        );
+        let start = body.find("content_block_stop").unwrap();
+        let closed_at = body.rfind(delimiter).unwrap();
+        for cut in start..=body.len() {
+            for tail_at_start in [false, true] {
+                assert_eq!(
+                    anthropic_tap_split(&g, &body, cut, tail_at_start),
+                    if cut <= closed_at { (0, 1) } else { (1, 0) },
+                    "{stop} at {cut}, tail_at_start={tail_at_start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_a_stop_header_after_its_data_once() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let delta = "data: {\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n";
+    for (data, typed) in [
+        (r#"{"index":0}"#, false),
+        (r#"{"type":"content_block_stop","index":0}"#, true),
+    ] {
+        let body = format!("{delta}data: {data}\nevent: content_block_stop\n\n");
+        let header = body.find("event:").unwrap();
+        for cut in header..=body.len() {
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_split(&g, &body, cut, tail_at_start);
+                assert_eq!(
+                    before + after,
+                    1,
+                    "{data} at {cut}, tail_at_start={tail_at_start}"
+                );
+                if !typed && cut < header + "event: content_block_stop".len() {
+                    assert_eq!(before, 0, "incomplete stop header at {cut}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_keeps_an_unindexed_partial_delta_out_of_block_zero() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    for suffix in [r#","index":1}"#, r#","index":0}"#, "}"] {
+        let first = concat!(
+            "data: {\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\" now\"}",
+        );
+        let body =
+            format!("{first}{suffix}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n");
+        for cut in first.len() - 2..first.len() + suffix.len() {
+            for tail_at_start in [false, true] {
+                assert_eq!(
+                    anthropic_tap_split(&g, &body, cut, tail_at_start),
+                    (0, 1),
+                    "{suffix} at {cut}, tail_at_start={tail_at_start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_a_card_joined_only_when_the_trailing_index_arrives() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let first = concat!(
+        "data: {\"index\":1,\"delta\":{\"text\":\"pay 4111 1111\"}}\n\n",
+        "data: {\"delta\":{\"text\":\" 1111 1111 now\"},",
+    );
+    let body = format!("{first}\"index\":1}}\n\n");
+    for tail_at_start in [false, true] {
+        assert_eq!(
+            anthropic_tap_split(&g, &body, first.len(), tail_at_start),
+            (0, 1)
+        );
+    }
+}
+
+#[test]
+fn anthropic_tap_waits_for_the_left_word_boundary_of_a_pending_delta() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "monitor"}},
+            "params": {"content.keywords": {"lists": {"words": ["art"]}}}
+        }"#,
+    )
+    .expect("open");
+    for (prefix, index, expected) in [("c", 0, 0), ("see ", 0, 1), ("c", 1, 1)] {
+        let first = format!(
+            "data: {{\"index\":0,\"delta\":{{\"text\":\"{prefix}\"}}}}\n\n\
+             data: {{\"delta\":{{\"text\":\"art now\"}},"
+        );
+        let body = format!("{first}\"index\":{index}}}\n\n");
+        for tail_at_start in [false, true] {
+            let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
+            assert_eq!(
+                (n(&before, Metric::Detected), n(&after, Metric::Detected)),
+                (0, expected),
+                "{prefix:?}, index={index}, tail_at_start={tail_at_start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_only_the_assembled_email_after_a_late_index() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = concat!(
+        "data: {\"index\":0,\"delta\":{\"text\":\"contact john\"}}\n\n",
+        "data: {\"delta\":{\"text\":\"doe@acme.io now\"},",
+    );
+    let body = format!("{first}\"index\":0}}\n\n");
+    for tail_at_start in [false, true] {
+        let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
+        for metric in [Metric::Detected, Metric::Logged] {
+            assert_eq!((n(&before, metric), n(&after, metric)), (0, 1));
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_an_email_once_across_a_pending_domain_label() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let prefix = "data: {\"index\":0,\"delta\":{\"text\":\"john@acme.co.\"}}\n\n";
+    let first = format!("{prefix}data: {{\"delta\":{{\"text\":\"uk now\"}},");
+    for index in [0, 1] {
+        let body = format!("{first}\"index\":{index}}}\n\n");
+        for cut in prefix.len()..=first.len() {
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_windows(&g, &body, cut, tail_at_start);
+                for metric in [Metric::Detected, Metric::Logged] {
+                    assert_eq!(
+                        (n(&before, metric), n(&after, metric)),
+                        (0, 1),
+                        "index={index} at {cut}, tail_at_start={tail_at_start}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_defers_normalised_domain_separators() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    for (separator, extension) in [("．", "uk now"), ("－", "uk.org now")] {
+        let first =
+            format!("data: {{\"index\":0,\"delta\":{{\"text\":\"john@acme.co{separator}\"}}}}\n\n");
+        for suffix in [extension, " now"] {
+            let body =
+                format!("{first}data: {{\"index\":0,\"delta\":{{\"text\":\"{suffix}\"}}}}\n\n");
+            let (before, after) = anthropic_tap_windows(&g, &body, first.len(), false);
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(
+                    (n(&before, metric), n(&after, metric)),
+                    (0, 1),
+                    "separator={separator}, suffix={suffix:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_waits_for_an_email_after_a_leading_separator() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    for sep in [".", "+", "-", "%"] {
+        let first = format!(
+            "data: {{\"index\":0,\"delta\":{{\"text\":\"contact john\"}}}}\n\n\
+             data: {{\"delta\":{{\"text\":\"{sep}doe@acme.io now\"}},"
+        );
+        for index in [0, 1] {
+            let body = format!("{first}\"index\":{index}}}\n\n");
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
+                for metric in [Metric::Detected, Metric::Logged] {
+                    assert_eq!(
+                        (n(&before, metric), n(&after, metric)),
+                        (0, 1),
+                        "{sep} {index}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_anthropic_word_replay(data: &str, suffix: &str, expected: usize) {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "monitor"}},
+            "params": {"content.keywords": {"lists": {"words": ["art", "other"]}}}
+        }"#,
+    )
+    .expect("open");
+    let prefix = "data: {\"index\":0,\"delta\":{\"text\":\"c\"}}\n\n";
+    let first = format!("{prefix}data: {data}");
+    let body = format!("{first}{suffix}\n\n");
+    for cut in first.len()..=body.len() {
+        for tail_at_start in [false, true] {
+            let (before, after) = anthropic_tap_windows(&g, &body, cut, tail_at_start);
+            let counts = (n(&before, Metric::Detected), n(&after, Metric::Detected));
+            assert_eq!(counts.0 + counts.1, expected, "{body} at {cut}: {counts:?}");
+            if cut == first.len() {
+                assert_eq!(counts.0, 0, "{body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_waits_for_the_normalised_left_edge() {
+    let data = r#"{"delta":{"text":"\u200Bart now"},"#;
+    assert_anthropic_word_replay(data, "\"index\":0}", 0);
+    assert_anthropic_word_replay(data, "\"index\":1}", 1);
+}
+
+#[test]
+fn anthropic_tap_replays_a_word_separated_by_a_data_first_message_header() {
+    for data in [
+        r#"{"delta":{"text":"art now"}}"#,
+        r#"{"index":0,"delta":{"text":"art now"}}"#,
+    ] {
+        assert_anthropic_word_replay(data, "\nevent: message_delta", 1);
+    }
+}
+
+#[test]
+fn anthropic_bare_event_clears_a_message_delta_header() {
+    assert_anthropic_word_replay(
+        r#"{"delta":{"text":"art now"}}"#,
+        "\nevent: message_delta\nevent",
+        0,
+    );
+}
+
+#[test]
+fn anthropic_tap_counts_a_later_metadata_field_once_after_reclassification() {
+    assert_anthropic_word_replay(
+        r#"{"delta":{"stop_details":{"explanation":"done.","recommended_model":"other-model"}},"#,
+        "\"type\":\"message_delta\"}",
+        1,
+    );
+}
+
+#[test]
+fn anthropic_gate_screens_a_partial_delta_in_context_before_release() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "params": {"content.keywords": {"lists": {"words": ["art"]}}}
+        }"#,
+    )
+    .expect("open");
+    for (prefix, text, blocked) in [
+        ("c", "art now", false),
+        ("see ", "art now", true),
+        ("a", "rt now", true),
+    ] {
+        let body = format!(
+            "data: {{\"index\":0,\"delta\":{{\"text\":\"{prefix}\"}}}}\n\n\
+             data: {{\"delta\":{{\"text\":\"{text}\"}},"
+        );
+        let mut i = out_gate_input(body.as_bytes(), "anthropic_messages", SSE);
+        i.is_final = false;
+        let v = g.screen(&i, &mut Scratch::default());
+        if blocked {
+            assert!(
+                matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+                "{v:?}"
+            );
+        } else {
+            assert_eq!(v.decision, Decision::Abstain, "{v:?}");
+        }
+        // A held delta can wait for its real index, even if the default would block.
+        i.release_len = Some(0);
+        assert_eq!(
+            g.screen(&i, &mut Scratch::default()).decision,
+            Decision::Abstain
+        );
+    }
+}
+
+#[test]
+fn anthropic_gate_blocks_a_settled_word_before_a_held_pending_delta() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "params": {"content.keywords": {"lists": {"words": ["art"]}}}
+        }"#,
+    )
+    .expect("open");
+    let body = concat!(
+        "data: {\"index\":0,\"delta\":{\"text\":\"art now\"}}\n\n",
+        "data: {\"delta\":{\"text\":\"more\"},",
+    );
+    let mut i = out_gate_input(body.as_bytes(), "anthropic_messages", SSE);
+    i.is_final = false;
+    i.release_len = Some(0);
+    let v = g.screen(&i, &mut Scratch::default());
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn anthropic_tap_closes_message_metadata_when_its_type_arrives() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let body =
+        "data: {\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"},\"type\":\"message_delta\"}\n\n";
+    let closed_at = body.rfind('"').unwrap();
+    for cut in body.find("\"type\"").unwrap()..=body.len() {
+        for tail_at_start in [false, true] {
+            assert_eq!(
+                anthropic_tap_split(&g, body, cut, tail_at_start),
+                if cut <= closed_at { (0, 1) } else { (1, 0) },
+                "at {cut}, tail_at_start={tail_at_start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_waits_for_the_last_event_header_before_closing_a_block() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let first = concat!(
+        "data: {\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n",
+        "data: {\"index\":0}\nevent: content_block_stop\n",
+    );
+    for last in ["content_block_stop", "content_block_delta"] {
+        let event = format!("{first}event: {last}\n\n");
+        let body = format!("{event}data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n");
+        for cut in first.find("event:").unwrap()..=event.len() {
+            for tail_at_start in [false, true] {
+                let closed = cut == event.len() && last == "content_block_stop";
+                assert_eq!(
+                    anthropic_tap_split(&g, &body, cut, tail_at_start),
+                    if closed { (1, 0) } else { (0, 1) },
+                    "{last} at {cut}, tail_at_start={tail_at_start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_replays_a_bom_prefixed_delta_before_a_stop() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    for header in ["", "event: content_block_delta\n"] {
+        let first = format!(
+            "\u{feff}{header}data: {{\"index\":0,\"delta\":{{\"text\":\"pay 4111 1111 1111 1111\"}}}}\n\n"
+        );
+        let body = format!("{first}event: content_block_stop\ndata: {{\"index\":0}}\n\n");
+        assert_eq!(anthropic_tap_split(&g, &body, first.len(), false), (0, 1));
+    }
+}
+
+#[test]
+fn tap_retries_from_the_sse_boundary_when_the_leading_field_is_a_fragment() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let tail = b"data: fragment\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"pay 4111";
+    let mut i = out_input(b" 1111 1111 1111 now\"}}\n\n", Role::Tap, "anthropic", SSE);
+    i.prior_tail = tail;
+    let v = g.screen(&i, &mut Scratch::default());
+    assert_eq!(n(&v, Metric::WouldMask), 1, "{:?}", v.counts);
+}
+
 /// R33: a finding followed by more text inside PRIOR_TAIL was handled by the previous window and is not
 /// counted again.
 #[test]

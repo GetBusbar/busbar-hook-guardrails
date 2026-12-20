@@ -45,14 +45,28 @@ fn field_ok(field: &[u8], cd: u8) -> bool {
     check_digit(&[field]) == Some(cd)
 }
 
-/// A YYMMDD field: six digits with a possible month and day.
+/// A YYMMDD field: six digits with a calendar-valid month and day. Because MRZ dates omit the century,
+/// year `00` permits February 29 (for 2000).
 fn date_ok(d: &[u8]) -> bool {
     if d.len() != 6 || !d.iter().all(u8::is_ascii_digit) {
         return false;
     }
+    let year = (d[0] - b'0') * 10 + (d[1] - b'0');
     let month = (d[2] - b'0') * 10 + (d[3] - b'0');
     let day = (d[4] - b'0') * 10 + (d[5] - b'0');
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year.is_multiple_of(4) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
 fn sex_ok(c: u8) -> bool {
@@ -191,5 +205,18 @@ mod tests {
         assert_eq!(check_digit(&[b"740812"]), Some(b'2'));
         assert_eq!(check_digit(&[b"120415"]), Some(b'9'));
         assert_eq!(check_digit(&[b"a"]), None);
+    }
+
+    #[test]
+    fn calendar_dates_are_checked() {
+        assert!(date_ok(b"240229"));
+        assert!(date_ok(b"000229"));
+        assert!(date_ok(b"250430"));
+        assert!(!date_ok(b"250431"));
+        assert!(!date_ok(b"250229"));
+        assert!(!date_ok(b"250230"));
+        assert!(!date_ok(b"250010"));
+        assert!(!date_ok(b"251301"));
+        assert!(!date_ok(b"250100"));
     }
 }

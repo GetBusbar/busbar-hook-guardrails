@@ -14,11 +14,11 @@ pub const VALIDATORS: &[(&str, ValidatorFn)] = &[
     ("latam_rfc", latam_rfc),
 ];
 
-/// Days in a month (1-12), accounting for leap years in February.
-fn max_day(month: u32, leap_year: bool) -> u32 {
+/// Days in a month (1-12), with `leap` controlling whether February has 29 days.
+fn max_day(month: u32, leap: bool) -> u32 {
     match month {
         2 => {
-            if leap_year {
+            if leap {
                 29
             } else {
                 28
@@ -29,14 +29,9 @@ fn max_day(month: u32, leap_year: bool) -> u32 {
     }
 }
 
-/// `true` when `mm` is 1-12 and `dd` fits the month.
-fn plausible_date(mm: u32, dd: u32, leap_year: bool) -> bool {
-    (1..=12).contains(&mm) && (1..=max_day(mm, leap_year)).contains(&dd)
-}
-
-/// Whether a four-digit Gregorian year is a leap year.
-fn is_leap_year(year: u32) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+/// `true` when `mm` is 1-12 and `dd` fits the month (using `leap` for February).
+fn plausible_date(mm: u32, dd: u32, leap: bool) -> bool {
+    (1..=12).contains(&mm) && (1..=max_day(mm, leap)).contains(&dd)
 }
 
 /// A two-digit ASCII number from two bytes, `None` if either is not a digit.
@@ -139,15 +134,18 @@ pub fn latam_curp(b: &[u8]) -> bool {
     if !c[..4].iter().all(u8::is_ascii_uppercase) {
         return false;
     }
-    let (Some(yy), Some(mm), Some(dd)) = (two(c[4], c[5]), two(c[6], c[7]), two(c[8], c[9])) else {
+    let (Some(yy), Some(mm), Some(dd)) = (two(c[4], c[5]), two(c[6], c[7]), two(c[8], c[9]))
+    else {
         return false;
     };
-    let year = if c[16].is_ascii_digit() {
-        1900 + yy
+    // In RENAPO CURP, position 17 (`c[16]`) disambiguates the century: `0`-`9` for 1900-1999 (1900 is not
+    // a leap year) and `A`-`Z` for 2000-2099 (2000 is a leap year).
+    let leap = if yy == 0 {
+        c[16].is_ascii_uppercase()
     } else {
-        2000 + yy
+        yy.is_multiple_of(4)
     };
-    if !plausible_date(mm, dd, is_leap_year(year)) || !matches!(c[10], b'H' | b'M' | b'X') {
+    if !plausible_date(mm, dd, leap) || !matches!(c[10], b'H' | b'M' | b'X') {
         return false;
     }
     if !CURP_STATES.iter().any(|s| s[0] == c[11] && s[1] == c[12]) {
@@ -208,7 +206,8 @@ pub fn latam_rfc(b: &[u8]) -> bool {
     }
     let n = |a: char, b: char| (a as u32 - '0' as u32) * 10 + (b as u32 - '0' as u32);
     let yy = n(d[0], d[1]);
-    if !plausible_date(n(d[2], d[3]), n(d[4], d[5]), yy % 4 == 0) {
+    // RFC has no century indicator, so year 00 may be 2000 (a leap year).
+    if !plausible_date(n(d[2], d[3]), n(d[4], d[5]), yy.is_multiple_of(4)) {
         return false;
     }
     if !c[letters + 6..letters + 8]
@@ -284,6 +283,11 @@ mod tests {
         assert!(!latam_curp(b"HEGG560427MXXRRL04"));
         assert!(!latam_curp(b"HEGG560427QVZRRL04"));
         assert!(!latam_curp(b"HEGG560427MVZRRL0"));
+        // Leap-year February 29 validation, including century disambiguation for year 00 via position 17.
+        assert!(!latam_curp(b"HEGG550229MVZRRL01"));
+        assert!(latam_curp(b"HEGG560229MVZRRL08"));
+        assert!(!latam_curp(b"HEGG000229MVZRRL06"));
+        assert!(latam_curp(b"HEGG000229MVZRRLA6"));
     }
 
     // RFC vectors: GODE561231GR8 is the SAT documentation example for persona fisica; SAT970701NN3 is the

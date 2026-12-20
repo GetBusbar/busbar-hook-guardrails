@@ -840,6 +840,46 @@ fn a2a_tap_counts_finding_when_non_text_last_chunk_closes_artifact() {
 }
 
 #[test]
+fn unfinished_sse_counts_only_new_media_even_within_one_event() {
+    let cases: [(&dyn Adapter, &str, &str); 3] = [
+        (
+            &mcp::ADAPTER,
+            "/mcp",
+            r#"data: {"jsonrpc":"2.0","result":{"content":[{"type":"image","data":"AAAA"},{"type":"text","text":"later"},{"type":"image","data":"BBBB"}]}}"#,
+        ),
+        (
+            &openai_responses::ADAPTER,
+            "/v1/responses",
+            r#"data: {"type":"response.image_generation_call.partial_image","partial_image_b64":"AAAA","partial_image_index":0}"#,
+        ),
+        (
+            &openai_responses::ADAPTER,
+            "/v1/responses",
+            r#"data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"AAAA"},{"type":"image_generation_call","result":"BBBB"}]}}"#,
+        ),
+    ];
+    for (adapter, path, event) in cases {
+        let body = format!("{event}\n\n");
+        let mut cx = common::cx(Direction::Output, path, SSE);
+        let total = 1 + u32::from(event.contains("BBBB"));
+        let start = event.find("AAAA").expect("image");
+        for cut in start + 1..=start + 6 {
+            cx.prefix_len = 0;
+            cx.is_final = false;
+            let first = common::parse(adapter, &body.as_bytes()[..cut], &cx);
+            assert_eq!(first.opaque_parts, 1, "{event} at {cut}");
+            cx.prefix_len = cut;
+            cx.is_final = true;
+            let next = common::parse(adapter, body.as_bytes(), &cx);
+            assert_eq!(next.opaque_parts, total - 1, "{event} at {cut}");
+            if path == "/mcp" {
+                assert_eq!(find(&next, "later").kind, SpanKind::ToolResult);
+            }
+        }
+    }
+}
+
+#[test]
 fn openai_chat_schema_blocks_explicit_empty_reply_and_allows_multipart_json() {
     let settings = br#"{
         "rules": {"content.json-schema": {"mode": "enforce"}},
@@ -1357,4 +1397,49 @@ fn cohere_stream_unknown_event_with_event_header_and_no_deltas_fails() {
         SSE
     )
     .is_err());
+}
+
+#[test]
+fn document_replay_excludes_released_attachments_on_send() {
+    for (wire, body) in [
+        ("cohere", r#"{"images":["AAAA","BBBB"]}"#),
+        (
+            "openai_chat",
+            r#"{"messages":[{"content":[{"type":"image_url","image_url":"AAAA"},{"type":"input_audio","input_audio":"BBBB"}]}]}"#,
+        ),
+        (
+            "openai_responses",
+            r#"{"input":[{"content":[{"type":"input_image","image_url":"AAAA"},{"type":"input_image","image_url":"BBBB"}]}]}"#,
+        ),
+        (
+            "gemini",
+            r#"{"contents":[{"parts":[{"inlineData":{"data":"AAAA"}},{"fileData":{"fileUri":"BBBB"}}]}]}"#,
+        ),
+        (
+            "anthropic",
+            r#"{"messages":[{"content":[{"type":"document","source":{"type":"url","url":"AAAA"}},{"type":"tool_result","content":[{"type":"image","source":{"data":"BBBB"}}]}]}]}"#,
+        ),
+        (
+            "bedrock_converse",
+            r#"{"messages":[{"content":[{"image":{"source":{"bytes":"AAAA"}}},{"document":{"format":"pdf","source":{"bytes":"BBBB"}}}]}]}"#,
+        ),
+        (
+            "a2a",
+            r#"{"params":{"message":{"parts":[{"raw":"AAAA"},{"url":"BBBB"}]}}}"#,
+        ),
+    ] {
+        let adapter = busbar_hook_guardrails::adapters::for_format(wire).expect("adapter");
+        for (prefix_len, expected) in [
+            (0, 2),
+            (body.find("AAAA").expect("first") + 1, 1),
+            (body.find("BBBB").expect("second") + 1, 0),
+        ] {
+            let cx = Cx {
+                prefix_len,
+                ..common::cx(Direction::Send, CONVERSE, JSON)
+            };
+            let parsed = common::parse(adapter, body.as_bytes(), &cx);
+            assert_eq!(parsed.opaque_parts, expected, "{wire} at {prefix_len}");
+        }
+    }
 }

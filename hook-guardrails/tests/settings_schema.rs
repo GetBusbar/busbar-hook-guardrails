@@ -24,6 +24,17 @@ fn settings_schema_is_valid_json_and_lists_every_pack() {
 }
 
 #[test]
+fn split_finding_description_distinguishes_the_two_block_reasons() {
+    let schema: Value = serde_json::from_str(SCHEMA).expect("settings schema");
+    let description = schema["properties"]["split_finding"]["description"]
+        .as_str()
+        .expect("split_finding description");
+    assert!(description.contains("`split_unmasked`"));
+    assert!(description.contains("`count`") && description.contains("blocks"));
+    assert!(description.contains("`block`") && description.contains("split-specific"));
+}
+
+#[test]
 fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
     let schema: Value = serde_json::from_str(SCHEMA).expect("settings.schema.json is valid JSON");
     let actions: Vec<&str> = schema["$defs"]["action"]["enum"]

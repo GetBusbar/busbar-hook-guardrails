@@ -28,9 +28,9 @@ impl Adapter for OpenAiChat {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Send => parse_request(buf, out),
+            Direction::Send => parse_request(buf, cx.prefix_len, out),
             Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
-            Direction::Output => parse_response(buf, out),
+            Direction::Output => parse_response(buf, cx.prefix_len, out),
         }
     }
 }
@@ -65,6 +65,7 @@ struct Req<'b> {
     /// Legacy Completions `prompt` / `suffix` and Embeddings / Moderations `input`: new user text.
     input: Vec<JStr>,
     logprobs: bool,
+    prefix_len: usize,
     opaque: u32,
     /// Last opaque token-ID array slot counted under `prompt`/`input`
     /// (`(is_input, outer_array_idx_or_none)`), counting consecutive numbers in each array once in O(1).
@@ -117,7 +118,7 @@ impl<'a> Visitor<'a> for Req<'a> {
         if path_is(p, &["input", "*", "type"]) {
             // A Moderations part that is not text (`image_url`) is unscreened: count it.
             if &value(self.buf, s)[..] != b"text" {
-                self.opaque += 1;
+                self.opaque += u32::from(s.raw_start > self.prefix_len);
             }
             return;
         }
@@ -151,7 +152,7 @@ impl<'a> Visitor<'a> for Req<'a> {
             // `video_url`) is unscreened: count it.
             let t = value(self.buf, s);
             if !matches!(&t[..], b"text" | b"refusal") {
-                self.opaque += 1;
+                self.opaque += u32::from(s.raw_start > self.prefix_len);
             }
         }
     }
@@ -183,7 +184,9 @@ impl<'a> Visitor<'a> for Req<'a> {
             if let Some(slot) = slot {
                 if self.last_opaque_token_array != Some(slot) {
                     self.last_opaque_token_array = Some(slot);
-                    self.opaque += 1;
+                    // The walker reports the first ID once its delimiter is visible.
+                    self.opaque +=
+                        u32::from(super::buf_end_offset(self.buf, raw) >= self.prefix_len);
                 }
             }
         }
@@ -199,7 +202,7 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
-fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Req {
         buf,
         pending: Vec::new(),
@@ -208,6 +211,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         prediction: Vec::new(),
         input: Vec::new(),
         logprobs: false,
+        prefix_len,
         opaque: 0,
         last_opaque_token_array: None,
         known: false,
@@ -312,6 +316,8 @@ fn push_logprob_token(out: &mut Parsed, buf: &[u8], s: JStr) {
 }
 
 enum RespItem {
+    /// Legacy Completions `choices[c].text`.
+    LegacyText(JStr),
     /// `choices[c].message.content` or `choices[c].message.content[*].text`.
     ChoiceContent(u32, JStr),
     /// Explicit empty `choices[c].message.content: []`.
@@ -334,6 +340,7 @@ struct Resp {
     seen_part_text: HashSet<(u32, u32)>,
     /// A choice carried repeated `message.content` (or part `text`) members.
     duplicate_content: bool,
+    prefix_len: usize,
     /// Audio output (`message.audio.data`): base64 audio that can't be screened.
     opaque: u32,
     /// Non-empty `choices[].logprobs.(content|refusal)` entry seen on this response.
@@ -406,8 +413,7 @@ impl<'a> Visitor<'a> for Resp {
             return;
         }
         if path_is(p, &["choices", "*", "text"]) {
-            // Legacy Completions: the choice's text.
-            self.found.push(RespItem::Other(SpanKind::Assistant, s));
+            self.found.push(RespItem::LegacyText(s));
             return;
         }
         if path_is(p, &["text"]) {
@@ -438,7 +444,9 @@ impl<'a> Visitor<'a> for Resp {
                 }
             }
             _ => match choice_field(rest) {
-                Some(ChoiceField::AudioData) => self.opaque += 1,
+                Some(ChoiceField::AudioData) => {
+                    self.opaque += u32::from(s.raw_start > self.prefix_len)
+                }
                 Some(ChoiceField::Refusal) => {
                     self.found.push(RespItem::Other(SpanKind::Assistant, s))
                 }
@@ -457,7 +465,7 @@ impl<'a> Visitor<'a> for Resp {
     }
 }
 
-fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_response(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Resp {
         found: Vec::new(),
         empty_content_arr: None,
@@ -465,6 +473,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         in_content_arr: None,
         seen_part_text: HashSet::new(),
         duplicate_content: false,
+        prefix_len,
         opaque: 0,
         has_logprobs: false,
         known: false,
@@ -480,13 +489,16 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     let mut content_streams: HashMap<u32, usize> = HashMap::new();
     for item in &v.found {
         match *item {
+            RespItem::LegacyText(s) => {
+                super::push_snapshot(out, buf, s, SpanKind::Assistant, true, false, true)
+            }
             RespItem::ChoiceContent(c, s) => {
                 let i = *content_streams.entry(c).or_insert_with(|| {
                     out.streams
                         .push(Stream::new(SpanKind::Assistant, true, false));
                     out.streams.len() - 1
                 });
-                push_json(&mut out.streams[i], buf, s);
+                super::push_snapshot_text(&mut out.streams[i], buf, s);
             }
             RespItem::EmptyChoiceContent(c) => {
                 content_streams.entry(c).or_insert_with(|| {
@@ -524,6 +536,7 @@ struct Ev<'j> {
     tools: &'j mut HashMap<u32, HashSet<u128>>,
     /// Wire offset where this SSE event starts in `buf`.
     ev_at: usize,
+    prefix_len: usize,
     choice: u32,
     tool: u32,
     finish: bool,
@@ -702,7 +715,9 @@ impl<'a> Visitor<'a> for Ev<'_> {
                 }
             }
             _ => match choice_field(rest) {
-                Some(ChoiceField::AudioData) => self.out.opaque_parts += 1,
+                Some(ChoiceField::AudioData) => {
+                    self.out.opaque_parts += u32::from(s.raw_start > self.prefix_len)
+                }
                 Some(ChoiceField::Refusal) => self.pending.push((K_REFUSAL, 0, s)),
                 Some(ChoiceField::Transcript) => self.pending.push((K_AUDIO, 0, s)),
                 Some(ChoiceField::Reasoning) => self.pending.push((K_REASONING, 0, s)),
@@ -723,13 +738,13 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
-        let prev_opaque = out.opaque_parts;
         let mut v = Ev {
             joiner: &mut joiner,
             out: &mut *out,
             buf,
             tools: &mut tools,
             ev_at: ev.data_start,
+            prefix_len: cx.prefix_len,
             choice: 0,
             tool: 0,
             finish: false,
@@ -758,9 +773,6 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         // A truncated event never closed its choice.
         v.flush_choice();
-        if ev.data_end <= cx.prefix_len {
-            out.opaque_parts = prev_opaque;
-        }
     }
     ensure_sse_events(
         buf,

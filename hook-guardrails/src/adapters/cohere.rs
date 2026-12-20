@@ -40,8 +40,8 @@ use std::borrow::Cow;
 
 use super::{
     ensure_sse_events, is_schema_desc, is_top_key, key, last_at_by, last_key, last_role, mark_meta,
-    push_single, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx,
-    Joiner, ParseError, Parsed,
+    push_single, reorder_streams_by_key, set_index, sse_events, tag_msg, value, walk_one,
+    walk_sse_event_raw, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -59,7 +59,7 @@ impl Adapter for Cohere {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Send => parse_request(buf, out),
+            Direction::Send => parse_request(buf, cx.prefix_len, out),
             Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
             Direction::Output => parse_response(buf, out),
         }
@@ -112,6 +112,7 @@ struct Req<'b> {
     v1_roles: Vec<(u32, Cow<'b, [u8]>)>,
     history: Vec<(u32, Which, JStr)>,
     logprobs: bool,
+    prefix_len: usize,
     opaque: u32,
     /// A top-level key this adapter reads was seen.
     known: bool,
@@ -182,13 +183,13 @@ impl<'a> Visitor<'a> for Req<'a> {
                 } else if path_is(p, &["inputs", "*", "content", "*", "type"])
                     && &value(self.buf, s)[..] != b"text"
                 {
-                    self.opaque += 1;
+                    self.opaque += u32::from(s.raw_start > self.prefix_len);
                 }
                 return;
             }
             Some(PathSeg::Key(b"images")) => {
                 if path_is(p, &["images", "*"]) {
-                    self.opaque += 1;
+                    self.opaque += u32::from(s.raw_start > self.prefix_len);
                 }
                 return;
             }
@@ -227,7 +228,7 @@ impl<'a> Visitor<'a> for Req<'a> {
             && !matches!(&value(self.buf, s)[..], b"text" | b"thinking" | b"document")
         {
             // Every part that is not read above (`image_url`, and any other type) is unscreened: count it.
-            self.opaque += 1;
+            self.opaque += u32::from(s.raw_start > self.prefix_len);
         }
     }
 
@@ -269,7 +270,7 @@ fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
     last_at_by(roles, i, || work(1)).map_or(b"user".as_slice(), |r| &r[..])
 }
 
-fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Req {
         buf,
         pending: Vec::new(),
@@ -280,6 +281,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         v1_roles: Vec::new(),
         history: Vec::new(),
         logprobs: false,
+        prefix_len,
         opaque: 0,
         known: false,
     };
@@ -413,7 +415,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     }
     let reply_from = out.streams.len();
     for &(kind, s) in &v.found {
-        push_single(out, buf, s, kind, true, false);
+        super::push_snapshot(out, buf, s, kind, true, false, true);
     }
     tag_msg(out, reply_from, Some(0));
     for &s in &v.cites {
@@ -550,6 +552,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     // closed since): `message-end` closes these only, so repeated `message-end` events don't each walk every
     // stream.
     let mut opened: Vec<usize> = Vec::new();
+    let mut text_blocks: Vec<(u32, usize)> = Vec::new();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
@@ -600,9 +603,16 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                     continue;
                 }
             };
+            let prev_len = out.streams.len();
             let (i, was_open) = joiner.push(out, buf, k, kind, false, s);
             if !was_open {
                 opened.push(i);
+            }
+            if d == Delta::Text {
+                out.streams[i].msg = Some(0);
+                if i == prev_len {
+                    text_blocks.push((idx, i));
+                }
             }
         }
         match ty {
@@ -627,6 +637,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         saw_event,
         "cohere sse: non-empty body produced no events",
     )?;
+    reorder_streams_by_key(out, text_blocks);
     Ok(())
 }
 
@@ -926,5 +937,20 @@ mod tests {
             "application/json",
         );
         assert_eq!(out.opaque_parts, 1);
+    }
+
+    #[test]
+    fn streamed_text_blocks_share_reply_msg_id_in_index_order() {
+        let body = concat!(
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":1,\"delta\":{\"message\":{\"content\":{\"text\":\"1}\"}}}}\n\n",
+            "event: content-delta\ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"{\\\"a\\\":\"}}}}\n\n",
+            "event: message-end\ndata: {\"type\":\"message-end\"}\n\n",
+        );
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[0].msg, Some(0));
+        assert_eq!(out.streams[1].msg, Some(0));
+        assert_eq!(out.streams[0].text, b"{\"a\":");
+        assert_eq!(out.streams[1].text, b"1}");
     }
 }

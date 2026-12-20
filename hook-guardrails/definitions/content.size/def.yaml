@@ -36,7 +36,8 @@ guarantee: >
   the adapter found (characters are UTF-8 characters, JSON escapes resolved); other content (images, tool
   definitions, parameters) is not counted. A request the adapter cannot parse is not checked against any
   limit: a gate fails it as malformed, a tap counts it as unscreened.
-  Params that set no limit are refused at open. Naming the guardrail in `rules` without params is refused at
-  open; enabled only through a pack or a broad selector with no params, it opens inactive and reports nothing
-  until the operator sets them.
+  Params that set no limit are refused at open.
+  Explicitly enabling this guardrail in `rules` without params fails at open. A rule disabled with
+  `action: off` needs no params. When selected only through a pack or a broad selector, the guardrail
+  stays inactive until configured.
 corpus: corpus/content.size/

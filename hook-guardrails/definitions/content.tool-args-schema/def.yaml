@@ -8,7 +8,10 @@ description: >
   Bedrock Converse toolUse);
   at send it checks MCP `tools/call` requests. Configure `params."content.tool-args-schema"` as
   `{"tools": {"<tool name>": <JSON Schema>}, "unknown_tools": "allow"|"block"}`. At output this guardrail
-  needs enforce mode and `whole`, because a call is only checkable once its arguments are complete.
+  requires complete delivery because a call is only checkable once its arguments are complete: enforcing gates
+  require `whole` (failing closed on partial or continued windows), while monitor-mode taps validate complete
+  output delivered in a single final window with an empty prior tail (reporting findings without blocking) and
+  count `needs_whole` otherwise.
 applies_to:
   directions: [send, output]
   kinds: [tool_call, tool_args]
@@ -41,7 +44,8 @@ guarantee: >
   a send body is always checked in full. Content nested too deeply to parse, or JSON that a lenient receiver
   reads but a strict parser refuses (a lone surrogate escape, NaN, a raw control character), is reported as
   args-invalid. At send only MCP tools/call is checked; model tool calls in conversation history are not.
-  Params that configure no tool are refused at open. Naming the guardrail in `rules` without params is refused
-  at open; enabled only through a pack or a broad selector with no params, it opens inactive and reports
-  nothing until the operator sets them.
+  Params that configure no tool are refused at open.
+  Explicitly enabling this guardrail in `rules` without params fails at open. A rule disabled with
+  `action: off` needs no params. When selected only through a pack or a broad selector, the guardrail
+  stays inactive until configured.
 corpus: corpus/content.tool-args-schema/

@@ -167,7 +167,8 @@ struct AssembledCall {
     args: String,
     has_args: bool,
     complete: bool,
-    already_judged: bool,
+    /// The last complete Responses call walked at this output index, excluding status metadata.
+    judged: Option<Vec<u8>>,
 }
 
 impl StreamAssembler {
@@ -262,10 +263,51 @@ impl StreamAssembler {
         }
     }
 
+    /// Deliver a complete Responses item to the ordinary walker once. A later snapshot may
+    /// introduce a call or change its arguments, so the index alone cannot establish equality.
+    fn response_item(&mut self, idx: u32, item: &mut Value) {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            return;
+        };
+        let ty = item.get("type").and_then(Value::as_str);
+        let args = match ty {
+            Some("function_call" | "mcp_call") => item.get("arguments"),
+            Some("custom_tool_call") => item.get("input"),
+            _ => return,
+        };
+        let fields = (ty, item.get("id"), item.get("call_id"), name, args);
+        let Ok(snapshot) = serde_json::to_vec(&fields) else {
+            self.invalid = true;
+            return;
+        };
+        let key = (2, idx, 0);
+        if let Some(previous) = self.calls.get(&key).and_then(|c| c.judged.as_ref()) {
+            if *previous == snapshot {
+                // Only remove this duplicate from the local event. Sibling calls still need checking.
+                *item = Value::Null;
+                return;
+            }
+        }
+        // Replace any accumulated fragments with the complete snapshot under the same budget.
+        if let Some(call) = self.calls.remove(&key) {
+            self.total_bytes -=
+                call.name.len() + call.args.len() + call.judged.map_or(0, |s| s.len());
+        }
+        if self.total_bytes.saturating_add(snapshot.len()) > MAX_ASSEMBLED_BYTES {
+            self.exhausted = true;
+            return;
+        }
+        let len = snapshot.len();
+        if let Some(call) = self.entry_mut(key) {
+            call.judged = Some(snapshot);
+            self.total_bytes += len;
+        }
+    }
+
     /// Observe one streamed output event. Returns `true` when this event is a streamed tool-call delta/control
     /// event fully handled by the assembler (so `walk` should not double-judge it).
-    fn observe(&mut self, v: &Value, ev_name: Option<&[u8]>) -> bool {
-        let Some(m) = v.as_object() else {
+    fn observe(&mut self, v: &mut Value, ev_name: Option<&[u8]>) -> bool {
+        let Some(m) = v.as_object_mut() else {
             return false;
         };
         // Family 0: OpenAI Chat `choices[].delta.{tool_calls, function_call}`.
@@ -483,10 +525,21 @@ impl StreamAssembler {
                     let Some(idx) = self.stream_index(m.get("output_index"), 0) else {
                         return true;
                     };
-                    if let Some(entry) = self.calls.get_mut(&(2, idx, 0)) {
-                        entry.already_judged = true;
+                    if let Some(item) = m.get_mut("item") {
+                        self.response_item(idx, item);
                     }
-                    // Let `walk` judge the complete `output_item.done` item once.
+                    return false;
+                }
+                "response.completed" | "response.incomplete" | "response.failed" => {
+                    if let Some(items) = m
+                        .get_mut("response")
+                        .and_then(|r| r.get_mut("output"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        for (idx, item) in items.iter_mut().enumerate() {
+                            self.response_item(idx as u32, item);
+                        }
+                    }
                     return false;
                 }
                 // Family 4: Cohere v2 SSE (`tool-call-start` / `tool-call-delta` / `tool-call-end` / `message-end`).
@@ -622,7 +675,7 @@ impl StreamAssembler {
                 *exhausted = true;
                 return;
             }
-            if call.already_judged {
+            if call.judged.is_some() {
                 continue;
             }
             if call.name.is_empty() {
@@ -723,6 +776,9 @@ impl Instance {
         }
         match v {
             Value::Array(a) => {
+                if dir == Direction::Send && depth > 0 {
+                    return;
+                }
                 for x in a {
                     self.walk(x, dir, depth + 1, partial, out, exhausted);
                 }
@@ -733,101 +789,94 @@ impl Instance {
                         if let Some(p) = m.get("params").and_then(|x| x.as_object()) {
                             if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
                                 self.judge(name, p.get("arguments"), partial, out, exhausted);
-                                return;
                             }
                         }
                     }
-                } else {
-                    // OpenAI chat tool_calls[].function / custom, Responses/Anthropic/Gemini/Bedrock shapes.
-                    if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
-                        if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                            if f.contains_key("arguments") {
-                                self.judge(name, f.get("arguments"), partial, out, exhausted);
-                                return;
-                            }
-                        }
-                    }
-                    if let Some(c) = m.get("custom").and_then(|x| x.as_object()) {
-                        if let Some(name) = c.get("name").and_then(|x| x.as_str()) {
-                            self.judge(name, c.get("input"), partial, out, exhausted);
+                    // On send, only top-level MCP JSON-RPC envelopes (single object or batch array
+                    // elements) can be actual calls; never recurse into nested objects such as LLM
+                    // request bodies, tool parameter schema examples, or notification payloads.
+                    return;
+                }
+                // OpenAI chat tool_calls[].function, Responses/Anthropic/Gemini/Bedrock shapes.
+                if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
+                    if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                        if f.contains_key("arguments") {
+                            self.judge(name, f.get("arguments"), partial, out, exhausted);
                             return;
-                        }
-                    }
-                    let ty = m.get("type").and_then(|x| x.as_str());
-                    if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
-                        // A typed call block is a call even when its arguments key is missing (judged as `{}`).
-                        match ty {
-                            Some("tool_use")
-                            | Some("server_tool_use")
-                            | Some("mcp_tool_use")
-                            | Some("custom_tool_call") => {
-                                self.judge(name, m.get("input"), partial, out, exhausted);
-                                return;
-                            }
-                            Some("function_call") | Some("mcp_call") => {
-                                self.judge(name, m.get("arguments"), partial, out, exhausted);
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    for key in ["functionCall", "function_call"] {
-                        if let Some(f) = m.get(key).and_then(|x| x.as_object()) {
-                            if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                                self.judge(
-                                    name,
-                                    f.get("args").or_else(|| f.get("arguments")),
-                                    partial,
-                                    out,
-                                    exhausted,
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    // Bedrock Converse `toolUse {toolUseId, name, input}`.
-                    if let Some(f) = m.get("toolUse").and_then(|x| x.as_object()) {
-                        if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                            self.judge(name, f.get("input"), partial, out, exhausted);
-                            return;
-                        }
-                    }
-                    // Cohere v1 `tool_calls: [{"name": "...", "parameters": {...}}]` (no nested `function`/`custom`).
-                    if let Some(Value::Array(calls)) = m.get("tool_calls") {
-                        for c in calls {
-                            if let Some(co) = c.as_object() {
-                                if !co.contains_key("function") && !co.contains_key("custom") {
-                                    if let Some(name) = co.get("name").and_then(|x| x.as_str()) {
-                                        self.judge(
-                                            name,
-                                            co.get("parameters"),
-                                            partial,
-                                            out,
-                                            exhausted,
-                                        );
-                                    }
-                                }
-                            }
                         }
                     }
                 }
+                let ty = m.get("type").and_then(|x| x.as_str());
+                if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
+                    // A typed call block is a call even when its arguments key is missing (judged as `{}`).
+                    match ty {
+                        Some("tool_use")
+                        | Some("server_tool_use")
+                        | Some("mcp_tool_use")
+                        | Some("custom_tool_call") => {
+                            self.judge(name, m.get("input"), partial, out, exhausted);
+                            return;
+                        }
+                        Some("function_call") | Some("mcp_call") => {
+                            self.judge(name, m.get("arguments"), partial, out, exhausted);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                for key in ["functionCall", "function_call"] {
+                    if let Some(f) = m.get(key).and_then(|x| x.as_object()) {
+                        if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                            self.judge(
+                                name,
+                                f.get("args").or_else(|| f.get("arguments")),
+                                partial,
+                                out,
+                                exhausted,
+                            );
+                            return;
+                        }
+                    }
+                }
+                // Bedrock Converse `toolUse {toolUseId, name, input}`.
+                if let Some(f) = m.get("toolUse").and_then(|x| x.as_object()) {
+                    if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                        self.judge(name, f.get("input"), partial, out, exhausted);
+                        return;
+                    }
+                }
                 for (k, x) in m {
+                    if crate::modules::is_tool_data(k) {
+                        continue;
+                    }
                     // Only a model stream has deltas and start events (Bedrock `contentBlockStart.start` names
-                    // the call before its input arrives): at send the body is the caller's, so nothing in it
-                    // relaxes the check.
-                    let streamed = dir == Direction::Output && (k == "delta" || k == "start");
-                    if dir == Direction::Output && k == "tool_calls" {
+                    // the call before its input arrives).
+                    let streamed = k == "delta" || k == "start";
+                    if k == "tool_calls" {
                         if let Value::Array(calls) = x {
                             for c in calls {
-                                if let Some(co) = c.as_object() {
-                                    if !co.contains_key("function")
-                                        && !co.contains_key("custom")
-                                        && co.get("name").and_then(|v| v.as_str()).is_some()
-                                    {
+                                if out.len() >= MAX_CALLS {
+                                    *exhausted = true;
+                                    return;
+                                }
+                                // A function sibling (including null) cannot hide a custom call.
+                                // If both objects are present, walk the function as well.
+                                let has_function = c.get("function").is_some_and(Value::is_object);
+                                if let Some(custom) = c.get("custom") {
+                                    if let Some(name) = custom.get("name").and_then(Value::as_str) {
+                                        self.judge(name, custom.get("input"), partial, out, exhausted);
+                                        if !has_function {
+                                            continue;
+                                        }
+                                    }
+                                } else if !has_function {
+                                    // Cohere v1 places name and parameters directly on the item.
+                                    if let Some(name) = c.get("name").and_then(Value::as_str) {
+                                        self.judge(name, c.get("parameters"), partial, out, exhausted);
                                         continue;
                                     }
                                 }
-                                self.walk(c, dir, depth + 1, partial || streamed, out, exhausted);
+                                self.walk(c, dir, depth + 1, partial, out, exhausted);
                             }
                             continue;
                         }
@@ -842,7 +891,7 @@ impl Instance {
     /// Walk one parsed document or streamed event, routing streamed output deltas through `asm`.
     fn event_streamed(
         &self,
-        v: &Value,
+        v: &mut Value,
         ev_name: Option<&[u8]>,
         dir: Direction,
         asm: &mut StreamAssembler,
@@ -929,16 +978,23 @@ impl Instance {
             let mut asm = StreamAssembler::default();
             for payload in event_stream_payloads(cx.bytes, cx.prefix_len) {
                 match parse_bounded_value(payload, &mut remaining_nodes) {
-                    Ok(v) => {
-                        self.event_streamed(&v, None, cx.direction, &mut asm, out, &mut exhausted);
+                    Ok(mut v) => {
+                        self.event_streamed(
+                            &mut v,
+                            None,
+                            cx.direction,
+                            &mut asm,
+                            out,
+                            &mut exhausted,
+                        );
                         if let Some(d) = v
                             .get("bytes")
                             .and_then(Value::as_str)
                             .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok())
                         {
                             match parse_bounded_value(&d, &mut remaining_nodes) {
-                                Ok(inner) => self.event_streamed(
-                                    &inner,
+                                Ok(mut inner) => self.event_streamed(
+                                    &mut inner,
                                     None,
                                     cx.direction,
                                     &mut asm,
@@ -1098,7 +1154,9 @@ impl Instance {
                 continue;
             }
             match parse_bounded_value(line, &mut remaining_nodes) {
-                Ok(v) => self.event_streamed(&v, None, cx.direction, &mut asm, out, &mut exhausted),
+                Ok(mut v) => {
+                    self.event_streamed(&mut v, None, cx.direction, &mut asm, out, &mut exhausted)
+                }
                 Err((_, true)) => {
                     exhausted = true;
                     break;
@@ -1163,9 +1221,9 @@ impl Instance {
             if at_end || line.is_empty() {
                 if has_data && ev_end > cx.prefix_len && data.trim_ascii() != b"[DONE]" {
                     match parse_bounded_value(&data, remaining_nodes) {
-                        Ok(v) => {
+                        Ok(mut v) => {
                             self.event_streamed(
-                                &v,
+                                &mut v,
                                 ev_name,
                                 cx.direction,
                                 &mut asm,
@@ -1476,10 +1534,10 @@ mod tests {
         let absent = json!({"jsonrpc": "2.0", "id": 1, "type": "response.output_item.added",
             "method": "tools/call", "params": {"name": "get_weather"}});
         assert_eq!(run(&*m, Direction::Send, &absent), ["args-invalid"]);
-        // Or wraps the request in a `delta` member.
-        let wrapped = json!({"delta": {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "get_weather", "arguments": "{\"ci"}}});
-        assert_eq!(run(&*m, Direction::Send, &wrapped), ["args-invalid"]);
+        // Or adds a `delta` field alongside a top-level `tools/call`.
+        let with_delta = json!({"jsonrpc": "2.0", "id": 1, "delta": {}, "method": "tools/call",
+            "params": {"name": "get_weather", "arguments": "{\"ci"}});
+        assert_eq!(run(&*m, Direction::Send, &with_delta), ["args-invalid"]);
     }
 
     #[test]
@@ -1960,5 +2018,70 @@ mod tests {
             m.check_call_with_sha256_checked(&cx, None, &mut out),
             ModuleOutcome::BudgetExhausted
         );
+    }
+
+    #[test]
+    fn non_tools_call_jsonrpc_envelope_does_not_descend_into_nested_examples() {
+        let block = inst(params("block")).unwrap();
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+                "data": {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "not_a_real_call", "arguments": {"bad": 1}}
+                }
+            }
+        });
+        assert!(run(&*block, Direction::Send, &notif).is_empty());
+
+        // Batch containing both a notification with an example and a real tools/call still checks the real call.
+        let batch = json!([
+            notif,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_weather", "arguments": {"city": 123}}
+            }
+        ]);
+        assert_eq!(run(&*block, Direction::Send, &batch), ["args-invalid"]);
+
+        // Ordinary LLM request data containing embedded `tools/call` examples (e.g. inside tool
+        // parameter schema examples or message content) is never interpreted as an MCP call.
+        let llm_req = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "method": "tools/call",
+                        "params": {"name": "unknown_example", "arguments": {"bad": 1}}
+                    }
+                }
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "send_rpc",
+                        "parameters": {
+                            "type": "object",
+                            "examples": [
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "method": "tools/call",
+                                    "params": {"name": "get_weather", "arguments": {"city": 123}}
+                                }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+        assert!(run(&*block, Direction::Send, &llm_req).is_empty());
     }
 }

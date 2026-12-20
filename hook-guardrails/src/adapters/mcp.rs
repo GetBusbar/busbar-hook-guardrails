@@ -73,11 +73,7 @@ impl Adapter for Mcp {
                 if !matches!(first, None | Some(b'{') | Some(b'[')) {
                     continue;
                 }
-                let prev_opaque = out.opaque_parts;
-                parse_body(buf, ev.data_start, ev.data_end, send, ev.complete, out)?;
-                if ev.data_end <= cx.prefix_len {
-                    out.opaque_parts = prev_opaque;
-                }
+                parse_body(buf, ev.data_start, ev.data_end, cx, ev.complete, out)?;
             }
             ensure_sse_events(
                 buf,
@@ -87,7 +83,7 @@ impl Adapter for Mcp {
             )?;
             return Ok(());
         }
-        parse_body(buf, 0, buf.len(), send, false, out)
+        parse_body(buf, 0, buf.len(), cx, false, out)
     }
 }
 
@@ -96,7 +92,7 @@ fn parse_body(
     buf: &[u8],
     start: usize,
     end: usize,
-    send: bool,
+    cx: &Cx<'_>,
     complete_event: bool,
     out: &mut Parsed,
 ) -> Result<(), ParseError> {
@@ -117,7 +113,8 @@ fn parse_body(
     let mut v = Msg {
         buf: b,
         out,
-        send,
+        send: cx.direction == Direction::Send,
+        prefix_len: cx.prefix_len,
         base,
         stack: Vec::with_capacity(16),
         next_id: 0,
@@ -244,6 +241,7 @@ struct Msg<'b, 'o> {
     buf: &'b [u8],
     out: &'o mut Parsed,
     send: bool,
+    prefix_len: usize,
     /// Path depth of a message: 0 for a single message, 1 inside a batch.
     base: usize,
     /// Ids of the open containers.
@@ -271,7 +269,7 @@ impl<'b> Msg<'b, '_> {
             Piece::Text => self.push(s, kind),
             Piece::Url => self.push(s, SpanKind::Url),
             Piece::Desc => self.push(s, SpanKind::ToolDescription),
-            Piece::Opaque => self.out.opaque_parts += 1,
+            Piece::Opaque => self.out.opaque_parts += u32::from(s.raw_start > self.prefix_len),
             Piece::Blob => self.blobs.push((owner, s)),
             Piece::Mime => {
                 if is_text_media(&value(self.buf, s)) {
@@ -397,8 +395,10 @@ impl<'b> Msg<'b, '_> {
         let blobs = std::mem::take(&mut self.blobs);
         for &(owner, s) in &blobs {
             work(1);
-            if !self.text_owners.contains(&owner) {
-                self.out.opaque_parts += 1;
+            // Only the first window containing the opening quote counts a blob.
+            // A complete text blob still needs decoding, including on replay.
+            if !s.complete || !self.text_owners.contains(&owner) {
+                self.out.opaque_parts += u32::from(s.raw_start > self.prefix_len);
                 continue;
             }
             push_base64_single(
@@ -597,6 +597,7 @@ mod tests {
             buf,
             out: &mut out,
             send: true,
+            prefix_len: 0,
             base: 1,
             stack: Vec::new(),
             next_id: 0,

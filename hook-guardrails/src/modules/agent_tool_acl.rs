@@ -45,8 +45,11 @@ const MAX_GLOB_LEN: usize = 256;
 const MAX_CALLS: usize = 4096;
 const MAX_JOINED_NAME_LEN: usize = 65_536;
 
-/// Keys whose subtree holds arguments or definitions, never calls.
-const SKIP_KEYS: [&str; 5] = ["input", "arguments", "args", "parameters", "tools"];
+/// Neither argument values nor response data are invocation envelopes.
+fn skip_key(key: &str) -> bool {
+    matches!(key, "input" | "arguments" | "args" | "parameters")
+        || crate::modules::is_tool_data(key)
+}
 
 enum Policy {
     /// No params: nothing to enforce.
@@ -686,7 +689,7 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
         let mut bytes: Option<String> = None;
         let mut has_func_or_custom = false;
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
-            if SKIP_KEYS.contains(&k.as_ref()) {
+            if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "type" {
                 ty = map.next_value_seed(OptStringSeed)?;
@@ -700,8 +703,9 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
                 map.next_value_seed(ToolCallsArraySeed { state: self.state })?;
             } else if matches!(
                 k.as_ref(),
-                "function" | "function_call" | "functionCall" | "toolUse" | "custom"
-            ) {
+                "function" | "function_call" | "functionCall" | "toolUse"
+            ) || (self.in_tool_call_item && k == "custom")
+            {
                 if self.in_tool_call_item && (k == "function" || k == "custom") {
                     has_func_or_custom = true;
                 }
@@ -934,7 +938,7 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
         let mut delta_calls: Vec<DeltaToolCall> = Vec::new();
         let mut delta_func_name: Option<String> = None;
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
-            if SKIP_KEYS.contains(&k.as_ref()) {
+            if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "index" {
                 choice_idx = map.next_value_seed(StreamIndexSeed)?;
@@ -946,7 +950,7 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
                 })?;
             } else if matches!(
                 k.as_ref(),
-                "function" | "function_call" | "functionCall" | "toolUse" | "custom"
+                "function" | "function_call" | "functionCall" | "toolUse"
             ) {
                 let (child_name, _) = map.next_value_seed(LlmSeed {
                     state: self.state,
@@ -1067,7 +1071,7 @@ impl<'de> serde::de::Visitor<'de> for DeltaSeed<'_, '_> {
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
-            if SKIP_KEYS.contains(&k.as_ref()) {
+            if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "tool_calls" {
                 map.next_value_seed(DeltaToolCallsSeed {
@@ -1083,10 +1087,7 @@ impl<'de> serde::de::Visitor<'de> for DeltaSeed<'_, '_> {
                 if let Some(n) = fn_name {
                     *self.func_name = Some(n);
                 }
-            } else if matches!(
-                k.as_ref(),
-                "function" | "functionCall" | "toolUse" | "custom"
-            ) {
+            } else if matches!(k.as_ref(), "function" | "functionCall" | "toolUse") {
                 let (child_name, _) = map.next_value_seed(LlmSeed {
                     state: self.state,
                     capture_bytes: false,
@@ -1870,5 +1871,35 @@ mod tests {
         }
         body.push_str(r#"]}}"#);
         assert!(!blocked(deny(&["rm"]), Direction::Send, JSON, &body));
+    }
+
+    #[test]
+    fn unindexed_repeated_name_under_same_id_fails_safe_on_concatenation() {
+        // Unindexed fragments sharing an ID (`ls`, `ls`) are evaluated both individually (`ls`) and
+        // concatenated (`lsls`), so a concatenating client cannot bypass an allow-list or deny-list
+        // with a doubled name.
+        let repeated = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"p\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"\\\"a\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(blocked(allow(&["ls"]), Direction::Output, SSE, repeated));
+        assert!(blocked(deny(&["lsls"]), Direction::Output, SSE, repeated));
+        assert!(blocked(deny(&["ls"]), Direction::Output, SSE, repeated));
+        assert!(!blocked(
+            allow(&["ls", "lsls"]),
+            Direction::Output,
+            SSE,
+            repeated
+        ));
+
+        // Indexed calls still concatenate repeated fragments (e.g. `aa` + `aa` -> `aaaa`).
+        let indexed = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"aa\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"aa\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(blocked(deny(&["aaaa"]), Direction::Output, SSE, indexed));
+        assert!(!blocked(allow(&["aaaa"]), Direction::Output, SSE, indexed));
     }
 }

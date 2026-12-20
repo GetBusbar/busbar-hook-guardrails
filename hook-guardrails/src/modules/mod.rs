@@ -130,7 +130,7 @@ pub trait ModuleInstance: Send + Sync {
     fn requires_structured(&self, _dir: Direction) -> bool {
         false
     }
-    /// Whether this module requires structured protocol parsing for `(dir, path)` at a gate.
+    /// Whether this module requires structured protocol parsing for `(dir, path)`.
     fn requires_structured_for(&self, dir: Direction, _path: &str) -> bool {
         self.requires_structured(dir)
     }
@@ -205,7 +205,7 @@ impl ModuleInstance for Inert {
     }
 }
 
-/// `s` in the form the engine's scan text holds it (per-character NFKC, default-ignorable characters dropped,
+/// `s` in the form the engine's scan text holds it (NFKC, default-ignorable characters dropped,
 /// decimal digits folded to ASCII), so an operator term or canary compares equal to the text it should match.
 pub fn scan_form(s: &str) -> String {
     let mut st = crate::view::Stream::new(SpanKind::User, true, false);
@@ -683,6 +683,28 @@ impl<'de> serde::de::Visitor<'de> for StreamIndexSeed {
         SkipJson.visit_map(map)?;
         Ok(StreamIndex::Invalid)
     }
+}
+
+/// Skip definitions, results, metadata, echoed Cohere history, diagnostics and
+/// server-initiated MCP params when looking for current output calls. On send,
+/// both policies still check tools/call params directly.
+fn is_tool_data(key: &str) -> bool {
+    matches!(
+        key,
+        "tools"
+            | "structuredContent"
+            | "_meta"
+            | "metadata"
+            | "chat_history"
+            | "data"
+            | "toolResult"
+            | "functionResponse"
+            | "function_response"
+            | "toolResponse"
+            | "tool_response"
+            | "error"
+            | "params"
+    )
 }
 
 /// Key for a streamed OpenAI `delta.tool_calls[]` entry.

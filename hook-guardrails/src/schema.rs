@@ -453,24 +453,25 @@ fn as_usize(v: &Value, kw: &str) -> Result<usize, String> {
     Err(format!("{kw} must be a non-negative integer"))
 }
 
-/// Percent-decode a URI fragment segment, then unescape JSON Pointer tokens (`~1` -> `/`, `~0` -> `~`).
-fn decode_pointer_token(seg: &str) -> Result<String, String> {
-    let b = seg.as_bytes();
+/// Percent-decode a complete URI fragment before splitting it into JSON Pointer tokens.
+fn percent_decode_fragment(frag: &str) -> Result<String, String> {
+    let b = frag.as_bytes();
     let mut raw = Vec::with_capacity(b.len());
     let mut i = 0usize;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
-                raw.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' {
+            let digit = |at: usize| b.get(at).copied().and_then(hex_nibble);
+            let (Some(hi), Some(lo)) = (digit(i + 1), digit(i + 2)) else {
+                return Err(format!("invalid percent escape in $ref fragment {frag:?}"));
+            };
+            raw.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         raw.push(b[i]);
         i += 1;
     }
-    let s = String::from_utf8(raw).map_err(|_| format!("invalid UTF-8 in $ref segment {seg:?}"))?;
-    Ok(s.replace("~1", "/").replace("~0", "~"))
+    String::from_utf8(raw).map_err(|_| format!("invalid UTF-8 in $ref fragment {frag:?}"))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -489,17 +490,24 @@ fn resolve_pointer<'a>(root: &'a Value, ptr: &str) -> Result<&'a Value, String> 
     if frag.is_empty() {
         return Ok(root);
     }
-    let Some(rest) = frag.strip_prefix('/') else {
+    let decoded = percent_decode_fragment(frag)?;
+    let Some(rest) = decoded.strip_prefix('/') else {
         return Err(format!("unsupported $ref anchor {ptr:?}"));
     };
     let mut cur = root;
     for seg in rest.split('/') {
-        let key = decode_pointer_token(seg)?;
+        if seg.split('~').skip(1).any(|s| !s.starts_with(['0', '1'])) {
+            return Err(format!("invalid JSON Pointer escape in $ref {ptr:?}"));
+        }
+        let key = seg.replace("~1", "/").replace("~0", "~");
         cur = match cur {
             Value::Object(m) => m
                 .get(&key)
                 .ok_or_else(|| format!("unresolved $ref {ptr:?}"))?,
             Value::Array(a) => {
+                if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+                    return Err(format!("invalid array index in $ref {ptr:?}"));
+                }
                 let idx: usize = key
                     .parse()
                     .map_err(|_| format!("unresolved $ref {ptr:?}"))?;
@@ -1528,5 +1536,25 @@ mod tests {
             "properties": { "$ref": { "$ref": "https://example.com/a.json" } }
         }))
         .is_err());
+    }
+
+    #[test]
+    fn percent_encoded_slashes_in_local_ref_fragment_resolve_pointer_tokens() {
+        let s = Schema::compile(&json!({
+            "$defs": {
+                "city": { "type": "string", "minLength": 2 },
+                "a/b": { "type": "integer" }
+            },
+            "type": "object",
+            "properties": {
+                "c1": { "$ref": "#/$defs%2Fcity" },
+                "c2": { "$ref": "#%2F$defs%2Fcity" },
+                "ab": { "$ref": "#/$defs/a~1b" }
+            },
+            "required": ["c1", "c2", "ab"]
+        }))
+        .expect("percent-encoded fragment slashes must resolve");
+        assert!(s.is_valid(&json!({"c1": "NY", "c2": "LA", "ab": 42})));
+        assert!(!s.is_valid(&json!({"c1": "X", "c2": "LA", "ab": 42})));
     }
 }

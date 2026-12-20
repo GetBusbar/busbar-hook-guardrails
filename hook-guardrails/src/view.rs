@@ -79,10 +79,16 @@ pub struct Stream {
     pub tap_only: bool,
     /// Still growing: a streamed delta stream with no end yet, or a string cut off at the end of the buffer.
     pub open: bool,
-    /// Wire offset in the parse buffer where this stream transitioned from open to closed, if closed by a
-    /// streaming event. Taps compare this against `prefix_len` so a deferred finding is counted once when
+    /// Wire offset of the closing event or snapshot quote. Taps compare this
+    /// against `prefix_len` so a deferred finding is counted once when
     /// the current window closes the stream without adding text.
     pub closed_at: Option<usize>,
+    /// Decoded start of the first delta whose block or event type is still unresolved.
+    /// A finding ending at this boundary can still change when the delta moves.
+    pub pending_start: Option<usize>,
+    /// Decoded offset where a previously unassigned delta in the released tail
+    /// resolved in this window. Zero means it starts its own stream.
+    pub replay_join: Option<usize>,
     /// The message this text belongs to, when the adapter knows it: a request message's index (`SYSTEM_MSG`
     /// for the system instruction), or an output reply's choice/candidate/item index. A message's parts and
     /// blocks share it. `None`: the stream stands alone (tool definitions, single-part text).
@@ -130,6 +136,23 @@ pub struct Norm {
 }
 
 impl Norm {
+    /// Find the normalised suffix after a decoded range returned by `to_decoded`.
+    /// Non-identity runs are always covered in full by that mapping.
+    pub(crate) fn suffix_start(&self, decoded_end: usize) -> usize {
+        let idx = self
+            .runs
+            .partition_point(|r| (r.src_start + r.src_len) as usize <= decoded_end);
+        let Some(run) = self.runs.get(idx) else {
+            return self.text.len();
+        };
+        let start = run.norm_start as usize;
+        if run.identity {
+            start + decoded_end.saturating_sub(run.src_start as usize)
+        } else {
+            start
+        }
+    }
+
     /// The decoded start offset corresponding to normalised byte position `pos` (`pos <= self.text.len()`).
     fn back_at(&self, pos: usize) -> usize {
         if pos >= self.text.len() {
@@ -180,6 +203,8 @@ impl Stream {
             tap_only: false,
             open: false,
             closed_at: None,
+            pending_start: None,
+            replay_join: None,
             msg: None,
             meta: false,
             from_structured_tool: false,
@@ -335,56 +360,159 @@ fn push_identity(runs: &mut Vec<NormRun>, norm_start: u32, src_start: u32, len: 
     });
 }
 
+fn flush_cluster(
+    cluster: &mut Vec<char>,
+    cluster_src: (usize, usize),
+    text: &[u8],
+    out: &mut Vec<u8>,
+    runs: &mut Vec<NormRun>,
+    buf: &mut [u8; 4],
+) {
+    use unicode_normalization::UnicodeNormalization;
+    if cluster.is_empty() {
+        return;
+    }
+    let (cluster_src_start, cluster_src_end) = cluster_src;
+    let norm_start = out.len() as u32;
+    for n in cluster.iter().copied().nfkc() {
+        let n = fold_digit(n);
+        out.extend_from_slice(n.encode_utf8(buf).as_bytes());
+    }
+    let norm_len = out.len() as u32 - norm_start;
+    let src_len = (cluster_src_end - cluster_src_start) as u32;
+    if norm_len > 0 {
+        if out[norm_start as usize..] == text[cluster_src_start..cluster_src_end] {
+            push_identity(runs, norm_start, cluster_src_start as u32, norm_len);
+        } else {
+            runs.push(NormRun {
+                norm_start,
+                src_start: cluster_src_start as u32,
+                norm_len,
+                src_len,
+                identity: false,
+            });
+        }
+    }
+    cluster.clear();
+}
+
 fn build_norm(text: &[u8]) -> Norm {
+    use unicode_normalization::char::{canonical_combining_class, compose};
     use unicode_normalization::UnicodeNormalization;
     let mut out = Vec::with_capacity(text.len());
     let mut runs: Vec<NormRun> = Vec::with_capacity(16);
     let mut src = 0usize;
     let mut buf = [0u8; 4];
+    let mut cluster: Vec<char> = Vec::new();
+    let mut cluster_src_start = 0usize;
+    let mut cluster_src_end = 0usize;
+    let mut composee: Option<char> = None;
+    let mut has_marks = false;
+
     for chunk in text.utf8_chunks() {
         let valid = chunk.valid();
         let vb = valid.as_bytes();
         let mut i = 0usize;
         while i < vb.len() {
             if vb[i].is_ascii() {
-                // Fast-path maximal ASCII run: NFKC-stable, not ignorable, not a folded digit.
+                // An ASCII byte cannot compose with or reorder before any preceding character.
+                flush_cluster(
+                    &mut cluster,
+                    (cluster_src_start, cluster_src_end),
+                    text,
+                    &mut out,
+                    &mut runs,
+                    &mut buf,
+                );
+                composee = None;
+                has_marks = false;
+
                 let run_start = i;
                 while i < vb.len() && vb[i].is_ascii() {
                     i += 1;
                 }
-                let len = i - run_start;
-                let norm_start = out.len() as u32;
-                out.extend_from_slice(&vb[run_start..i]);
-                push_identity(&mut runs, norm_start, src as u32, len as u32);
-                src += len;
+                let run_len = i - run_start;
+                // Only the final ASCII byte before a non-ASCII byte could be followed by a combining mark.
+                let direct_len = if i < vb.len() { run_len - 1 } else { run_len };
+                if direct_len > 0 {
+                    let norm_start = out.len() as u32;
+                    out.extend_from_slice(&vb[run_start..run_start + direct_len]);
+                    push_identity(&mut runs, norm_start, src as u32, direct_len as u32);
+                    src += direct_len;
+                }
+                if direct_len < run_len {
+                    let ch = char::from(vb[i - 1]);
+                    cluster.push(ch);
+                    cluster_src_start = src;
+                    cluster_src_end = src + 1;
+                    composee = Some(ch);
+                    has_marks = false;
+                    src += 1;
+                }
                 continue;
             }
             let c = valid[i..].chars().next().expect("non-empty UTF-8 slice");
             let clen = c.len_utf8();
-            if !is_default_ignorable(c) {
-                let norm_start = out.len() as u32;
-                for n in std::iter::once(c).nfkc() {
-                    let n = fold_digit(n);
-                    out.extend_from_slice(n.encode_utf8(&mut buf).as_bytes());
-                }
-                let norm_len = out.len() as u32 - norm_start;
-                if norm_len > 0 {
-                    if out[norm_start as usize..] == vb[i..i + clen] {
-                        push_identity(&mut runs, norm_start, src as u32, norm_len);
+            if is_default_ignorable(c) {
+                i += clen;
+                src += clen;
+                continue;
+            }
+            let mut nfkd = std::iter::once(c).nfkd();
+            let Some(d0) = nfkd.next() else {
+                i += clen;
+                src += clen;
+                continue;
+            };
+            let joins = !cluster.is_empty()
+                && (canonical_combining_class(d0) != 0
+                    || (!has_marks && composee.is_some_and(|k| compose(k, d0).is_some())));
+            if !joins {
+                flush_cluster(
+                    &mut cluster,
+                    (cluster_src_start, cluster_src_end),
+                    text,
+                    &mut out,
+                    &mut runs,
+                    &mut buf,
+                );
+                cluster_src_start = src;
+                composee = None;
+                has_marks = false;
+            }
+            cluster.push(c);
+            cluster_src_end = src + clen;
+            for d in std::iter::once(d0).chain(nfkd) {
+                if canonical_combining_class(d) == 0 {
+                    if !has_marks {
+                        if let Some(r) = composee.and_then(|k| compose(k, d)) {
+                            composee = Some(r);
+                            continue;
+                        }
+                    }
+                    composee = Some(d);
+                    has_marks = false;
+                } else if !has_marks {
+                    if let Some(r) = composee.and_then(|k| compose(k, d)) {
+                        composee = Some(r);
                     } else {
-                        runs.push(NormRun {
-                            norm_start,
-                            src_start: src as u32,
-                            norm_len,
-                            src_len: clen as u32,
-                            identity: false,
-                        });
+                        has_marks = true;
                     }
                 }
             }
             i += clen;
             src += clen;
         }
+        flush_cluster(
+            &mut cluster,
+            (cluster_src_start, cluster_src_end),
+            text,
+            &mut out,
+            &mut runs,
+            &mut buf,
+        );
+        composee = None;
+        has_marks = false;
         // Invalid bytes (a base64 text part that isn't UTF-8, a cut-off character) pass through unchanged.
         let invalid = chunk.invalid();
         if !invalid.is_empty() {
@@ -686,5 +814,29 @@ mod tests {
         assert_eq!(st2.to_decoded(0, 1), (0, 4));
         assert_eq!(st2.to_decoded(1, 2), (4, 5));
         assert_eq!(st2.to_decoded(0, 2), (0, 5));
+    }
+
+    #[test]
+    fn canonical_combining_sequences_produce_identical_nfkc_and_accurate_offsets() {
+        let composed = stream("caf\u{00E9}!");
+        let decomposed = stream("cafe\u{0301}!");
+        assert_eq!(composed.scan_text().0, decomposed.scan_text().0);
+        assert_eq!(decomposed.scan_text().0, "caf\u{00E9}!".as_bytes());
+        assert_eq!(decomposed.to_decoded(0, 3), (0, 3));
+        assert_eq!(decomposed.to_decoded(3, 5), (3, 6));
+        assert_eq!(decomposed.to_decoded(5, 6), (6, 7));
+
+        // Reordered combining marks normalize identically and map back to the full cluster.
+        let order1 = stream("x a\u{0301}\u{0323} y");
+        let order2 = stream("x a\u{0323}\u{0301} y");
+        assert_eq!(order1.scan_text().0, order2.scan_text().0);
+        let norm_end = order1.scan_text().0.len() - 2;
+        assert_eq!(order1.to_decoded(2, norm_end), (2, 7));
+        assert_eq!(order2.to_decoded(2, norm_end), (2, 7));
+
+        // Halfwidth katakana voiced mark composes with preceding katakana under NFKC.
+        let half = stream("\u{30AB}\u{FF9E}");
+        assert_eq!(half.scan_text().0, "\u{30AC}".as_bytes());
+        assert_eq!(half.to_decoded(0, 3), (0, 6));
     }
 }

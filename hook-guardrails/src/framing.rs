@@ -39,26 +39,30 @@ pub enum Framing {
     Document,
 }
 
+/// Extract the media type before the first `;` parameter separator, trimmed of whitespace.
+#[inline]
+pub(crate) fn media_type(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or("").trim()
+}
+
 impl Framing {
     /// Detect from the content type, the path and the first bytes seen.
     pub fn detect(content_type: &str, path: &str, bytes: &[u8], tail: &[u8]) -> Framing {
-        let ct = content_type.trim().to_ascii_lowercase();
-        let starts = |b: &[u8], p: &[u8]| b.starts_with(p);
-        if ct.starts_with("application/vnd.amazon.eventstream") {
+        let mt = media_type(content_type);
+        let starts_sse = |b: &[u8]| {
+            let body = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+            body.starts_with(b"data:") || body.starts_with(b"event:")
+        };
+        if mt.eq_ignore_ascii_case("application/vnd.amazon.eventstream") {
             return Framing::EventStream;
         }
-        if ct.starts_with("text/event-stream") {
+        if mt.eq_ignore_ascii_case("text/event-stream") {
             return Framing::Sse;
         }
         // The first bytes decide only when no content type is known: a stated type is authoritative (every
         // window carries the response head's), and text or a JSON string that happens to start a window with
         // `data:` is not an SSE stream.
-        if ct.is_empty()
-            && (starts(bytes, b"data:")
-                || starts(bytes, b"event:")
-                || starts(tail, b"data:")
-                || starts(tail, b"event:"))
-        {
+        if mt.is_empty() && (starts_sse(bytes) || starts_sse(tail)) {
             return Framing::Sse;
         }
         // The path fact carries no query, so `alt=sse` is not visible here: a Gemini SSE stream is told apart
@@ -217,12 +221,13 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 /// A whole frame found in `buf` at `start`: (start, end), or `None` if the bytes there don't hold one.
 fn frame_at(buf: &[u8], start: usize) -> Option<(usize, usize)> {
-    if start + 16 > buf.len() {
+    let remaining = buf.len().checked_sub(start)?;
+    if remaining < 16 {
         return None;
     }
     let total = u32::from_be_bytes(buf[start..start + 4].try_into().ok()?) as usize;
     let headers = u32::from_be_bytes(buf[start + 4..start + 8].try_into().ok()?) as usize;
-    if total < 16 || headers > total - 16 || start + total > buf.len() {
+    if total < 16 || headers > total - 16 || total > remaining {
         return None;
     }
     let prelude_crc = u32::from_be_bytes(buf[start + 8..start + 12].try_into().ok()?);
@@ -261,7 +266,7 @@ pub fn rebuild_event_stream(
     from: usize,
     edits: &[Edit],
 ) -> Result<Vec<u8>, Unframeable> {
-    let mut out = Vec::with_capacity(buf.len() - from);
+    let mut out = Vec::with_capacity(buf.len().checked_sub(from).ok_or(Unframeable)?);
     let mut pos = from;
     let mut ei = 0;
     // Bytes before the first whole frame.
@@ -274,9 +279,6 @@ pub fn rebuild_event_stream(
     while pos < buf.len() {
         let Some((s, e)) = frame_at(buf, pos) else {
             // A trailing partial frame: copy it unchanged; it must not be edited.
-            if edits[ei..].iter().any(|x| x.start >= pos) {
-                return Err(Unframeable);
-            }
             out.extend_from_slice(&buf[pos..]);
             break;
         };
@@ -301,6 +303,9 @@ pub fn rebuild_event_stream(
         frame.extend_from_slice(&buf[s..body_start]);
         let mut p = body_start;
         for x in mine {
+            if x.start < p || x.end < x.start {
+                return Err(Unframeable);
+            }
             frame.extend_from_slice(&buf[p..x.start]);
             frame.extend_from_slice(&x.with);
             p = x.end;
@@ -315,6 +320,9 @@ pub fn rebuild_event_stream(
         frame.extend_from_slice(&mc.to_be_bytes());
         out.extend_from_slice(&frame);
         pos = e;
+    }
+    if ei != edits.len() {
+        return Err(Unframeable);
     }
     Ok(out)
 }
@@ -453,6 +461,27 @@ mod tests {
         assert_eq!(
             Framing::detect(" Text/Event-Stream", p, b"{", b""),
             Framing::Sse
+        );
+        assert_eq!(
+            Framing::detect("text/event-stream; charset=utf-8", p, b"{", b""),
+            Framing::Sse
+        );
+        assert_eq!(
+            Framing::detect("text/event-stream-extra", p, b"{", b""),
+            Framing::Document
+        );
+        assert_eq!(
+            Framing::detect(
+                "application/vnd.amazon.eventstream; charset=utf-8",
+                p,
+                b"{",
+                b""
+            ),
+            Framing::EventStream
+        );
+        assert_eq!(
+            Framing::detect("application/vnd.amazon.eventstream-extra", p, b"{", b""),
+            Framing::Document
         );
     }
 
