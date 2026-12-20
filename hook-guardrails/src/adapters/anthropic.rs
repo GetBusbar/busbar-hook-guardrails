@@ -479,7 +479,12 @@ fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseErro
             }
             b"image" => out.opaque_parts += u32::from(b.new_image()),
             b"redacted_thinking" => out.opaque_parts += u32::from(b.type_end > b.prefix_len),
-            // An unknown type (`compaction`, or one added later) or no type at all: its text is still screened.
+            // Like a streamed compaction delta, a summary is screened outside the reply.
+            b"compaction" if !request => {
+                push_untyped(out, buf, b, SpanKind::Assistant, new);
+                mark_meta(out, from);
+            }
+            // An unknown type or no type at all: its text is still screened.
             _ => push_untyped(out, buf, b, role(b.msg), new),
         }
         // A response is one reply: its blocks share message 0 (`content.json-schema` joins them).
@@ -658,6 +663,11 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         if v.redacted_end.is_some_and(|end| end > cx.prefix_len) {
             out.opaque_parts += 1;
+        }
+        // A partial JSON type cannot supersede the SSE header, even if the
+        // visible prefix happens to spell a complete event name.
+        if ev.event.is_some() {
+            v.ty = v.ty.filter(|s| s.complete);
         }
         v.separate_message_metadata(ev.event);
         let idx = v.index;

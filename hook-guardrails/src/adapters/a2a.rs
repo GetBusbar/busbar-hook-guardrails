@@ -89,6 +89,8 @@ type EvKey = (u32, u32);
 struct Part<'b> {
     holder: HKey,
     idx: u32,
+    /// Path depth of the part object until its closing brace is seen.
+    open_depth: Option<usize>,
     /// Every `kind`/`type` value, duplicates included: the part is read as each of them, so a second `kind` (or a
     /// `type` beside `kind`) can't switch off screening of what a keep-first receiver reads.
     disc: Vec<Cow<'b, [u8]>>,
@@ -107,6 +109,7 @@ impl Part<'_> {
         Part {
             holder,
             idx,
+            open_depth: None,
             disc: Vec::new(),
             text: Vec::new(),
             data: Vec::new(),
@@ -330,6 +333,15 @@ fn classify<'p, 'b>(rest: &'p [PathSeg<'b>]) -> (Slot, u32, &'p [PathSeg<'b>]) {
 }
 
 impl<'b> Visitor<'b> for Doc<'b> {
+    fn leave(&mut self, p: &[PathSeg<'b>], is_obj: bool) {
+        let Some(part) = self.parts.last_mut() else {
+            return;
+        };
+        if is_obj && part.open_depth == Some(p.len()) {
+            part.open_depth = None;
+        }
+    }
+
     fn enter(&mut self, p: &[PathSeg<'b>], is_obj: bool) {
         if self.request {
             return;
@@ -396,6 +408,7 @@ impl<'b> Visitor<'b> for Doc<'b> {
             // `content[]`: a v0.3 protobuf-JSON message's parts.
             [PathSeg::Key(b"parts" | b"content"), PathSeg::Index(j), tail @ ..] => {
                 let part = self.part(key, *j);
+                part.open_depth = Some(p.len() - tail.len());
                 match tail {
                     // A cut-off discriminator cannot rule out an earlier payload. Replay
                     // already treats that payload's opening quote as released.
@@ -640,7 +653,9 @@ fn emit_part(
             push_single(out, buf, s, kind, new, false);
         }
     }
-    if part.is(b"file") {
+    // Until the part closes, a later `kind` or `type` can still identify a
+    // file. Count its payload now, before replay skips the opening quote.
+    if part.is(b"file") || part.open_depth.is_some() {
         let text = part.text_media;
         for &s in &part.bytes {
             if text && s.complete {
