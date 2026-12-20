@@ -25,6 +25,9 @@ use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreen
 use crate::view::RawPiece;
 use crate::view::{Enc, Stream};
 
+/// Core retains this many released wire bytes in PRIOR_TAIL (GUARDRAILS §5, DESIGN D10).
+const PRIOR_TAIL_BYTES: usize = 16 * 1024;
+
 /// Whether the host can identify a document tail that still starts at byte zero.
 /// This matters before the first release, when the current tail is empty either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,8 +431,11 @@ impl Guardrails {
             parsed.opaque_parts
         } else if release_len == 0 {
             0
-        } else if framing == Framing::Document && document_replay == DocumentReplay::Unavailable {
-            // Once any bytes are released, the next raw window cannot identify held media.
+        } else if framing == Framing::Document
+            && (document_replay == DocumentReplay::Unavailable
+                || prefix_len + release_len > PRIOR_TAIL_BYTES)
+        {
+            // Even a replay-capable host loses structural parsing once byte zero falls out of the tail.
             parsed.opaque_parts
         } else {
             // Count only parts the next window won't see as new. Reuse each adapter's

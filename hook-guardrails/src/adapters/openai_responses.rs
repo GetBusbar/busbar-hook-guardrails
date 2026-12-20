@@ -794,10 +794,18 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         w.finish_item();
         let ty_value = w.ty.map(|s| value(buf, s));
-        let ty: &[u8] = match &ty_value {
-            Some(t) => &t[..],
-            None => ev.event.unwrap_or(b"".as_slice()),
+        // A matching SSE header already identifies the event, including while the
+        // JSON type is still arriving. A conflicting JSON type takes precedence.
+        let header = ev.event.unwrap_or_default();
+        let ty = match ty_value.as_deref() {
+            Some(t) if w.ty.is_some_and(|s| !s.complete) && header.starts_with(t) => header,
+            Some(t) => t,
+            None => header,
         };
+        let type_in_prefix = w.ty.is_some_and(|s| s.raw_end <= cx.prefix_len)
+            || ev.event.is_some_and(|name| {
+                name == ty && super::buf_end_offset(buf, name) <= cx.prefix_len
+            });
         let (oi, ci, si, cmd) = (
             w.output_index,
             w.content_index,
@@ -886,8 +894,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             }
             // A delta event this adapter doesn't know: its text goes out unscreened, so it is counted.
             if top == Top::Delta && ty.ends_with(b".delta") {
-                let new_type = w.ty.is_some_and(|t| t.raw_end > cx.prefix_len);
-                out.opaque_parts += u32::from(new_type || s.raw_start > cx.prefix_len);
+                out.opaque_parts += u32::from(!type_in_prefix || s.raw_start > cx.prefix_len);
                 continue;
             }
             // Whole-text copies on `.done`, part and annotation events.

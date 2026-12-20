@@ -16,8 +16,8 @@ use std::borrow::Cow;
 
 use super::{
     ensure_sse_events, is_schema_desc, is_text_media, is_top_key, key, last_role, mark_meta,
-    push_base64_single, push_single, role_at, set_index, sse_events, tag_msg, value, walk_one,
-    walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    push_base64_single, push_single, reorder_streams_by_key, role_at, set_index, sse_events,
+    tag_msg, value, walk_one, walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -523,7 +523,7 @@ pub(crate) struct StreamEv<'b> {
     pub(crate) deltas: Vec<(u32, SpanKind, bool, JStr)>,
     /// Whole strings outside joined deltas: `content_block.input` and `message_start` blocks.
     pub(crate) singles: Vec<(SpanKind, bool, JStr)>,
-    /// Citations' `cited_text`: assistant text, but metadata about the reply (`Stream::meta`).
+    /// Citation strings are screened as assistant metadata, outside the reply (`Stream::meta`).
     pub(crate) cites: Vec<JStr>,
     /// A server tool result that arrives whole in `content_block_start` (`mcp_tool_result`, code execution,
     /// a fetched document).
@@ -577,9 +577,9 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
                 [Key(b"text")] => self.deltas.push((F_TEXT, SpanKind::Assistant, false, s)),
                 [Key(b"thinking")] => self.deltas.push((F_THINKING, SpanKind::Reasoning, true, s)),
                 [Key(b"partial_json")] => self.deltas.push((F_JSON, SpanKind::ToolCall, false, s)),
-                [Key(b"citation"), Key(b"cited_text")] => self.cites.push(s),
                 [Key(b"citation"), Key(b"type")]
-                | [Key(b"type" | b"signature" | b"stop_reason")] => {}
+                | [Key(b"type" | b"signature" | b"stop_reason" | b"stop_sequence")] => {}
+                [Key(b"citation"), ..] => self.cites.push(s),
                 _ => self.deltas.push((F_OTHER, SpanKind::Assistant, false, s)),
             }
             return;
@@ -634,6 +634,7 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
 
 fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut joiner = Joiner::default();
+    let mut text_blocks = Vec::new();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
@@ -649,7 +650,11 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         let idx = v.index;
         for &(f, kind, signed, s) in &v.deltas {
-            joiner.push(out, buf, key(f, idx, 0), kind, signed, s);
+            let prev_len = out.streams.len();
+            let (si, _) = joiner.push(out, buf, key(f, idx, 0), kind, signed, s);
+            if kind == SpanKind::Assistant && si == prev_len {
+                text_blocks.push((idx, si));
+            }
         }
         for &(kind, signed, s) in &v.singles {
             // Assistant singles are prefilled message_start text, even when explicitly empty.
@@ -670,7 +675,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             joiner.close_families(out, &F_ALL, idx, 0, ev.data_start);
         }
     }
-    // One stream carries one reply: its blocks share message 0 (`content.json-schema` joins them).
+    // Keep the joiner's indices stable until all deltas have arrived, then order the reply by block.
+    reorder_streams_by_key(out, text_blocks);
     tag_msg(out, 0, Some(0));
     ensure_sse_events(
         buf,
