@@ -710,6 +710,16 @@ fn anthropic_tap_split(
     cut: usize,
     tail_at_start: bool,
 ) -> (usize, usize) {
+    let (v1, v2) = anthropic_tap_windows(g, body, cut, tail_at_start);
+    (n(&v1, Metric::WouldMask), n(&v2, Metric::WouldMask))
+}
+
+fn anthropic_tap_windows(
+    g: &Guardrails,
+    body: &str,
+    cut: usize,
+    tail_at_start: bool,
+) -> (Verdict, Verdict) {
     let (first, rest) = body.as_bytes().split_at(cut);
     let mut i = out_input(first, Role::Tap, "anthropic_messages", SSE);
     i.is_final = false;
@@ -719,7 +729,7 @@ fn anthropic_tap_split(
     i.prior_tail = first;
     i.tail_at_start = tail_at_start;
     let v2 = g.screen(&i, &mut Scratch::default());
-    (n(&v1, Metric::WouldMask), n(&v2, Metric::WouldMask))
+    (v1, v2)
 }
 
 #[test]
@@ -859,6 +869,84 @@ fn anthropic_tap_counts_a_card_joined_only_when_the_trailing_index_arrives() {
             anthropic_tap_split(&g, &body, first.len(), tail_at_start),
             (0, 1)
         );
+    }
+}
+
+#[test]
+fn anthropic_tap_waits_for_the_left_word_boundary_of_a_pending_delta() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "monitor"}},
+            "params": {"content.keywords": {"lists": {"words": ["art"]}}}
+        }"#,
+    )
+    .expect("open");
+    for (prefix, index, expected) in [("c", 0, 0), ("see ", 0, 1), ("c", 1, 1)] {
+        let first = format!(
+            "data: {{\"index\":0,\"delta\":{{\"text\":\"{prefix}\"}}}}\n\n\
+             data: {{\"delta\":{{\"text\":\"art now\"}},"
+        );
+        let body = format!("{first}\"index\":{index}}}\n\n");
+        for tail_at_start in [false, true] {
+            let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
+            assert_eq!(
+                (n(&before, Metric::Detected), n(&after, Metric::Detected)),
+                (0, expected),
+                "{prefix:?}, index={index}, tail_at_start={tail_at_start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_only_the_assembled_email_after_a_late_index() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = concat!(
+        "data: {\"index\":0,\"delta\":{\"text\":\"contact john\"}}\n\n",
+        "data: {\"delta\":{\"text\":\"doe@acme.io now\"},",
+    );
+    let body = format!("{first}\"index\":0}}\n\n");
+    for tail_at_start in [false, true] {
+        let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
+        for metric in [Metric::Detected, Metric::Logged] {
+            assert_eq!((n(&before, metric), n(&after, metric)), (0, 1));
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_closes_message_metadata_when_its_type_arrives() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let body =
+        "data: {\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"},\"type\":\"message_delta\"}\n\n";
+    let closed_at = body.rfind('"').unwrap();
+    for cut in body.find("\"type\"").unwrap()..=body.len() {
+        for tail_at_start in [false, true] {
+            assert_eq!(
+                anthropic_tap_split(&g, body, cut, tail_at_start),
+                if cut <= closed_at { (0, 1) } else { (1, 0) },
+                "at {cut}, tail_at_start={tail_at_start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_closes_at_the_first_of_two_identical_stop_headers() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let body = concat!(
+        "data: {\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n",
+        "data: {\"index\":0}\nevent: content_block_stop\nevent: content_block_stop\n\n",
+    );
+    let first_end = body.find("event:").unwrap() + "event: content_block_stop".len();
+    for cut in first_end - 1..=body.len() {
+        for tail_at_start in [false, true] {
+            assert_eq!(
+                anthropic_tap_split(&g, body, cut, tail_at_start),
+                if cut < first_end { (0, 1) } else { (1, 0) },
+                "at {cut}, tail_at_start={tail_at_start}"
+            );
+        }
     }
 }
 
