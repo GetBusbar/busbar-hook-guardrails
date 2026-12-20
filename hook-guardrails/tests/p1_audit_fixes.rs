@@ -1769,11 +1769,12 @@ fn schema_checks_explicit_empty_assistant_text_across_adapters() {
     let invoke = common::es_chunk(
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#,
     );
-    let prefill = common::es_chunk(
-        r#"{"type":"message_start","message":{"content":[{"type":"text","text":""}]}}"#,
-    );
+    let start = r#"{"type":"message_start","message":{"content":[{"type":"text","text":""}]}}"#;
+    let prefill = common::es_chunk(start);
+    let native = format!("event: message_start\ndata: {start}\n\n");
     for (wire, ct, body) in [
         ("anthropic", JSON, br#"{"completion":""}"#.as_slice()),
+        ("anthropic", SSE, native.as_bytes()),
         (
             "openai_chat",
             JSON,
@@ -1986,6 +1987,49 @@ fn tool_policies_ignore_mcp_result_data_but_check_custom_calls() {
                 .count();
             assert_eq!(hits, expected, "{gid} {v:?}");
         }
+    }
+}
+
+#[test]
+fn output_tool_policies_ignore_metadata_and_history_but_check_current_calls() {
+    let message = r#"{"jsonrpc":"2.0","id":1,"result":{"kind":"message","role":"agent","parts":[{"kind":"text","text":"ok"}],"metadata":{"functionCall":{"name":"inventory","args":{}}}}}"#;
+    let event = format!("data: {message}\n\n");
+    let history = r#"{"text":"ok","chat_history":[{"role":"CHATBOT","tool_calls":[{"name":"inventory","parameters":{}}]}]}"#;
+    let current = r#"{"text":"","chat_history":[{"role":"CHATBOT","tool_calls":[{"name":"weather","parameters":{}}]}],"tool_calls":[{"name":"inventory","parameters":{}}]}"#;
+    for id in ["agent.tool-acl", "content.tool-args-schema"] {
+        let cfg = serde_json::json!({
+            "rules": {(id): {"mode": "enforce", "action": "block"}},
+            "params": {
+                "agent.tool-acl": {"allow": ["weather"]},
+                "content.tool-args-schema": {"tools": {"weather": {}}, "unknown_tools": "block"}
+            }
+        });
+        let g = common::open(&cfg.to_string());
+        for (wire, ct, body) in [
+            ("a2a", JSON, message),
+            ("a2a", SSE, event.as_str()),
+            ("cohere", JSON, history),
+        ] {
+            let v = g.screen(
+                &ro(body.as_bytes(), Direction::Output, Role::Gate, wire, ct),
+                &mut Scratch::default(),
+            );
+            assert_eq!(v.decision, Decision::Abstain, "{id} {body} {v:?}");
+        }
+        let v = g.screen(
+            &ro(
+                current.as_bytes(),
+                Direction::Output,
+                Role::Gate,
+                "cohere",
+                JSON,
+            ),
+            &mut Scratch::default(),
+        );
+        assert!(
+            matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref gid)) if gid.as_ref() == id),
+            "{id} {v:?}"
+        );
     }
 }
 

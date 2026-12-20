@@ -134,6 +134,39 @@ fn stage_output_gate_blocks_and_never_rewrites() {
 }
 
 #[test]
+fn output_gate_counts_held_json_media_before_the_tail_degrades() {
+    let g = open(BLOCK_CARD);
+    let head = br#"{"choices":["#;
+    let body = br#"{"choices":[{"message":{"audio":{"data":"AAAA"}}}]}"#;
+    let mut scratch = Scratch::default();
+    let mut call = output_call("openai", body);
+    call.is_final = false;
+    // With no release, the next call still sees the entire document.
+    call.release_len = Some(0);
+    let answer = decide(&g, Point::ROUTE, &call, None, &mut scratch);
+    assert!(matches!(answer, Answer::Abstain(c) if c.is_empty()));
+
+    // Releasing even the header leaves the door unable to reparse the held audio.
+    call.release_len = Some(head.len());
+    let mut next = output_call("openai", &body[head.len()..]);
+    next.prior_tail = &body[..head.len()];
+    for (window, expected, degraded) in [(call, 1, false), (next, 0, true)] {
+        let answer = decide(&g, Point::ROUTE, &window, None, &mut scratch);
+        let Answer::Abstain(counts) = answer else {
+            panic!("expected Abstain, got {answer:?}");
+        };
+        let count = |reason| {
+            counts
+                .iter()
+                .filter(|c| c.metric == Metric::Unscreened(reason))
+                .count()
+        };
+        assert_eq!(count(Unscreened::Binary), expected, "{counts:?}");
+        assert_eq!(count(Unscreened::Degraded), usize::from(degraded));
+    }
+}
+
+#[test]
 fn point_notify_tap_shadow_audits_and_always_abstains() {
     let g = open(PACK_PAYMENT_MONITOR);
     let ans = decide(

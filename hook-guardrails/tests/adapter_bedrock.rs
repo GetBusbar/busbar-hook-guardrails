@@ -1005,10 +1005,12 @@ fn opaque_deltas_are_counted_once_at_every_payload_and_crc_split() {
 }
 
 #[test]
-fn invoke_redacted_thinking_counts_once_across_base64_splits() {
+fn invoke_opaque_blocks_count_once_across_base64_splits_in_either_field_order() {
     for event in [
         r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"AAAAAAAAAAAAAAAA"}}"#,
         r#"{"content_block":{"type":"redacted_thinking","data":"AAAAAAAAAAAAAAAA"},"index":0,"type":"content_block_start"}"#,
+        r#"{"type":"content_block_start","content_block":{"type":"web_fetch_tool_result","content":{"content":{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAAAAAAAAAAAAAA"}}}}}"#,
+        r#"{"content_block":{"type":"web_fetch_tool_result","content":{"content":{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAAAAAAAAAAAAAA"}}}},"type":"content_block_start"}"#,
     ] {
         let media = chunk(event);
         let start = media.len() - 4 - 2 - b64(event).len();
@@ -1026,11 +1028,12 @@ fn invoke_redacted_thinking_counts_once_across_base64_splits() {
             );
         }
         let data = event.find("AAAAAAAA").expect("data");
-        if event.starts_with(r#"{"type""#) {
-            let cut = start + (data / 3 + 2) * 4;
-            let first = parse(&media[..cut], &stream_cx(INVOKE_STREAM, false));
-            assert_eq!(first.opaque_parts, 1);
-        }
+        let cut = start + (data / 3 + 2) * 4;
+        let first = parse(&media[..cut], &stream_cx(INVOKE_STREAM, false));
+        assert_eq!(
+            first.opaque_parts,
+            u32::from(event.starts_with(r#"{"type""#))
+        );
     }
 }
 
