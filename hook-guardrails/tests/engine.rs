@@ -720,26 +720,126 @@ fn anthropic_tap_windows(
     cut: usize,
     tail_at_start: bool,
 ) -> (Verdict, Verdict) {
-    sse_tap_windows(g, "anthropic_messages", body, cut, tail_at_start)
+    tap_windows(g, "anthropic_messages", SSE, body, cut, tail_at_start)
 }
 
-fn sse_tap_windows(
+fn tap_windows(
     g: &Guardrails,
     wire: &str,
+    ct: &str,
     body: &str,
     cut: usize,
     tail_at_start: bool,
 ) -> (Verdict, Verdict) {
     let (first, rest) = body.as_bytes().split_at(cut);
-    let mut i = out_input(first, Role::Tap, wire, SSE);
+    let mut i = out_input(first, Role::Tap, wire, ct);
     i.is_final = false;
     let v1 = g.screen(&i, &mut Scratch::default());
 
-    let mut i = out_input(rest, Role::Tap, wire, SSE);
+    let mut i = out_input(rest, Role::Tap, wire, ct);
     i.prior_tail = first;
     i.tail_at_start = tail_at_start;
     let v2 = g.screen(&i, &mut Scratch::default());
     (v1, v2)
+}
+
+#[test]
+fn plain_tap_settles_a_trailing_domain_dot_on_empty_final() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    for tail_at_start in [false, true] {
+        for (body, expected) in [("john@acme.co.", (0, 1)), ("john@acme.co. ", (1, 0))] {
+            let (before, after) =
+                tap_windows(&g, "text", "text/plain", body, body.len(), tail_at_start);
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(
+                    (n(&before, metric), n(&after, metric)),
+                    expected,
+                    "{body:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn plain_tap_waits_for_a_complete_utf8_domain_separator_or_delimiter() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = "john@acme.co";
+    for (ch, rest) in [('．', "uk now"), ('－', "uk.org now"), ('！', " now")] {
+        let body = format!("{first}{ch}{rest}");
+        for cut in first.len() + 1..first.len() + ch.len_utf8() {
+            for tail_at_start in [false, true] {
+                let (before, after) =
+                    tap_windows(&g, "text", "text/plain", &body, cut, tail_at_start);
+                for metric in [Metric::Detected, Metric::Logged] {
+                    assert_eq!(
+                        (n(&before, metric), n(&after, metric)),
+                        (0, 1),
+                        "{ch} cut {cut}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn chat_tap_settles_a_snapshot_email_at_the_content_quote() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let body = r#"{"choices":[{"message":{"content":"john@acme.co."}}]}"#;
+    let quote = body.rfind('"').unwrap();
+    for cut in quote..=body.len() {
+        let (before, after) = tap_windows(&g, "openai_chat", JSON, body, cut, true);
+        let expected = if cut == quote { (0, 1) } else { (1, 0) };
+        for metric in [Metric::Detected, Metric::Logged] {
+            assert_eq!(
+                (n(&before, metric), n(&after, metric)),
+                expected,
+                "cut {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_tap_settles_an_email_when_an_escaped_delimiter_finishes() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = r#"data: {"type":"response.output_text.done","text":"john@acme.co."#;
+    for escape in [r"\u0020", r"\n", r"\u3000"] {
+        let body = format!("{first}{escape}\"}}\n\n");
+        let end = first.len() + escape.len();
+        for cut in first.len()..=end {
+            let (before, after) = tap_windows(&g, "openai_responses", SSE, &body, cut, true);
+            let expected = if cut < end { (0, 1) } else { (1, 0) };
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(
+                    (n(&before, metric), n(&after, metric)),
+                    expected,
+                    "{escape} cut {cut}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn responses_tap_counts_a_delta_email_once_across_completion_type_splits() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let first = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"john@acme.co.\"}\n\n";
+    let body = format!("{first}data: {{\"type\":\"response.completed\"}}\n\n");
+    let end = body.rfind('"').unwrap();
+    for cut in first.len()..=body.len() {
+        for tail_at_start in [false, true] {
+            let (before, after) =
+                tap_windows(&g, "openai_responses", SSE, &body, cut, tail_at_start);
+            for metric in [Metric::Detected, Metric::Logged] {
+                assert_eq!(n(&before, metric) + n(&after, metric), 1, "cut {cut}");
+                if cut < end {
+                    assert_eq!(n(&before, metric), 0, "cut {cut}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -750,7 +850,7 @@ fn responses_tap_counts_a_deferred_email_when_the_snapshot_string_closes() {
     for cut in first.len()..=body.len() {
         for tail_at_start in [false, true] {
             let (before, after) =
-                sse_tap_windows(&g, "openai_responses", &body, cut, tail_at_start);
+                tap_windows(&g, "openai_responses", SSE, &body, cut, tail_at_start);
             let expected = if cut == first.len() { (0, 1) } else { (1, 0) };
             for metric in [Metric::Detected, Metric::Logged] {
                 assert_eq!(
