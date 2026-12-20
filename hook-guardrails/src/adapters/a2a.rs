@@ -397,7 +397,11 @@ impl<'b> Visitor<'b> for Doc<'b> {
             [PathSeg::Key(b"parts" | b"content"), PathSeg::Index(j), tail @ ..] => {
                 let part = self.part(key, *j);
                 match tail {
-                    [PathSeg::Key(b"kind" | b"type")] => part.disc.push(value(buf, s)),
+                    // A cut-off discriminator cannot rule out an earlier payload. Replay
+                    // already treats that payload's opening quote as released.
+                    [PathSeg::Key(b"kind" | b"type")] if s.complete => {
+                        part.disc.push(value(buf, s))
+                    }
                     [PathSeg::Key(b"text")] => part.text.push(s),
                     [PathSeg::Key(b"data"), ..] => part.data.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"bytes" | b"fileWithBytes" | b"file_with_bytes")]

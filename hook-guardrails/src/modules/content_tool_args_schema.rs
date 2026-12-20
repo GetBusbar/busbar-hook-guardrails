@@ -859,19 +859,22 @@ impl Instance {
                                     *exhausted = true;
                                     return;
                                 }
-                                // OpenAI custom calls are specific to tool_calls[]. Cohere v1
-                                // instead places name and parameters directly on the item.
-                                let (call, field) = match (c.get("function"), c.get("custom")) {
-                                    (None, Some(custom)) => (custom, "input"),
-                                    (None, None) => (c, "parameters"),
-                                    (Some(_), _) => {
-                                        self.walk(c, dir, depth + 1, partial, out, exhausted);
+                                // A function sibling (including null) cannot hide a custom call.
+                                // If both objects are present, walk the function as well.
+                                let has_function = c.get("function").is_some_and(Value::is_object);
+                                if let Some(custom) = c.get("custom") {
+                                    if let Some(name) = custom.get("name").and_then(Value::as_str) {
+                                        self.judge(name, custom.get("input"), partial, out, exhausted);
+                                        if !has_function {
+                                            continue;
+                                        }
+                                    }
+                                } else if !has_function {
+                                    // Cohere v1 places name and parameters directly on the item.
+                                    if let Some(name) = c.get("name").and_then(Value::as_str) {
+                                        self.judge(name, c.get("parameters"), partial, out, exhausted);
                                         continue;
                                     }
-                                };
-                                if let Some(name) = call.get("name").and_then(Value::as_str) {
-                                    self.judge(name, call.get(field), partial, out, exhausted);
-                                    continue;
                                 }
                                 self.walk(c, dir, depth + 1, partial, out, exhausted);
                             }

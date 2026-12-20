@@ -505,8 +505,9 @@ fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseErro
 const F_TEXT: u32 = 0;
 const F_THINKING: u32 = 1;
 const F_JSON: u32 = 2;
-const F_OTHER: u32 = 3;
-const F_ALL: [u32; 4] = [F_TEXT, F_THINKING, F_JSON, F_OTHER];
+/// Unknown block deltas still join for screening (e.g. compaction), outside the reply.
+pub(crate) const F_META: u32 = 3;
+const F_ALL: [u32; 4] = [F_TEXT, F_THINKING, F_JSON, F_META];
 
 /// One Anthropic SSE (or Bedrock invoke-stream) event. Its strings are keyed after the walk, so an `index`
 /// member that follows `delta` still applies (JSON member order is not significant).
@@ -523,8 +524,8 @@ pub(crate) struct StreamEv<'b> {
     pub(crate) deltas: Vec<(u32, SpanKind, bool, JStr)>,
     /// Whole strings outside joined deltas: `content_block.input` and `message_start` blocks.
     pub(crate) singles: Vec<(SpanKind, bool, JStr)>,
-    /// Citation strings are screened as assistant metadata, outside the reply (`Stream::meta`).
-    pub(crate) cites: Vec<JStr>,
+    /// Citations and message-level fields are screened separately from reply text.
+    pub(crate) metadata: Vec<JStr>,
     /// A server tool result that arrives whole in `content_block_start` (`mcp_tool_result`, code execution,
     /// a fetched document).
     pub(crate) block: Block,
@@ -542,7 +543,7 @@ impl<'b> StreamEv<'b> {
             redacted_end: None,
             deltas: Vec::new(),
             singles: Vec::new(),
-            cites: Vec::new(),
+            metadata: Vec::new(),
             block: Block::default(),
             block_thinking,
         }
@@ -551,6 +552,16 @@ impl<'b> StreamEv<'b> {
     pub(crate) fn is_stop(&self) -> bool {
         self.ty
             .is_some_and(|s| &value(self.buf, s)[..] == b"content_block_stop")
+    }
+
+    /// The event type can follow `delta`. Even a field named `text` in a message
+    /// update is metadata and must never join the default block (index zero).
+    pub(crate) fn separate_message_metadata(&mut self, event: Option<&[u8]>) {
+        let ty = self.ty.map(|s| value(self.buf, s));
+        if ty.as_deref().or(event) == Some(b"message_delta") {
+            self.metadata
+                .extend(self.deltas.drain(..).map(|(_, _, _, s)| s));
+        }
     }
 }
 
@@ -579,8 +590,8 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
                 [Key(b"partial_json")] => self.deltas.push((F_JSON, SpanKind::ToolCall, false, s)),
                 [Key(b"citation"), Key(b"type")]
                 | [Key(b"type" | b"signature" | b"stop_reason" | b"stop_sequence")] => {}
-                [Key(b"citation"), ..] => self.cites.push(s),
-                _ => self.deltas.push((F_OTHER, SpanKind::Assistant, false, s)),
+                [Key(b"citation"), ..] => self.metadata.push(s),
+                _ => self.deltas.push((F_META, SpanKind::Assistant, false, s)),
             }
             return;
         }
@@ -614,7 +625,7 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
                     self.redacted_end = Some(s.raw_end);
                 }
             }
-            [Key(b"citations"), Index(_), Key(b"cited_text")] => self.cites.push(s),
+            [Key(b"citations"), Index(_), Key(b"cited_text")] => self.metadata.push(s),
             [Key(b"input"), ..] => self.singles.push((SpanKind::ToolCall, false, s)),
             [Key(b"content")]
             | [Key(b"content"), Index(_), Key(b"text")]
@@ -648,11 +659,14 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         if v.redacted_end.is_some_and(|end| end > cx.prefix_len) {
             out.opaque_parts += 1;
         }
+        v.separate_message_metadata(ev.event);
         let idx = v.index;
         for &(f, kind, signed, s) in &v.deltas {
             let prev_len = out.streams.len();
             let (si, _) = joiner.push(out, buf, key(f, idx, 0), kind, signed, s);
-            if kind == SpanKind::Assistant && si == prev_len {
+            if f == F_META {
+                out.streams[si].meta = true;
+            } else if f == F_TEXT && si == prev_len {
                 text_blocks.push((idx, si));
             }
         }
@@ -660,7 +674,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             // Assistant singles are prefilled message_start text, even when explicitly empty.
             super::push_snapshot(out, buf, s, kind, true, signed, true);
         }
-        for &s in &v.cites {
+        for &s in &v.metadata {
             let at = out.streams.len();
             push_single(out, buf, s, SpanKind::Assistant, true, false);
             mark_meta(out, at);

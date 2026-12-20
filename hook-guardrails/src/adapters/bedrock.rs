@@ -1026,7 +1026,8 @@ fn invoke_chunk(
             tag_msg(out, at, Some(0));
         }
     }
-    for &s in &v.cites {
+    v.separate_message_metadata(None);
+    for &s in &v.metadata {
         let at = out.streams.len();
         emit_whole(c, &dec, SpanKind::Assistant, s, out);
         mark_meta(out, at);
@@ -1038,7 +1039,10 @@ fn invoke_chunk(
             emit_whole(c, &dec, SpanKind::ToolResult, s, out);
         }
     }
-    let found = v.deltas.iter().map(|&(f, kind, _, s)| (f, kind, false, s));
+    let found = v
+        .deltas
+        .iter()
+        .map(|&(f, kind, _, s)| (f, kind, f == anthropic::F_META, s));
     emit_invoke(c, &dec, v.index, found, joiner, text_blocks, out);
     if v.is_stop() {
         close_invoke(v.index, c.raw_start, joiner, out);
