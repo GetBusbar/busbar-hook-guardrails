@@ -799,6 +799,82 @@ fn anthropic_data_only_tap_counts_the_stop_when_both_type_and_index_are_known() 
 }
 
 #[test]
+fn anthropic_tap_counts_a_stop_header_after_its_data_once() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let delta = "data: {\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n";
+    for (data, typed) in [
+        (r#"{"index":0}"#, false),
+        (r#"{"type":"content_block_stop","index":0}"#, true),
+    ] {
+        let body = format!("{delta}data: {data}\nevent: content_block_stop\n\n");
+        let header = body.find("event:").unwrap();
+        for cut in header..=body.len() {
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_split(&g, &body, cut, tail_at_start);
+                assert_eq!(
+                    before + after,
+                    1,
+                    "{data} at {cut}, tail_at_start={tail_at_start}"
+                );
+                if !typed && cut < header + "event: content_block_stop".len() {
+                    assert_eq!(before, 0, "incomplete stop header at {cut}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_keeps_an_unindexed_partial_delta_out_of_block_zero() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    for suffix in [r#","index":1}"#, r#","index":0}"#, "}"] {
+        let first = concat!(
+            "data: {\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\" now\"}",
+        );
+        let body =
+            format!("{first}{suffix}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n");
+        for cut in first.len() - 2..first.len() + suffix.len() {
+            for tail_at_start in [false, true] {
+                assert_eq!(
+                    anthropic_tap_split(&g, &body, cut, tail_at_start),
+                    (0, 1),
+                    "{suffix} at {cut}, tail_at_start={tail_at_start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_a_card_joined_only_when_the_trailing_index_arrives() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let first = concat!(
+        "data: {\"index\":1,\"delta\":{\"text\":\"pay 4111 1111\"}}\n\n",
+        "data: {\"delta\":{\"text\":\" 1111 1111 now\"},",
+    );
+    let body = format!("{first}\"index\":1}}\n\n");
+    for tail_at_start in [false, true] {
+        assert_eq!(
+            anthropic_tap_split(&g, &body, first.len(), tail_at_start),
+            (0, 1)
+        );
+    }
+}
+
+#[test]
+fn anthropic_tap_replays_a_bom_prefixed_delta_before_a_stop() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    for header in ["", "event: content_block_delta\n"] {
+        let first = format!(
+            "\u{feff}{header}data: {{\"index\":0,\"delta\":{{\"text\":\"pay 4111 1111 1111 1111\"}}}}\n\n"
+        );
+        let body = format!("{first}event: content_block_stop\ndata: {{\"index\":0}}\n\n");
+        assert_eq!(anthropic_tap_split(&g, &body, first.len(), false), (0, 1));
+    }
+}
+
+#[test]
 fn tap_retries_from_the_sse_boundary_when_the_leading_field_is_a_fragment() {
     let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let tail = b"data: fragment\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"pay 4111";
