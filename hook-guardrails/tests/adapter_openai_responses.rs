@@ -562,6 +562,28 @@ fn unknown_delta_counts_once_across_repeated_event_headers() {
 }
 
 #[test]
+fn replaced_delta_header_counts_only_previously_unseen_opaque_payloads() {
+    for (name, expected) in [
+        ("response.first.delta", (1, 0)),
+        ("response.output_text.delta", (0, 1)),
+    ] {
+        let first = format!("data: {{\"delta\":\"payload\"}}\nevent: {name}\n");
+        let body = format!("{first}event: response.second.delta\n\n");
+        let mut cx = common::cx(Direction::Output, "/v1/responses", common::SSE);
+        cx.is_final = false;
+        let initial = common::parse(&ADAPTER, first.as_bytes(), &cx);
+        cx.is_final = true;
+        cx.prefix_len = first.len();
+        let replay = common::parse(&ADAPTER, body.as_bytes(), &cx);
+        assert_eq!(
+            (initial.opaque_parts, replay.opaque_parts),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn unknown_delta_counts_once_across_late_json_type_splits() {
     for header in ["event: response.future.delta\n", ""] {
         let body = format!(
