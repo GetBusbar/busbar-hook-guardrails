@@ -701,10 +701,8 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
                 map.next_value_seed(ChoicesSeed { state: self.state })?;
             } else if k == "tool_calls" {
                 map.next_value_seed(ToolCallsArraySeed { state: self.state })?;
-            } else if matches!(
-                k.as_ref(),
-                "function" | "function_call" | "functionCall" | "toolUse"
-            ) || (self.in_tool_call_item && k == "custom")
+            } else if matches!(k.as_ref(), "function_call" | "functionCall" | "toolUse")
+                || (self.in_tool_call_item && matches!(k.as_ref(), "function" | "custom"))
             {
                 if self.in_tool_call_item && (k == "function" || k == "custom") {
                     has_func_or_custom = true;
@@ -948,10 +946,7 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
                     calls: &mut delta_calls,
                     func_name: &mut delta_func_name,
                 })?;
-            } else if matches!(
-                k.as_ref(),
-                "function" | "function_call" | "functionCall" | "toolUse"
-            ) {
+            } else if matches!(k.as_ref(), "function_call" | "functionCall" | "toolUse") {
                 let (child_name, _) = map.next_value_seed(LlmSeed {
                     state: self.state,
                     capture_bytes: false,
@@ -1087,7 +1082,7 @@ impl<'de> serde::de::Visitor<'de> for DeltaSeed<'_, '_> {
                 if let Some(n) = fn_name {
                     *self.func_name = Some(n);
                 }
-            } else if matches!(k.as_ref(), "function" | "functionCall" | "toolUse") {
+            } else if matches!(k.as_ref(), "functionCall" | "toolUse") {
                 let (child_name, _) = map.next_value_seed(LlmSeed {
                     state: self.state,
                     capture_bytes: false,

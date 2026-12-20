@@ -692,7 +692,12 @@ fn is_tool_data(key: &str) -> bool {
     matches!(
         key,
         "tools"
+            | "result"
             | "structuredContent"
+            | "inputSchema"
+            | "outputSchema"
+            | "requestedSchema"
+            | "examples"
             | "_meta"
             | "metadata"
             | "chat_history"

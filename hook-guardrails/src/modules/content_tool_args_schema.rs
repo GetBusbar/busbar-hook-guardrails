@@ -762,7 +762,7 @@ impl Instance {
         v: &Value,
         dir: Direction,
         depth: usize,
-        partial: bool,
+        (partial, in_tool_call_item): (bool, bool),
         out: &mut Vec<ModFinding>,
         exhausted: &mut bool,
     ) {
@@ -780,7 +780,7 @@ impl Instance {
                     return;
                 }
                 for x in a {
-                    self.walk(x, dir, depth + 1, partial, out, exhausted);
+                    self.walk(x, dir, depth + 1, (partial, false), out, exhausted);
                 }
             }
             Value::Object(m) => {
@@ -797,12 +797,19 @@ impl Instance {
                     // request bodies, tool parameter schema examples, or notification payloads.
                     return;
                 }
+                // MCP JSON-RPC 2.0 server->client envelopes carry results, schemas, or server requests,
+                // never model tool invocations.
+                if m.get("jsonrpc").and_then(Value::as_str) == Some("2.0") {
+                    return;
+                }
                 // OpenAI chat tool_calls[].function, Responses/Anthropic/Gemini/Bedrock shapes.
-                if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
-                    if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                        if f.contains_key("arguments") {
-                            self.judge(name, f.get("arguments"), partial, out, exhausted);
-                            return;
+                if in_tool_call_item {
+                    if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
+                        if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                            if f.contains_key("arguments") {
+                                self.judge(name, f.get("arguments"), partial, out, exhausted);
+                                return;
+                            }
                         }
                     }
                 }
@@ -876,12 +883,19 @@ impl Instance {
                                         continue;
                                     }
                                 }
-                                self.walk(c, dir, depth + 1, partial, out, exhausted);
+                                self.walk(c, dir, depth + 1, (partial, true), out, exhausted);
                             }
                             continue;
                         }
                     }
-                    self.walk(x, dir, depth + 1, partial || streamed, out, exhausted);
+                    self.walk(
+                        x,
+                        dir,
+                        depth + 1,
+                        (partial || streamed, false),
+                        out,
+                        exhausted,
+                    );
                 }
             }
             _ => {}
@@ -911,7 +925,7 @@ impl Instance {
             v,
             dir,
             0,
-            dir == Direction::Output && is_start_event(v),
+            (dir == Direction::Output && is_start_event(v), false),
             out,
             exhausted,
         );

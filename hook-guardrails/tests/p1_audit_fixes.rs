@@ -2372,3 +2372,133 @@ fn adapter_and_framer_agree_on_sse_sniffing() {
         );
     }
 }
+
+#[test]
+fn mcp_output_results_and_tool_schemas_are_not_misread_as_model_tool_calls() {
+    let g_acl = Guardrails::open(
+        br#"{
+            "rules": {"agent.tool-acl": {"mode": "enforce", "action": "block"}},
+            "params": {"agent.tool-acl": {"deny": ["delete_*"]}}
+        }"#,
+    )
+    .expect("open acl");
+    let g_schema = Guardrails::open(
+        br#"{
+            "rules": {"content.tool-args-schema": {"mode": "enforce", "action": "block"}},
+            "params": {
+                "content.tool-args-schema": {
+                    "tools": {"safe_tool": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}},
+                    "unknown_tools": "block"
+                }
+            }
+        }"#,
+    )
+    .expect("open schema");
+    let mut scratch = Scratch::default();
+
+    // MCP tools/call result containing nested `function.name` in result data (outside structuredContent too).
+    let mcp_call_result = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"details":{"function":{"name":"delete_all","arguments":"{}"}},"structuredContent":{"function":{"name":"delete_db"}}}}"#;
+    let v_acl = g_acl.screen(
+        &ro(mcp_call_result, Direction::Output, Role::Gate, "mcp", JSON),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_acl.decision, Decision::Abstain),
+        "MCP result data with nested function.name must not trigger agent.tool-acl: {v_acl:?}"
+    );
+    let v_schema_res = g_schema.screen(
+        &ro(mcp_call_result, Direction::Output, Role::Gate, "mcp", JSON),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_schema_res.decision, Decision::Abstain),
+        "MCP result data must not trigger content.tool-args-schema: {v_schema_res:?}"
+    );
+
+    // MCP tools/list response containing a `function_call` example inside inputSchema / result.
+    let mcp_list_result = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"doc_tool","description":"docs","inputSchema":{"type":"object","examples":[{"function_call":{"name":"delete_all","arguments":"{}"}}]}}],"example":{"function_call":{"name":"delete_all","arguments":"{}"}}}}"#;
+    let v_schema_list = g_schema.screen(
+        &ro(mcp_list_result, Direction::Output, Role::Gate, "mcp", JSON),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_schema_list.decision, Decision::Abstain),
+        "MCP tools/list schema/result examples must not trigger content.tool-args-schema: {v_schema_list:?}"
+    );
+    let v_acl_list = g_acl.screen(
+        &ro(mcp_list_result, Direction::Output, Role::Gate, "mcp", JSON),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_acl_list.decision, Decision::Abstain),
+        "MCP tools/list must not trigger agent.tool-acl: {v_acl_list:?}"
+    );
+
+    // An ordinary LLM output containing a non-tool-call object with `function.name` outside `tool_calls[]`
+    // must not trigger agent.tool-acl or content.tool-args-schema, whereas a real `tool_calls[]` call still blocks.
+    let non_call_llm = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hi","annotations":[{"function":{"name":"delete_all","arguments":"{}"}}]}}]}"#;
+    let v_acl_non = g_acl.screen(
+        &ro(
+            non_call_llm,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_acl_non.decision, Decision::Abstain),
+        "nested function.name outside tool_calls[] must not trigger agent.tool-acl: {v_acl_non:?}"
+    );
+    let v_schema_non = g_schema.screen(
+        &ro(
+            non_call_llm,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_schema_non.decision, Decision::Abstain),
+        "nested function.name outside tool_calls[] must not trigger content.tool-args-schema: {v_schema_non:?}"
+    );
+
+    let real_call_llm = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"delete_all","arguments":"{}"}}]}}]}"#;
+    let v_acl_real = g_acl.screen(
+        &ro(
+            real_call_llm,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(
+            v_acl_real.decision,
+            Decision::Reject(RejectReason::Blocked(_))
+        ),
+        "real tool_calls[] invocation must still block under agent.tool-acl: {v_acl_real:?}"
+    );
+    let v_schema_real = g_schema.screen(
+        &ro(
+            real_call_llm,
+            Direction::Output,
+            Role::Gate,
+            "openai_chat",
+            JSON,
+        ),
+        &mut scratch,
+    );
+    assert!(
+        matches!(
+            v_schema_real.decision,
+            Decision::Reject(RejectReason::Blocked(_))
+        ),
+        "real tool_calls[] invocation must still block under content.tool-args-schema: {v_schema_real:?}"
+    );
+}

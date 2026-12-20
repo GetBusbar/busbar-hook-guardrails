@@ -34,8 +34,8 @@
 use std::collections::HashSet;
 
 use super::{
-    ensure_sse_events, is_text_media, last_key, push_base64_single, push_single, sse_events, value,
-    Adapter, Cx, ParseError, Parsed,
+    ensure_sse_events, is_text_media, last_key, push_base64_single, push_single, sse_events,
+    tag_msg, value, Adapter, Cx, ParseError, Parsed,
 };
 use crate::json::{path_is, path_starts, skip_ws, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -118,6 +118,7 @@ fn parse_body(
         base,
         stack: Vec::with_capacity(16),
         next_id: 0,
+        next_msg: 0,
         in_msg: false,
         answers: Vec::new(),
         accepted: HashSet::new(),
@@ -247,6 +248,8 @@ struct Msg<'b, 'o> {
     /// Ids of the open containers.
     stack: Vec<u32>,
     next_id: u32,
+    /// Distinct message IDs assigned to sampling answers across batch entries and `inputResponses`.
+    next_msg: u32,
     in_msg: bool,
     answers: Vec<Answer<'b>>,
     /// Answers that carry `action` (elicitation results).
@@ -374,6 +377,7 @@ impl<'b> Msg<'b, '_> {
         let answers = std::mem::take(&mut self.answers);
         // An entry's strings are contiguous, so its key is hashed once per run, not once per string.
         let mut last: Option<(Option<&'b [u8]>, bool)> = None;
+        let mut sampling_msgs: Vec<(Option<&'b [u8]>, u32)> = Vec::new();
         for a in &answers {
             let cached = last.and_then(|(e, hit)| same_entry(e, a.entry).then_some(hit));
             let accepted = match cached {
@@ -389,7 +393,20 @@ impl<'b> Msg<'b, '_> {
                 // An elicitation answer: every value the user typed or chose.
                 self.push(a.s, SpanKind::User);
             } else {
+                let msg_id = if let Some(&(_, id)) = sampling_msgs
+                    .iter()
+                    .find(|&&(entry, _)| same_entry(entry, a.entry))
+                {
+                    id
+                } else {
+                    let id = self.next_msg;
+                    self.next_msg = self.next_msg.wrapping_add(1);
+                    sampling_msgs.push((a.entry, id));
+                    id
+                };
+                let from = self.out.streams.len();
                 self.piece(a.sampling, a.s, SpanKind::User, 0);
+                tag_msg(self.out, from, Some(msg_id));
             }
         }
         let blobs = std::mem::take(&mut self.blobs);
@@ -601,6 +618,7 @@ mod tests {
             base: 1,
             stack: Vec::new(),
             next_id: 0,
+            next_msg: 0,
             in_msg: true,
             answers: Vec::new(),
             accepted: HashSet::new(),

@@ -543,3 +543,37 @@ fn mcp_logging_notification_data_is_screened_as_agent_message() {
         ]
     );
 }
+
+#[test]
+fn mcp_sampling_answer_blocks_share_one_message_id_while_distinct_answers_do_not() {
+    // One sampling answer with multiple text blocks shares a single message ID.
+    let multi_block = r#"{"jsonrpc":"2.0","id":1,"result":{"role":"assistant","content":[{"type":"text","text":"part one"},{"type":"text","text":"part two"}],"model":"m"}}"#;
+    let p = parse(multi_block, Direction::Send, common::JSON);
+    assert_eq!(p.streams.len(), 2);
+    assert!(p.streams[0].msg.is_some(), "sampling answer must set msg");
+    assert_eq!(p.streams[0].msg, p.streams[1].msg);
+
+    // Two sampling answers in one batch get distinct message IDs.
+    let batch = r#"[{"jsonrpc":"2.0","id":1,"result":{"role":"assistant","content":[{"type":"text","text":"a1"},{"type":"text","text":"a2"}],"model":"m"}},{"jsonrpc":"2.0","id":2,"result":{"role":"assistant","content":[{"type":"text","text":"b1"},{"type":"text","text":"b2"}],"model":"m"}}]"#;
+    let pb = parse(batch, Direction::Send, common::JSON);
+    assert_eq!(pb.streams.len(), 4);
+    assert!(pb.streams[0].msg.is_some());
+    assert_eq!(pb.streams[0].msg, pb.streams[1].msg);
+    assert_eq!(pb.streams[2].msg, pb.streams[3].msg);
+    assert_ne!(pb.streams[0].msg, pb.streams[2].msg);
+
+    // Two sampling answers under inputResponses get distinct message IDs while each entry's blocks share one.
+    let mrtr = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"t","arguments":{},"inputResponses":{"first":{"role":"assistant","content":[{"type":"text","text":"f1"},{"type":"text","text":"f2"}],"model":"m"},"second":{"role":"assistant","content":[{"type":"text","text":"s1"},{"type":"text","text":"s2"}],"model":"m"}}}}"#;
+    let pm = parse(mrtr, Direction::Send, common::JSON);
+    let user_msgs: Vec<Option<u32>> = pm
+        .streams
+        .iter()
+        .filter(|st| st.kind == SpanKind::User)
+        .map(|st| st.msg)
+        .collect();
+    assert_eq!(user_msgs.len(), 4);
+    assert!(user_msgs[0].is_some());
+    assert_eq!(user_msgs[0], user_msgs[1]);
+    assert_eq!(user_msgs[2], user_msgs[3]);
+    assert_ne!(user_msgs[0], user_msgs[2]);
+}

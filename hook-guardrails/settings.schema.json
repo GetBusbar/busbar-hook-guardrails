@@ -17,7 +17,7 @@
     },
     "default_mode": {
       "$ref": "#/$defs/mode",
-      "description": "The mode for guardrails no key names. Default: monitor."
+      "description": "Fallback mode for enabled guardrail variants with no applicable rule mode: inherits this operator default, then the pack default, then monitor."
     },
     "rules": {
       "type": "object",
@@ -47,7 +47,7 @@
     "count": {
       "type": "string",
       "enum": ["new"],
-      "description": "Which spans increment counters: `new` (the only implemented value)."
+      "description": "Which spans increment counters: `new` (the only implemented value; historical block findings downgraded by `block_scope: new` still record detected and logged shadow counts)."
     },
     "default_region": {
       "type": "array",
@@ -63,6 +63,128 @@
       "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`). Explicitly enabling `leak.canary`, `content.custom-regex`, `content.size`, or `content.tool-args-schema` in `rules` (`<id>`, `<id>/<variant>`, or `<id>/<prefix>*`) without `params` is rejected at open. Rules disabled with `action: off` need no parameters. When selected only via `pack` or broad selectors (`category.*`, `@family`), they stay inactive until `params` are set. Other parameterised modules without built-in rules (such as `content.json-schema`, `agent.tool-acl`, `content.keywords`, `content.params-limit`, and `url.domains`) open without `params` and remain inactive until configured."
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^leak\\.canary(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["leak.canary"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^content\\.custom-regex(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["content.custom-regex"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^content\\.size(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["content.size"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["rules"],
+        "not": {
+          "properties": {
+            "rules": {
+              "patternProperties": {
+                "^content\\.tool-args-schema(/.*)?$": {
+                  "required": ["action"],
+                  "properties": {
+                    "action": { "const": "off" },
+                    "action_by_kind": {
+                      "additionalProperties": { "const": "off" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "required": ["content.tool-args-schema"]
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "mode": {
       "type": "string",
