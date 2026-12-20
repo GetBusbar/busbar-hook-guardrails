@@ -739,8 +739,12 @@ impl Guardrails {
             // the last text of its stream there (its raw end may precede the event's closing bytes), followed
             // only by text from this window, or by none while the stream is still open or closed in this window.
             if prefix_len > 0 && last_raw <= prefix_len {
+                // A late block index can connect two pieces of released text
+                // for the first time. Count matches ending at or spanning that
+                // join, leaving matches wholly within either piece alone.
                 let deferred = !gate
                     && (last_raw == prefix_len
+                        || st.replay_join.is_some_and(|at| g.start < at && at <= g.end)
                         || if g.end < st.text.len() {
                             st.raw_pieces(g.end, g.end + 1)
                                 .first()
@@ -937,6 +941,7 @@ struct Group {
 
 /// Whether `tail` starts with a plausible SSE field line (`data:`, `event:`, `id:`, `retry:`, or `:`).
 fn looks_like_sse_start(tail: &[u8]) -> bool {
+    let tail = tail.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(tail);
     tail.starts_with(b"data:")
         || tail.starts_with(b"event:")
         || tail.starts_with(b"id:")

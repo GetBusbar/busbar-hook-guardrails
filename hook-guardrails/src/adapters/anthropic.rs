@@ -505,7 +505,7 @@ fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseErro
     Ok(())
 }
 
-/// Joined-stream delta families of one block: `key(family, index, 0)`. `F_ALL` is what `content_block_stop`
+/// Joined-stream delta families of one block: `key(family, index, pending)`. `F_ALL` is what `content_block_stop`
 /// closes, so a new family must be listed there too.
 const F_TEXT: u32 = 0;
 const F_THINKING: u32 = 1;
@@ -571,29 +571,26 @@ impl<'b> StreamEv<'b> {
         self.event_is(b"content_block_stop", event)
     }
 
-    /// First wire byte at which both the stop and its target are known.
-    fn stop_at(&self, ev: &SseEvent<'_>, truncated: bool) -> Option<usize> {
-        if !self.is_stop(ev.event) {
+    /// An omitted index defaults to zero only at the closing brace, excluding trailing whitespace.
+    fn target_at(&self, ev: &SseEvent<'_>, truncated: bool) -> Option<usize> {
+        if truncated || self.index_at.is_some() {
+            return self.index_at;
+        }
+        let data = &self.buf[ev.data_start..ev.data_end];
+        Some(ev.data_start + data.trim_ascii_end().strip_suffix(b"}")?.len())
+    }
+
+    /// First wire byte identifying a stop. Either field can arrive first, and
+    /// a redundant header after a complete JSON type must not delay closure.
+    fn stop_type_at(&self, header: Option<&[u8]>) -> Option<usize> {
+        if !self.is_stop(header) {
             return None;
         }
-        // A matching header already identified the stop. Without one, wait
-        // for the JSON closing quote, even if the visible prefix spells "stop".
-        let type_at = if ev.event == Some(b"content_block_stop") {
-            ev.data_start
-        } else {
-            self.ty.filter(|s| s.complete)?.raw_end
-        };
-        // A missing index defaults to zero only once the object has ended.
-        // On replay use the same delimiter, excluding any trailing whitespace.
-        let index_at = match self.index_at {
-            Some(at) => at,
-            None if truncated => return None,
-            None => {
-                let data = &self.buf[ev.data_start..ev.data_end];
-                ev.data_start + data.trim_ascii_end().strip_suffix(b"}")?.len()
-            }
-        };
-        Some(type_at.max(index_at))
+        let json_at = self.ty.filter(|s| s.complete).map(|s| s.raw_end);
+        let header_at = header
+            .filter(|&name| name == b"content_block_stop")
+            .map(|name| super::buf_end_offset(self.buf, name) - 1);
+        json_at.into_iter().chain(header_at).min()
     }
 
     /// The event type can follow `delta`. Even a field named `text` in a message
@@ -705,11 +702,23 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         v.separate_message_metadata(ev.event);
         let idx = v.index;
+        let target_at = v.target_at(&ev, truncated);
+        // The only truncated event is the last one. Keep its text screenable
+        // under a distinct key while a trailing index could still arrive.
+        let pending = u32::from(target_at.is_none());
+        let before_event = out.streams.len();
         for &(f, kind, signed, s) in &v.deltas {
             let prev_len = out.streams.len();
-            let (si, _) = joiner.push(out, buf, key(f, idx, 0), kind, signed, s);
+            let (si, was_open) = joiner.push(out, buf, key(f, idx, pending), kind, signed, s);
+            let st = &mut out.streams[si];
+            // Only the first string per family joins a previous event.
+            let resolved_on_replay =
+                s.raw_start < cx.prefix_len && target_at.is_some_and(|at| at >= cx.prefix_len);
+            if resolved_on_replay && si < before_event && was_open && st.replay_join.is_none() {
+                st.replay_join = st.segs.last().map(|seg| seg.dec_start as usize);
+            }
             if f == F_META {
-                out.streams[si].meta = true;
+                st.meta = true;
             } else if f == F_TEXT && si == prev_len {
                 text_blocks.push((idx, si));
             }
@@ -729,8 +738,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                 _ => push_single(out, buf, s, SpanKind::ToolResult, true, false),
             }
         }
-        if let Some(at) = v.stop_at(&ev, truncated) {
-            joiner.close_families(out, &F_ALL, idx, 0, at);
+        if let (Some(index_at), Some(type_at)) = (target_at, v.stop_type_at(ev.event)) {
+            joiner.close_families(out, &F_ALL, idx, 0, index_at.max(type_at));
         }
     }
     // Detection and edits retain first-seen stream order. Only the assembled
