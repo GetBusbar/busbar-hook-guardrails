@@ -1360,3 +1360,83 @@ fn content_json_schema_def_documents_actual_validator_and_tap_eligibility() {
     assert!(has(&v, Metric::Detected), "{v:?}");
     assert!(has(&v, Metric::WouldBlock), "{v:?}");
 }
+
+#[test]
+fn responses_multi_item_reply_assembly_and_completed_part_merge() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.json-schema": {"mode": "enforce"}},
+            "params": {
+                "content.json-schema": {
+                    "default": {
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"]
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("open");
+    let mut scratch = Scratch::default();
+
+    // Many distinct output items (200 items, each split across 2 deltas) assemble linearly by msg ID.
+    let mut many = String::new();
+    for oi in 0..200u32 {
+        many.push_str(&format!(
+            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":{oi},\"content_index\":0,\"delta\":\"{{\\\"ok\\\":\"}}\n\n"
+        ));
+        many.push_str(&format!(
+            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":{oi},\"content_index\":1,\"delta\":\"true}}\"}}\n\n"
+        ));
+    }
+    let v_ok = g.screen(
+        &ro(
+            many.as_bytes(),
+            Direction::Output,
+            Role::Gate,
+            "openai_responses",
+            SSE,
+        ),
+        &mut scratch,
+    );
+    assert_eq!(v_ok.decision, Decision::Abstain, "{v_ok:?}");
+
+    // Part 0 streamed as delta + part 1 present only in `response.output_item.done` must both be
+    // included in the assembled reply for schema validation.
+    let merged = concat!(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"{\\\"ok\\\":\"}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":\"},{\"type\":\"output_text\",\"text\":\"true}\"}]}}\n\n"
+    );
+    let v_merged = g.screen(
+        &ro(
+            merged.as_bytes(),
+            Direction::Output,
+            Role::Gate,
+            "openai_responses",
+            SSE,
+        ),
+        &mut scratch,
+    );
+    assert_eq!(v_merged.decision, Decision::Abstain, "{v_merged:?}");
+
+    // Expired deadline during screening/reply assembly fails closed with Deadline.
+    let v_deadline = g.screen(
+        &Input {
+            deadline: Some(std::time::Instant::now()),
+            ..ro(
+                many.as_bytes(),
+                Direction::Output,
+                Role::Gate,
+                "openai_responses",
+                SSE,
+            )
+        },
+        &mut scratch,
+    );
+    assert_eq!(
+        v_deadline.decision,
+        Decision::Fail(FailReason::Deadline),
+        "{v_deadline:?}"
+    );
+}
