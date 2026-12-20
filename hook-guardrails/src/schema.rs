@@ -459,12 +459,14 @@ fn percent_decode_fragment(frag: &str) -> Result<String, String> {
     let mut raw = Vec::with_capacity(b.len());
     let mut i = 0usize;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
-                raw.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' {
+            let digit = |at: usize| b.get(at).copied().and_then(hex_nibble);
+            let (Some(hi), Some(lo)) = (digit(i + 1), digit(i + 2)) else {
+                return Err(format!("invalid percent escape in $ref fragment {frag:?}"));
+            };
+            raw.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         raw.push(b[i]);
         i += 1;
@@ -494,12 +496,18 @@ fn resolve_pointer<'a>(root: &'a Value, ptr: &str) -> Result<&'a Value, String> 
     };
     let mut cur = root;
     for seg in rest.split('/') {
+        if seg.split('~').skip(1).any(|s| !s.starts_with(['0', '1'])) {
+            return Err(format!("invalid JSON Pointer escape in $ref {ptr:?}"));
+        }
         let key = seg.replace("~1", "/").replace("~0", "~");
         cur = match cur {
             Value::Object(m) => m
                 .get(&key)
                 .ok_or_else(|| format!("unresolved $ref {ptr:?}"))?,
             Value::Array(a) => {
+                if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+                    return Err(format!("invalid array index in $ref {ptr:?}"));
+                }
                 let idx: usize = key
                     .parse()
                     .map_err(|_| format!("unresolved $ref {ptr:?}"))?;

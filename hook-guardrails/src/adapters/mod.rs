@@ -48,10 +48,8 @@ pub struct Cx<'a> {
 impl Cx<'_> {
     /// Whether the body is an SSE stream.
     pub fn is_sse(&self, buf: &[u8]) -> bool {
-        // A media type is case-insensitive; agree with `Framing::detect`.
-        crate::framing::media_type(self.content_type).eq_ignore_ascii_case("text/event-stream")
-            || buf.starts_with(b"data:")
-            || buf.starts_with(b"event:")
+        crate::framing::Framing::detect(self.content_type, self.path, buf, &[])
+            == crate::framing::Framing::Sse
     }
 }
 
