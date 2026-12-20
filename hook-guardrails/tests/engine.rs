@@ -915,6 +915,28 @@ fn anthropic_tap_counts_only_the_assembled_email_after_a_late_index() {
 }
 
 #[test]
+fn anthropic_tap_counts_an_email_once_across_a_pending_domain_label() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let prefix = "data: {\"index\":0,\"delta\":{\"text\":\"john@acme.co.\"}}\n\n";
+    let first = format!("{prefix}data: {{\"delta\":{{\"text\":\"uk now\"}},");
+    for index in [0, 1] {
+        let body = format!("{first}\"index\":{index}}}\n\n");
+        for cut in prefix.len()..=first.len() {
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_windows(&g, &body, cut, tail_at_start);
+                for metric in [Metric::Detected, Metric::Logged] {
+                    assert_eq!(
+                        (n(&before, metric), n(&after, metric)),
+                        (0, 1),
+                        "index={index} at {cut}, tail_at_start={tail_at_start}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn anthropic_tap_waits_for_an_email_after_a_leading_separator() {
     let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
     for sep in [".", "+", "-", "%"] {
@@ -979,6 +1001,15 @@ fn anthropic_tap_replays_a_word_separated_by_a_data_first_message_header() {
 }
 
 #[test]
+fn anthropic_bare_event_clears_a_message_delta_header() {
+    assert_anthropic_word_replay(
+        r#"{"delta":{"text":"art now"}}"#,
+        "\nevent: message_delta\nevent",
+        0,
+    );
+}
+
+#[test]
 fn anthropic_tap_counts_a_later_metadata_field_once_after_reclassification() {
     assert_anthropic_word_replay(
         r#"{"delta":{"stop_details":{"explanation":"done.","recommended_model":"other-model"}},"#,
@@ -1023,6 +1054,29 @@ fn anthropic_gate_screens_a_partial_delta_in_context_before_release() {
             Decision::Abstain
         );
     }
+}
+
+#[test]
+fn anthropic_gate_blocks_a_settled_word_before_a_held_pending_delta() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "params": {"content.keywords": {"lists": {"words": ["art"]}}}
+        }"#,
+    )
+    .expect("open");
+    let body = concat!(
+        "data: {\"index\":0,\"delta\":{\"text\":\"art now\"}}\n\n",
+        "data: {\"delta\":{\"text\":\"more\"},",
+    );
+    let mut i = out_gate_input(body.as_bytes(), "anthropic_messages", SSE);
+    i.is_final = false;
+    i.release_len = Some(0);
+    let v = g.screen(&i, &mut Scratch::default());
+    assert!(
+        matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+        "{v:?}"
+    );
 }
 
 #[test]
