@@ -53,7 +53,7 @@ use std::borrow::Cow;
 use base64::Engine;
 
 use super::{
-    anthropic, is_schema_desc, key, last_role, mark_meta, push_base64_single, push_single,
+    anthropic, is_schema_desc, key, last_role, mark_meta, push_base64_single,
     reorder_streams_by_key, role_at, set_index, tag_msg, value, walk_one, Adapter, Cx, Joiner,
     ParseError, Parsed,
 };
@@ -521,7 +521,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             Cat::PromptVar => (SpanKind::User, true, false),
         };
         let from = out.streams.len();
-        push_single(out, buf, s, kind, new, signed);
+        super::push_snapshot(out, buf, s, kind, new, signed, !request && cat == Cat::Text);
         if cat == Cat::Citation {
             mark_meta(out, from);
         }
@@ -825,11 +825,12 @@ struct StreamEv<'b> {
     saw_index: bool,
     found: Vec<(u32, SpanKind, bool, JStr)>,
     chunk: Option<JStr>,
+    prefix_len: usize,
     opaque: u32,
 }
 
 impl<'a> Visitor<'a> for StreamEv<'a> {
-    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+    fn enter_at(&mut self, p: &[PathSeg<'a>], is_obj: bool, offset: usize) {
         let (w, p) = unwrap(p);
         if w.is_some() {
             self.wrapper = w;
@@ -838,7 +839,7 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
             self.has_delta = true;
         }
         // An image delta (ImageBlockDelta) is model output that can't be screened.
-        if is_obj && path_is(p, &["delta", "image"]) {
+        if is_obj && offset >= self.prefix_len && path_is(p, &["delta", "image"]) {
             self.opaque += 1;
         }
     }
@@ -876,7 +877,7 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
         } else if is_delta_citation(p) {
             (SLOT_CITE, SpanKind::Assistant, false)
         } else if path_is(p, &["delta", "reasoningContent", "redactedContent"]) {
-            self.opaque += 1;
+            self.opaque += u32::from(s.raw_start > self.prefix_len);
             return;
         } else if path_is(p, &["bytes"]) {
             self.chunk = Some(s);
@@ -889,7 +890,6 @@ impl<'a> Visitor<'a> for StreamEv<'a> {
 }
 
 fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
-    let is_final = cx.is_final;
     // A buffer that starts at the unit's first byte must start on a message.
     let keep = if cx.continued { cx.prefix_len } else { 0 };
     let (frames, truncated_tail) = frames(buf, keep)?;
@@ -909,8 +909,11 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
         if ps >= pe {
             continue;
         }
-        let prev_opaque = out.opaque_parts;
-        let mut v = StreamEv::default();
+        // A replayed frame may contain both old and new media. Count each at its opening delimiter.
+        let mut v = StreamEv {
+            prefix_len: cx.prefix_len,
+            ..StreamEv::default()
+        };
         // A frame cut off at the end of the buffer walks as truncated; a complete frame whose JSON payload is
         // truncated, or any payload that is not JSON, can't be screened, so the body fails.
         match walk_one(&buf[..pe], ps, &mut v) {
@@ -946,11 +949,12 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
             joiner.close_families(out, &SLOTS, idx, 0, ps);
         }
         if let Some(c) = v.chunk {
-            invoke_chunk(buf, c, is_final, &mut joiner, &mut text_blocks, out);
-        }
-        // Only the payload carries media. The CRC trailer can arrive in a later window.
-        if pe <= cx.prefix_len {
-            out.opaque_parts = prev_opaque;
+            let before = out.opaque_parts;
+            invoke_chunk(buf, c, cx, &mut joiner, &mut text_blocks, out);
+            // A decoded chunk is read again for text, even when the entire value is in the tail.
+            if c.raw_end < cx.prefix_len {
+                out.opaque_parts = before;
+            }
         }
     }
     reorder_streams_by_key(out, text_blocks);
@@ -963,7 +967,7 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
 fn invoke_chunk(
     buf: &[u8],
     c: JStr,
-    is_final: bool,
+    cx: &Cx<'_>,
     joiner: &mut Joiner,
     text_blocks: &mut Vec<(u32, usize)>,
     out: &mut Parsed,
@@ -994,10 +998,14 @@ fn invoke_chunk(
         unreadable(out);
         return;
     }
+    // A previous walk could decode only complete base64 quanta. Translate its wire
+    // boundary into the same coordinates as the inner JSON visitor.
+    let end = cx.prefix_len.clamp(c.raw_start, c.raw_end);
+    let decoded_prefix = json::decode(&buf[c.raw_start..end]).0.len() / 4 * 3;
     if v.ty.is_none() {
         // A cut-off chunk too short to show what it is: only the last window can't see the rest.
-        let unsure = !c.complete && !is_final;
-        converse_chunk(c, &dec, unsure, joiner, text_blocks, out);
+        let unsure = !c.complete && !cx.is_final;
+        converse_chunk(c, &dec, decoded_prefix, unsure, joiner, text_blocks, out);
         return;
     }
     if v.redacted {
@@ -1018,7 +1026,7 @@ fn invoke_chunk(
     }
     for &(f, s) in &v.block.texts {
         if f == anthropic::Field::Data {
-            out.opaque_parts += 1;
+            out.opaque_parts += u32::from(s.raw_start > decoded_prefix);
         } else {
             emit_whole(c, &dec, SpanKind::ToolResult, s, out);
         }
@@ -1037,12 +1045,16 @@ fn invoke_chunk(
 fn converse_chunk(
     c: JStr,
     dec: &[u8],
+    prefix_len: usize,
     unsure: bool,
     joiner: &mut Joiner,
     text_blocks: &mut Vec<(u32, usize)>,
     out: &mut Parsed,
 ) {
-    let mut v = StreamEv::default();
+    let mut v = StreamEv {
+        prefix_len,
+        ..StreamEv::default()
+    };
     let walked = walk_one(dec, 0, &mut v).is_ok() && !v.bad_index;
     if walked && unsure && v.wrapper.is_none() && v.chunk.is_none() {
         return;
@@ -1084,7 +1096,7 @@ fn emit_invoke(
     let raw_len = c.raw_end - c.raw_start;
     for (slot, kind, meta, s) in found {
         let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
-        if text.is_empty() {
+        if text.is_empty() && (kind != SpanKind::Assistant || meta || !s.complete) {
             continue;
         }
         // Read-only (signed): see the module docs.
@@ -1108,7 +1120,7 @@ fn emit_invoke(
 /// as its own read-only stream over the whole base64 value.
 fn emit_whole(c: JStr, dec: &[u8], kind: SpanKind, s: JStr, out: &mut Parsed) {
     let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
-    if text.is_empty() {
+    if text.is_empty() && (kind != SpanKind::Assistant || !s.complete) {
         return;
     }
     // Read-only (signed): see the module docs.

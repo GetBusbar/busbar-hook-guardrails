@@ -685,10 +685,14 @@ impl<'de> serde::de::Visitor<'de> for StreamIndexSeed {
     }
 }
 
-/// Tool definitions, structured results and error diagnostics can contain call-shaped examples.
-/// Both output policies skip these subtrees while still checking calls in sibling fields.
+/// Definitions, results, diagnostics and server-initiated MCP params (including
+/// notifications/message data) are not model invocations. Only the output walkers
+/// use this filter. On send, both policies still check tools/call params directly.
 fn is_tool_data(key: &str) -> bool {
-    matches!(key, "tools" | "structuredContent" | "error")
+    matches!(
+        key,
+        "tools" | "structuredContent" | "toolResult" | "error" | "params"
+    )
 }
 
 /// Key for a streamed OpenAI `delta.tool_calls[]` entry.

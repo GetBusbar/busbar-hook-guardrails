@@ -280,13 +280,26 @@ pub fn push_base64(stream: &mut Stream, buf: &[u8], s: JStr) -> bool {
 
 /// Push a single JSON string as its own stream.
 pub fn push_single(out: &mut Parsed, buf: &[u8], s: JStr, kind: SpanKind, new: bool, signed: bool) {
+    push_snapshot(out, buf, s, kind, new, signed, false);
+}
+
+/// Preserve explicit empty assistant replies for schema validation, while dropping empty
+/// history, metadata, incomplete strings and placeholders on added events.
+pub(crate) fn push_snapshot(
+    out: &mut Parsed,
+    buf: &[u8],
+    s: JStr,
+    kind: SpanKind,
+    new: bool,
+    signed: bool,
+    completed_text: bool,
+) {
     let mut st = Stream::new(kind, new, signed);
     st.from_structured_tool = kind == SpanKind::ToolDescription;
     push_json(&mut st, buf, s);
-    if st.text.is_empty() {
-        return;
+    if !st.text.is_empty() || (completed_text && new && kind == SpanKind::Assistant && s.complete) {
+        out.streams.push(st);
     }
-    out.streams.push(st);
 }
 
 /// Decode a base64 JSON string for a declared `text/*` part as a single stream.

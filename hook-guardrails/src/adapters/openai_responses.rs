@@ -41,10 +41,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     ensure_sse_events, is_schema_desc, is_top_key, key, mark_meta, push_base64_single, push_single,
-    reorder_streams_by_key, set_index, sse_events, tag_msg, value, walk_one, walk_sse_event,
-    Adapter, Cx, Joiner, ParseError, Parsed,
+    push_snapshot, reorder_streams_by_key, set_index, sse_events, tag_msg, value, walk_one,
+    walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
 };
-use crate::json::{index_at, path_is, JStr, PathSeg, Visitor};
+use crate::json::{index_at, path_is, skip_ws, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
 use crate::view::Stream;
 
@@ -101,8 +101,8 @@ enum Field {
     Result,
     /// A tool description (`mcp_list_tools` `tools[]`): `tool_description` whatever the item.
     Desc,
-    /// A base64 image (`image_generation_call` `result`): opaque.
-    Image,
+    /// A non-empty result may be an image. Its item type can arrive after the result.
+    Image { replayed: bool },
 }
 
 /// An input or output item.
@@ -110,6 +110,8 @@ enum Field {
 struct Item {
     idx: u32,
     from_item: bool,
+    empty_content: bool,
+    replayed_type: bool,
     ty: Vec<u8>,
     role: Vec<u8>,
     encrypted: bool,
@@ -120,7 +122,7 @@ struct Item {
 #[derive(Default)]
 struct Part {
     idx: u32,
-    file: bool,
+    file_start: Option<usize>,
     file_text: Option<JStr>,
 }
 
@@ -154,6 +156,7 @@ enum Top {
 struct Walker<'b> {
     buf: &'b [u8],
     mode: Mode,
+    prefix_len: usize,
     items: Vec<Item>,
     cur: Option<Item>,
     part: Option<Part>,
@@ -175,10 +178,11 @@ struct Walker<'b> {
 }
 
 impl<'b> Walker<'b> {
-    fn new(buf: &'b [u8], mode: Mode) -> Walker<'b> {
+    fn new(buf: &'b [u8], mode: Mode, prefix_len: usize) -> Walker<'b> {
         Walker {
             buf,
             mode,
+            prefix_len,
             items: Vec::new(),
             cur: None,
             part: None,
@@ -231,12 +235,10 @@ impl<'b> Walker<'b> {
     /// Close the current part: a file part with no decodable text body is opaque.
     fn finish_part(&mut self) {
         let Some(part) = self.part.take() else { return };
-        if !part.file {
-            return;
-        }
+        let Some(start) = part.file_start else { return };
         match (part.file_text, self.cur.as_mut()) {
-            (Some(s), Some(it)) => it.texts.push((Field::FileData, part.idx, s)),
-            _ => self.opaque += 1,
+            (Some(s), Some(it)) if s.complete => it.texts.push((Field::FileData, part.idx, s)),
+            _ => self.opaque += u32::from(start >= self.prefix_len),
         }
     }
 
@@ -261,9 +263,21 @@ fn is_part(rest: &[PathSeg<'_>]) -> bool {
 }
 
 impl<'a> Visitor<'a> for Walker<'_> {
-    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+    fn enter_at(&mut self, p: &[PathSeg<'a>], is_obj: bool, offset: usize) {
         self.note_top(p);
         if !is_obj {
+            // Only a closed, explicitly empty array represents empty content. A partial
+            // array, a missing field or a non-text part does not create a reply.
+            if self.mode != Mode::Request
+                && self
+                    .item_depth(p)
+                    .is_some_and(|d| path_is(&p[d..], &["content"]))
+                && self.buf.get(skip_ws(self.buf, offset + 1)) == Some(&b']')
+            {
+                if let Some(it) = self.cur.as_mut() {
+                    it.empty_content = true;
+                }
+            }
             return;
         }
         if self.mode != Mode::Request
@@ -324,7 +338,10 @@ impl<'a> Visitor<'a> for Walker<'_> {
             let rest = &p[d..];
             let Some(it) = self.cur.as_mut() else { return };
             match rest {
-                [PathSeg::Key(b"type")] => it.ty = value(buf, s).into_owned(),
+                [PathSeg::Key(b"type")] => {
+                    it.ty = value(buf, s).into_owned();
+                    it.replayed_type = s.raw_end <= self.prefix_len;
+                }
                 [PathSeg::Key(b"role")] => it.role = value(buf, s).into_owned(),
                 [PathSeg::Key(b"encrypted_content")] => it.encrypted = s.raw_end > s.raw_start,
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output")] => {
@@ -348,29 +365,30 @@ impl<'a> Visitor<'a> for Walker<'_> {
                         // Text parts are read by their `text`/`refusal`.
                         b"input_text" | b"output_text" | b"text" | b"refusal" | b"summary_text"
                         | b"reasoning_text" => {}
-                        b"input_file" => {
+                        b"input_file" if s.complete => {
                             if let Some(part) = self.part.as_mut() {
-                                part.file = true;
+                                part.file_start.get_or_insert(s.raw_end);
                             }
                         }
                         // Every other part (`input_image`, `input_audio`, `input_video`, a type this adapter
                         // doesn't know) is unscreened: count it.
-                        _ => self.opaque += 1,
+                        _ => self.opaque += u32::from(s.complete && s.raw_end >= self.prefix_len),
                     }
                 }
                 // `computer_call_output`: the screenshot is one object, not a part array.
                 [PathSeg::Key(b"output"), PathSeg::Key(b"type")]
-                    if &value(buf, s)[..] == b"computer_screenshot" =>
+                    if s.complete && &value(buf, s)[..] == b"computer_screenshot" =>
                 {
-                    self.opaque += 1
+                    self.opaque += u32::from(s.raw_end >= self.prefix_len)
                 }
                 // `image_generation_call`: the generated image, base64 (empty while in progress).
                 [PathSeg::Key(b"result")] if s.raw_end > s.raw_start => {
-                    it.texts.push((Field::Image, 0, s))
+                    let replayed = s.raw_start < self.prefix_len;
+                    it.texts.push((Field::Image { replayed }, 0, s));
                 }
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"file_data")] => {
                     if let Some(part) = self.part.as_mut() {
-                        part.file = true;
+                        part.file_start.get_or_insert(s.raw_start - 1);
                         part.file_text = text_data_url(buf, s);
                     }
                 }
@@ -467,7 +485,9 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 }
                 [PathSeg::Key(b"diff")] => self.top.push((Top::Diff, s)),
                 // `response.image_generation_call.partial_image`: a base64 image.
-                [PathSeg::Key(b"partial_image_b64")] => self.opaque += 1,
+                [PathSeg::Key(b"partial_image_b64")] => {
+                    self.opaque += u32::from(s.raw_start > self.prefix_len);
+                }
                 _ => {}
             },
         }
@@ -568,26 +588,6 @@ fn is_output_item(it: &Item) -> bool {
         )
 }
 
-/// An explicit empty reply still needs schema validation. Empty annotations, unfinished
-/// strings and placeholders on added events follow the usual empty-string filtering.
-fn push_snapshot(
-    out: &mut Parsed,
-    buf: &[u8],
-    s: JStr,
-    kind: SpanKind,
-    new: bool,
-    signed: bool,
-    completed_text: bool,
-) {
-    if completed_text && kind == SpanKind::Assistant && s.complete {
-        let mut stream = Stream::new(kind, new, signed);
-        super::push_json(&mut stream, buf, s);
-        out.streams.push(stream);
-    } else {
-        push_single(out, buf, s, kind, new, signed);
-    }
-}
-
 fn emit_item(
     out: &mut Parsed,
     buf: &[u8],
@@ -611,15 +611,33 @@ fn emit_item(
     };
     // A caller's system/developer message is history wherever it sits (GUARDRAILS §11a O12).
     let text_new = new && !(side == Side::Request && matches!(text, Some((SpanKind::System, _))));
+    let completed = matches!(side, Side::Response | Side::Stream { completed: true });
+    if completed
+        && it.empty_content
+        && matches!(ty, b"message" | b"")
+        && role_kind(&it.role, side) == SpanKind::Assistant
+    {
+        if let Some(parts) = assistant_parts.as_mut() {
+            parts.push((0, out.streams.len()));
+        }
+        out.streams
+            .push(Stream::new(SpanKind::Assistant, true, false));
+    }
     for &(f, part_idx, s) in &it.texts {
         match f {
             Field::Args => push_single(out, buf, s, SpanKind::ToolCall, new, false),
             Field::Text | Field::Annot => {
                 if let Some((kind, signed)) = text {
                     let at = out.streams.len();
-                    let completed = f == Field::Text
-                        && matches!(side, Side::Response | Side::Stream { completed: true });
-                    push_snapshot(out, buf, s, kind, text_new, signed, completed);
+                    push_snapshot(
+                        out,
+                        buf,
+                        s,
+                        kind,
+                        text_new,
+                        signed,
+                        completed && f == Field::Text,
+                    );
                     if f == Field::Annot {
                         // Citation metadata is screened, but is not reply text (`Stream::meta`).
                         mark_meta(out, at);
@@ -642,8 +660,9 @@ fn emit_item(
             }
             Field::Result => push_single(out, buf, s, SpanKind::ToolResult, new, false),
             Field::Desc => push_single(out, buf, s, SpanKind::ToolDescription, new, false),
-            Field::Image => {
-                if ty == b"image_generation_call" {
+            Field::Image { replayed } => {
+                // Both the type and the first result byte must have been seen to count it earlier.
+                if ty == b"image_generation_call" && !(it.replayed_type && replayed) {
                     out.opaque_parts += 1;
                 }
             }
@@ -652,7 +671,7 @@ fn emit_item(
 }
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walker::new(buf, Mode::Request);
+    let mut w = Walker::new(buf, Mode::Request, 0);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))? {
         out.truncated = true;
     } else if !w.known {
@@ -687,7 +706,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 }
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walker::new(buf, Mode::Response);
+    let mut w = Walker::new(buf, Mode::Response, 0);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))? {
         out.truncated = true;
     } else if !w.known {
@@ -767,8 +786,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
-        let prev_opaque = out.opaque_parts;
-        let mut w = Walker::new(buf, Mode::Event);
+        let mut w = Walker::new(buf, Mode::Event, cx.prefix_len);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
         if walk_sse_event(buf, &ev, &mut w, out).is_err() || w.bad_index {
@@ -868,7 +886,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             }
             // A delta event this adapter doesn't know: its text goes out unscreened, so it is counted.
             if top == Top::Delta && ty.ends_with(b".delta") {
-                out.opaque_parts += 1;
+                let new_type = w.ty.is_some_and(|t| t.raw_end > cx.prefix_len);
+                out.opaque_parts += u32::from(new_type || s.raw_start > cx.prefix_len);
                 continue;
             }
             // Whole-text copies on `.done`, part and annotation events.
@@ -941,9 +960,6 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
                 opened.close_all(out, at)
             }
             _ => {}
-        }
-        if ev.data_end <= cx.prefix_len {
-            out.opaque_parts = prev_opaque;
         }
     }
     ensure_sse_events(

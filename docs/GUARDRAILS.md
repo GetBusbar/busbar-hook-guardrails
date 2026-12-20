@@ -90,7 +90,7 @@ Console and the website list each guardrail separately.
    - a malformed or truncated body in an adapted format;
    - compressed gRPC frames;
    - a request for logprobs while a windowed output gate enforces on the scope (§2);
-   - under `split_finding: block`, a `short_tail` on an enforcing variant (the value couldn't be seen whole) (§2).
+   - a `short_tail` when the stream cannot be resynchronized from `PRIOR_TAIL`. Every gate returns `Fail(Malformed)` regardless of the variant or `split_finding` setting (§5).
 5. **Tier B**:
    - vendor errors, timeouts and authentication failures;
    - per-connector FETCH concurrency failing fast;
@@ -489,7 +489,7 @@ Columns:
 **Overlap.**
 - `PRIOR_TAIL` holds the last `output_overlap_bytes` of wire bytes released in the unit, across windows and forced cuts (DESIGN v8). Guardrails set this to 16384.
 - Wire bytes include framing, so how much **decoded text** 16 KiB carries depends heavily on the format.
-- **The SDK computes that coverage on every call.** If it's shorter than needed **and a keyword or prefilter hit reaches back into the tail**, the guardrail counts `unscreened{reason="short_tail"}` for that window.
+- If the adapter cannot locate the start of the continued event or array element in `PRIOR_TAIL`, the plugin counts `short_tail`. Every gate fails closed with `Fail(Malformed)`. A tap skips the leading fragment and continues screening.
 
 **Typical coverage, which is conditional and not guaranteed.** These are estimates; W0e replaces them with figures measured from recorded fixtures.
 
@@ -561,14 +561,14 @@ custom: [ ...at most 20... ]   # not implemented yet
   - A rotated value takes effect when the hook is reopened.
 
 **Metrics.**
-- Ten counters, each labelled `{guardrail}`:
-  - `guardrail_detected_total` (every finding counted, whatever its action);
-  - `guardrail_masked_total`, `guardrail_blocked_total`, `guardrail_stripped_total`;
-  - `guardrail_would_block_total`, `guardrail_would_mask_total`, `guardrail_would_strip_total`, `guardrail_would_alert_total`;
-  - `guardrail_logged_total`, `guardrail_alerted_total`.
-- Each counter has at most about **73** label sets: 45 built-in, 8 curated secrets families, and at most 20 custom. Guardrail ids are at most 64 bytes.
-- Plus `guardrail_unscreened_total{reason}`, where `reason` is `binary`, `unknown_format`, `deadline`, `module_error`, `budget_exhausted`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` (a finding in a signed span left unedited; it carries the guardrail) or `degraded` (a window that started mid-document, scanned as raw text). Variants whose action is `log` count in `guardrail_logged_total` whatever their mode, so there is no `would_log`.
-- That's about **730 series per instance** (10 × 73), plus the unscreened series. DESIGN C5a sizes Console ingest from this figure.
+- The plugin exports six counters with labels `{guardrail,direction}`. The direction is `send` or `output`.
+  - `guardrail_detected_total` counts findings across all actions.
+  - `guardrail_blocked_total` includes blocks, masks and strips.
+  - `guardrail_would_block_total` includes would-block, would-mask and would-strip findings.
+  - `guardrail_logged_total` counts logged findings in either mode.
+  - `guardrail_alerted_total` and `guardrail_would_alert_total` count alerts and monitor-mode alerts respectively.
+- `guardrail_unscreened_total{reason,direction}` counts events by reason and direction only. The reasons are `binary`, `unknown_format`, `deadline`, `module_error`, `budget_exhausted`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` and `degraded`.
+- For 73 guardrail ids and two directions, the six guardrail counters have up to 876 series per instance (6 × 73 × 2). The ten unscreened reasons add up to 20 series.
 
 **Console prerequisite (DESIGN C5a, hard).** Labelled series must be kept. Today the Console agent:
 - keeps only `MAX_HOOK_METRICS = 64` entries per hook;
@@ -702,7 +702,7 @@ These are settled in implementation, each with a red-then-green test in CI. None
 - **O6.** Timeout defaults are set per kind. Taps: 1500 ms. Gates: from W0f measurements. The budget-wait formula is not circular: the wait takes at most half the deadline, and the scan gets the rest.
 
 **Metrics**
-- **O7.** `guardrail_unscreened_total` gets a `guardrail` label **only for `short_tail`, `needs_whole` and `split_unmasked`**, as separate metrics, to stay under 256 label sets.
+- **O7.** The plugin exports `guardrail_unscreened_total{reason,direction}` for all reasons, including `short_tail`, `needs_whole` and `split_unmasked`. It omits the guardrail id from this counter.
 
 **Mapping, licences and performance**
 - **O8.** In the OWASP mapping, LLM05 also lists `content.script`, `content.code`, `agent.sql`, `agent.shell` and `url.exfil-shape`.

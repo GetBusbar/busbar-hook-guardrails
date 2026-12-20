@@ -413,7 +413,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     }
     let reply_from = out.streams.len();
     for &(kind, s) in &v.found {
-        push_single(out, buf, s, kind, true, false);
+        super::push_snapshot(out, buf, s, kind, true, false, true);
     }
     tag_msg(out, reply_from, Some(0));
     for &s in &v.cites {

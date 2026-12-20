@@ -619,7 +619,15 @@ fn emit_part(
     for &(f, s) in &part.texts {
         match f {
             Field::Text if part.thought => push_single(out, buf, s, SpanKind::Reasoning, new, true),
-            Field::Text => push_single(out, buf, s, kind, new, part.sig || text_signed),
+            Field::Text => super::push_snapshot(
+                out,
+                buf,
+                s,
+                kind,
+                new,
+                part.sig || text_signed,
+                matches!(part.owner, Owner::Cand(_)),
+            ),
             _ => emit_field(out, buf, part, f, s, kind, new),
         }
     }
@@ -889,13 +897,21 @@ impl Joined {
                     }
                     continue;
                 }
+                if f == Field::Data && s.complete && is_text_media(&part.mime) {
+                    // Append at the point of occurrence: later text can follow this attachment,
+                    // even in a different chunk. Keep the base64 segment's wire mapping.
+                    let i = self.get(out, cand, false);
+                    let st = &mut out.streams[i];
+                    if !super::push_base64(st, buf, s) {
+                        out.malformed_text = true;
+                    }
+                    st.signed |= part.sig;
+                    st.open = true;
+                    continue;
+                }
                 if f != Field::Text {
-                    // Keep replayed text for screening, including decoded text/* attachments.
-                    // Only the opaque counter belongs to the first window.
-                    if f == Field::Data
-                        && s.raw_start <= w.prefix_len
-                        && (!s.complete || !is_text_media(&part.mime))
-                    {
+                    // Remaining inline data is opaque or unfinished. Count its opening quote once.
+                    if f == Field::Data && s.raw_start <= w.prefix_len {
                         continue;
                     }
                     let from = out.streams.len();
@@ -905,7 +921,7 @@ impl Joined {
                     }
                     continue;
                 }
-                if s.complete && s.raw_start == s.raw_end {
+                if part.thought && s.complete && s.raw_start == s.raw_end {
                     continue;
                 }
                 let i = self.get(out, cand, part.thought);
