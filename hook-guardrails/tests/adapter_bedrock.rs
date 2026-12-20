@@ -1005,6 +1005,36 @@ fn opaque_deltas_are_counted_once_at_every_payload_and_crc_split() {
 }
 
 #[test]
+fn invoke_redacted_thinking_counts_once_across_base64_splits() {
+    for event in [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"AAAAAAAAAAAAAAAA"}}"#,
+        r#"{"content_block":{"type":"redacted_thinking","data":"AAAAAAAAAAAAAAAA"},"index":0,"type":"content_block_start"}"#,
+    ] {
+        let media = chunk(event);
+        let start = media.len() - 4 - 2 - b64(event).len();
+        for cut in start..media.len() {
+            let first = parse(&media[..cut], &stream_cx(INVOKE_STREAM, false));
+            let next = Cx {
+                prefix_len: cut,
+                ..stream_cx(INVOKE_STREAM, true)
+            };
+            let replay = parse(&media, &next);
+            assert_eq!(
+                first.opaque_parts + replay.opaque_parts,
+                1,
+                "{event} at {cut}"
+            );
+        }
+        let data = event.find("AAAAAAAA").expect("data");
+        if event.starts_with(r#"{"type""#) {
+            let cut = start + (data / 3 + 2) * 4;
+            let first = parse(&media[..cut], &stream_cx(INVOKE_STREAM, false));
+            assert_eq!(first.opaque_parts, 1);
+        }
+    }
+}
+
+#[test]
 fn complete_opaque_frame_in_prior_tail_does_not_recount_opaque_parts() {
     let img = frame(
         "contentBlockDelta",

@@ -719,6 +719,43 @@ fn explicit_params_required_rule_without_params_is_refused_and_content_type_para
 }
 
 #[test]
+fn disabled_rules_need_no_params_and_docs_say_so() {
+    for id in [
+        "leak.canary",
+        "content.custom-regex",
+        "content.size",
+        "content.tool-args-schema",
+    ] {
+        let cfg = serde_json::json!({"rules": {(id): {"action": "off"}}});
+        Guardrails::open(cfg.to_string().as_bytes()).expect(id);
+        let enabled = serde_json::json!({"rules": {(id): {"action": "block"}}});
+        assert!(
+            Guardrails::open(enabled.to_string().as_bytes()).is_err(),
+            "{id}"
+        );
+    }
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../settings.schema.json")).expect("settings schema");
+    let params = schema["properties"]["params"]["description"]
+        .as_str()
+        .expect("params");
+    let catalogue = busbar_hook_guardrails::registry::catalogue().expect("catalogue");
+    for id in ["leak.canary", "content.tool-args-schema"] {
+        let def = catalogue.definitions.iter().find(|d| d.id == id).expect(id);
+        for doc in [
+            include_str!("../../README.md"),
+            params,
+            def.guarantee.as_str(),
+        ] {
+            assert!(
+                doc.contains("action: off"),
+                "{id} missing disabled rule exception"
+            );
+        }
+    }
+}
+
+#[test]
 fn prefix_glob_and_off_action_do_not_require_optional_params_while_metadata_path_flags() {
     assert!(
         Guardrails::open(br#"{"rules": {"leak.*": {"mode": "monitor"}}}"#).is_ok(),
@@ -1349,6 +1386,66 @@ fn tap_sse_does_not_double_count_replayed_audio_part_from_prior_tail() {
 }
 
 #[test]
+fn opaque_holdback_is_counted_on_release_and_still_rejected_immediately() {
+    let pass = common::open(common::ENFORCE_CARD);
+    let reject =
+        common::open(r#"{"opaque":"reject","rules":{"pii.payment-card":{"mode":"enforce"}}}"#);
+    let audio = "data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"AAAA\"}}}]}\n\n";
+    let images = r#"{"jsonrpc":"2.0","result":{"content":[{"type":"image","data":"AAAA"},{"type":"image","data":"BBBB"}]}}"#;
+    let binary = |g: &Guardrails, input: Input<'_>, expected| {
+        let v = g.screen(&input, &mut Scratch::default());
+        assert_eq!(v.decision, expected, "{v:?}");
+        v.counts
+            .iter()
+            .filter(|c| c.metric == Metric::Unscreened(Unscreened::Binary))
+            .count()
+    };
+    for (wire, ct, body) in [
+        (
+            "openai_chat",
+            SSE,
+            format!("{audio}{}", audio.replace("AAAA", "BBBB")),
+        ),
+        ("mcp", SSE, format!("data: {images}\n\n")),
+        ("mcp", JSON, images.to_owned()),
+    ] {
+        let input = ro(body.as_bytes(), Direction::Output, Role::Gate, wire, ct);
+        for (cut, released) in [
+            (0, 0),
+            (body.find("AAAA").expect("first") + 1, 1),
+            (body.find("BBBB").expect("second") - 1, 1),
+            (body.find("BBBB").expect("second") + 1, 2),
+        ] {
+            let first = Input {
+                is_final: false,
+                release_len: Some(cut),
+                ..input
+            };
+            let next = Input {
+                prior_tail: &input.bytes[..cut],
+                tail_at_start: true,
+                bytes: &input.bytes[cut..],
+                ..input
+            };
+            assert_eq!(
+                binary(&pass, first, Decision::Abstain),
+                released,
+                "{wire} {cut}"
+            );
+            assert_eq!(
+                binary(&pass, next, Decision::Abstain),
+                2 - released,
+                "{wire} {cut}"
+            );
+            assert_eq!(
+                binary(&reject, first, Decision::Reject(RejectReason::Opaque)),
+                2
+            );
+        }
+    }
+}
+
+#[test]
 fn schema_ref_errors_preserve_cause_and_testkit_checks_multiplicity() {
     let err_non_str = Guardrails::open(
         br#"{
@@ -1610,6 +1707,11 @@ fn schema_checks_explicit_empty_assistant_text_across_adapters() {
             JSON,
             br#"{"output":{"message":{"role":"assistant","content":[{"text":""}]}}}"#,
         ),
+        (
+            "bedrock_invoke",
+            JSON,
+            br#"{"type":"message","role":"assistant","content":[{"type":"text","text":""}]}"#,
+        ),
         ("bedrock_invoke", common::ES, invoke.as_slice()),
         ("bedrock_invoke", common::ES, prefill.as_slice()),
     ] {
@@ -1620,6 +1722,38 @@ fn schema_checks_explicit_empty_assistant_text_across_adapters() {
         assert!(
             matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "content.json-schema"),
             "{wire} {ct} {v:?}"
+        );
+    }
+}
+
+#[test]
+fn gemini_signature_only_parts_do_not_create_schema_replies() {
+    let g = common::open(
+        r#"{"rules":{"content.json-schema":{"mode":"enforce"}},"params":{"content.json-schema":{"default":{"type":"object"}}}}"#,
+    );
+    let call = r#"{"functionCall":{"name":"weather","args":{}}}"#;
+    let sig = r#"{"text":"","thoughtSignature":"c2ln"}"#;
+    let candidate =
+        |parts: &str| format!(r#"{{"candidates":[{{"content":{{"parts":[{parts}]}}}}]}}"#);
+    let first = candidate(call);
+    let last = candidate(sig);
+    for (ct, body) in [
+        (JSON, candidate(&format!("{call},{sig}"))),
+        (JSON, format!("[{first},{last}]")),
+        (SSE, format!("data: {first}\n\ndata: {last}\n\n")),
+    ] {
+        let screen = |s: &str| {
+            g.screen(
+                &ro(s.as_bytes(), Direction::Output, Role::Gate, "gemini", ct),
+                &mut Scratch::default(),
+            )
+            .decision
+        };
+        assert_eq!(screen(&body), Decision::Abstain, "{body}");
+        let invalid = body.replace(r#""text":"""#, r#""text":"invalid""#);
+        assert!(
+            matches!(screen(&invalid), Decision::Reject(RejectReason::Blocked(_))),
+            "{invalid}"
         );
     }
 }
@@ -1757,6 +1891,50 @@ fn tool_policies_ignore_mcp_result_data_but_check_custom_calls() {
                 .filter(|c| c.metric == Metric::Detected && c.guardrail.as_deref() == Some(gid))
                 .count();
             assert_eq!(hits, expected, "{gid} {v:?}");
+        }
+    }
+}
+
+#[test]
+fn gemini_tool_policies_ignore_results_but_enforce_sibling_calls() {
+    for id in ["agent.tool-acl", "content.tool-args-schema"] {
+        let cfg = serde_json::json!({
+            "rules": {(id): {"mode": "enforce", "action": "block"}},
+            "params": {
+                "agent.tool-acl": {"allow": ["weather"]},
+                "content.tool-args-schema": {"tools": {"weather": {}}, "unknown_tools": "block"}
+            }
+        });
+        let g = common::open(&cfg.to_string());
+        for key in [
+            "functionResponse",
+            "toolResponse",
+            "function_response",
+            "tool_response",
+        ] {
+            let call = serde_json::json!({"functionCall":{"name":"inventory","args":{}}});
+            let result =
+                serde_json::json!({(key): {"name":"weather", "response":{"nested":[call]}}});
+            for (parts, real_call) in [
+                (serde_json::json!([result]), false),
+                (serde_json::json!([result, call]), true),
+            ] {
+                let body = serde_json::json!({"candidates":[{"content":{"parts":parts}}]});
+                for (ct, raw) in [(JSON, body.to_string()), (SSE, format!("data: {body}\n\n"))] {
+                    let v = g.screen(
+                        &ro(raw.as_bytes(), Direction::Output, Role::Gate, "gemini", ct),
+                        &mut Scratch::default(),
+                    );
+                    if real_call {
+                        assert!(
+                            matches!(v.decision, Decision::Reject(RejectReason::Blocked(ref gid)) if gid.as_ref() == id),
+                            "{raw} {v:?}"
+                        );
+                    } else {
+                        assert_eq!(v.decision, Decision::Abstain, "{id} {raw} {v:?}");
+                    }
+                }
+            }
         }
     }
 }
