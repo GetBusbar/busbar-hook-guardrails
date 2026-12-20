@@ -237,6 +237,20 @@ fn anthropic_stream_index_after_delta_keys_the_right_block() {
     );
 }
 
+#[test]
+fn anthropic_stream_preserves_first_seen_order_when_deltas_interleave() {
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"text\":\"x\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"y\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"z\"},\"index\":1}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    );
+    let p = anth(body.as_bytes(), Direction::Output, SSE);
+    assert_eq!(common::texts(&p), ["xz", "y"]);
+    assert!(!p.streams[0].open);
+    assert!(p.streams[1].open);
+}
+
 // F265/F266: behaviour guard only (not a red proof of the quadratic cost): the role lookup, now a binary search,
 // still maps every message, including role-less ones.
 #[test]

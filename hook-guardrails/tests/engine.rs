@@ -704,6 +704,24 @@ fn tap_counts_a_deferred_sse_finding_in_the_next_window() {
     assert_eq!(n(&v2, Metric::WouldMask), 1, "{:?}", v2.counts);
 }
 
+fn anthropic_tap_split(
+    g: &Guardrails,
+    body: &str,
+    cut: usize,
+    tail_at_start: bool,
+) -> (usize, usize) {
+    let (first, rest) = body.as_bytes().split_at(cut);
+    let mut i = out_input(first, Role::Tap, "anthropic_messages", SSE);
+    i.is_final = false;
+    let v1 = g.screen(&i, &mut Scratch::default());
+
+    let mut i = out_input(rest, Role::Tap, "anthropic_messages", SSE);
+    i.prior_tail = first;
+    i.tail_at_start = tail_at_start;
+    let v2 = g.screen(&i, &mut Scratch::default());
+    (n(&v1, Metric::WouldMask), n(&v2, Metric::WouldMask))
+}
+
 #[test]
 fn anthropic_tap_counts_a_trailing_card_once_across_stop_type_splits() {
     let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
@@ -719,24 +737,75 @@ fn anthropic_tap_counts_a_trailing_card_once_across_stop_type_splits() {
         );
         let start = body.rfind("content_block_stop").unwrap();
         for cut in start..=start + "content_block_stop".len() {
-            let (first, rest) = body.as_bytes().split_at(cut);
-            let mut i = out_input(first, Role::Tap, "anthropic_messages", SSE);
-            i.is_final = false;
-            let v1 = g.screen(&i, &mut Scratch::default());
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_split(&g, &body, cut, tail_at_start);
+                assert_eq!(
+                    before + after,
+                    1,
+                    "{stop} at {cut}, tail_at_start={tail_at_start}: {before} then {after}"
+                );
+            }
+        }
+    }
+}
 
-            let mut i = out_input(rest, Role::Tap, "anthropic_messages", SSE);
-            i.prior_tail = first;
-            i.tail_at_start = true;
-            let v2 = g.screen(&i, &mut Scratch::default());
+#[test]
+fn anthropic_tap_waits_for_the_stop_index_before_closing_block_zero() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    );
+    let start = body.find("data: {\"type\":\"content_block_stop").unwrap();
+    let end = body.find("\"index\":1}").unwrap() + "\"index\":1".len();
+    for cut in start..=end {
+        for tail_at_start in [false, true] {
             assert_eq!(
-                n(&v1, Metric::WouldMask) + n(&v2, Metric::WouldMask),
-                1,
-                "{stop} at {cut}: {:?} then {:?}",
-                v1.counts,
-                v2.counts
+                anthropic_tap_split(&g, body, cut, tail_at_start),
+                (0, 1),
+                "at {cut}, tail_at_start={tail_at_start}"
             );
         }
     }
+}
+
+#[test]
+fn anthropic_data_only_tap_counts_the_stop_when_both_type_and_index_are_known() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    // A known index needs the type's closing quote. A trailing number needs
+    // its delimiter, and an omitted index only defaults to zero at object end.
+    for (stop, delimiter) in [
+        (r#"{"index":0,"type":"content_block_stop"}"#, '"'),
+        (r#"{"type":"content_block_stop","index":0}"#, '}'),
+        (r#"{"type":"content_block_stop"}"#, '}'),
+    ] {
+        let body = format!(
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"text\":\"pay 4111 1111 1111 1111\"}}}}\n\n\
+             data: {stop}\n\n"
+        );
+        let start = body.find("content_block_stop").unwrap();
+        let closed_at = body.rfind(delimiter).unwrap();
+        for cut in start..=body.len() {
+            for tail_at_start in [false, true] {
+                assert_eq!(
+                    anthropic_tap_split(&g, &body, cut, tail_at_start),
+                    if cut <= closed_at { (0, 1) } else { (1, 0) },
+                    "{stop} at {cut}, tail_at_start={tail_at_start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tap_retries_from_the_sse_boundary_when_the_leading_field_is_a_fragment() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let tail = b"data: fragment\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"pay 4111";
+    let mut i = out_input(b" 1111 1111 1111 now\"}}\n\n", Role::Tap, "anthropic", SSE);
+    i.prior_tail = tail;
+    let v = g.screen(&i, &mut Scratch::default());
+    assert_eq!(n(&v, Metric::WouldMask), 1, "{:?}", v.counts);
 }
 
 /// R33: a finding followed by more text inside PRIOR_TAIL was handled by the previous window and is not
