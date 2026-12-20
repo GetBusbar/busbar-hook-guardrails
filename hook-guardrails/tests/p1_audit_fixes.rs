@@ -1408,6 +1408,21 @@ fn opaque_holdback_is_counted_on_release_and_still_rejected_immediately() {
         ),
         ("mcp", SSE, format!("data: {images}\n\n")),
         ("mcp", JSON, images.to_owned()),
+        (
+            "openai_chat",
+            JSON,
+            r#"{"choices":[{"message":{"audio":{"data":"AAAA"}}},{"message":{"audio":{"data":"BBBB"}}}]}"#.to_owned(),
+        ),
+        (
+            "gemini",
+            JSON,
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"data":"AAAA"}},{"inlineData":{"data":"BBBB"}}]}}]}"#.to_owned(),
+        ),
+        (
+            "a2a",
+            JSON,
+            r#"{"result":{"role":"agent","parts":[{"raw":"AAAA"},{"raw":"BBBB"}]}}"#.to_owned(),
+        ),
     ] {
         let input = ro(body.as_bytes(), Direction::Output, Role::Gate, wire, ct);
         for (cut, released) in [
@@ -1440,6 +1455,71 @@ fn opaque_holdback_is_counted_on_release_and_still_rejected_immediately() {
             assert_eq!(
                 binary(&reject, first, Decision::Reject(RejectReason::Opaque)),
                 2
+            );
+        }
+    }
+}
+
+#[test]
+fn released_document_media_is_counted_before_the_tail_loses_the_start() {
+    let g = common::open(common::ENFORCE_CARD);
+    for (wire, doc, parts) in [
+        (
+            "openai_chat",
+            r#"{"choices":[{"message":{"audio":{"data":"AAAA"}}}]}"#,
+            1,
+        ),
+        (
+            "openai_responses",
+            r#"{"output":[{"type":"image_generation_call","result":"AAAA"}]}"#,
+            1,
+        ),
+        (
+            "gemini",
+            r#"{"candidates":[{"content":{"parts":[{"inlineData":{"data":"AAAA"}},{"fileData":{"fileUri":"gs://file"}}]}}]}"#,
+            2,
+        ),
+        (
+            "anthropic",
+            r#"{"content":[{"type":"image"},{"type":"redacted_thinking","data":"AAAA"}]}"#,
+            2,
+        ),
+        (
+            "bedrock_converse",
+            r#"{"output":{"message":{"content":[{"image":{"source":{"bytes":"AAAA"}}}]}}}"#,
+            1,
+        ),
+        (
+            "a2a",
+            r#"{"result":{"role":"agent","parts":[{"file":{"uri":"https://example.org/file"}}]}}"#,
+            1,
+        ),
+    ] {
+        let body = format!("{doc}{} ", " ".repeat(17 * 1024));
+        let input = ro(body.as_bytes(), Direction::Output, Role::Gate, wire, JSON);
+        let cut = body.len() - 1;
+        let first = Input {
+            is_final: false,
+            release_len: Some(cut),
+            ..input
+        };
+        let next = Input {
+            prior_tail: &input.bytes[cut - 16 * 1024..cut],
+            tail_at_start: false,
+            bytes: &input.bytes[cut..],
+            ..input
+        };
+        for (window, expected, degraded) in [(first, parts, false), (next, 0, true)] {
+            let v = g.screen(&window, &mut Scratch::default());
+            assert_eq!(v.decision, Decision::Abstain, "{wire} {v:?}");
+            assert_eq!(has(&v, Metric::Unscreened(Unscreened::Degraded)), degraded);
+            assert_eq!(
+                v.counts
+                    .iter()
+                    .filter(|c| c.metric == Metric::Unscreened(Unscreened::Binary))
+                    .count(),
+                expected,
+                "{wire} {v:?}"
             );
         }
     }
@@ -1693,6 +1773,12 @@ fn schema_checks_explicit_empty_assistant_text_across_adapters() {
         r#"{"type":"message_start","message":{"content":[{"type":"text","text":""}]}}"#,
     );
     for (wire, ct, body) in [
+        ("anthropic", JSON, br#"{"completion":""}"#.as_slice()),
+        (
+            "openai_chat",
+            JSON,
+            br#"{"choices":[{"text":"{}"},{"text":""}]}"#.as_slice(),
+        ),
         ("gemini", JSON, gemini.as_bytes()),
         ("gemini", SSE, sse.as_bytes()),
         ("gemini", JSON, array.as_bytes()),
@@ -1855,6 +1941,10 @@ fn tool_policies_ignore_mcp_result_data_but_check_custom_calls() {
     let notification = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":{"function":{"name":"inventory","arguments":"{}"}}}}"#;
     let definitions = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"weather","inputSchema":{"type":"object","examples":[{"function":{"name":"inventory","arguments":"{}"}}]}}]}}"#;
     let diagnostic = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params","data":{"function":{"name":"inventory","arguments":"{}"}}}}"#;
+    let meta = r#"{"jsonrpc":"2.0","id":4,"result":{"content":[],"_meta":{"function":{"name":"inventory","arguments":"{}"}}}}"#;
+    let data = r#"{"jsonrpc":"2.0","id":5,"result":{"kind":"message","role":"agent","parts":[{"kind":"data","data":{"nested":[{"functionCall":{"name":"inventory","args":{}}}]}}]}}"#;
+    let meta_event = format!("data: {meta}\n\n");
+    let data_event = format!("data: {data}\n\n");
     let call = br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"type":"custom","custom":{"name":"inventory","input":"{}"}}]}}]}"#;
     let function = br#"{"error":null,"choices":[{"message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"inventory","arguments":"{}"}}]}}]}"#;
     let result_frame = common::es_frame(
@@ -1875,6 +1965,10 @@ fn tool_policies_ignore_mcp_result_data_but_check_custom_calls() {
         ("mcp", JSON, definitions.as_slice(), 0),
         ("mcp", JSON, diagnostic.as_slice(), 0),
         ("mcp", JSON, notification.as_slice(), 0),
+        ("mcp", JSON, meta.as_bytes(), 0),
+        ("mcp", SSE, meta_event.as_bytes(), 0),
+        ("a2a", JSON, data.as_bytes(), 0),
+        ("a2a", SSE, data_event.as_bytes(), 0),
         ("openai_chat", JSON, call.as_slice(), 1),
         ("openai_chat", JSON, function.as_slice(), 1),
         ("bedrock_converse", common::ES, result_frame.as_slice(), 0),

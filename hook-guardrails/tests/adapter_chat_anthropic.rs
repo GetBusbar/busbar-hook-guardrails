@@ -398,6 +398,49 @@ fn anthropic_stream_redacted_thinking_is_opaque() {
     assert_eq!(p.opaque_parts, 1);
 }
 
+#[test]
+fn anthropic_fetched_document_counts_once_across_data_splits() {
+    let event = concat!(
+        "data: ",
+        r#"{"type":"content_block_start","content_block":{"type":"web_fetch_tool_result","content":{"content":{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}}}}"#,
+        "\n\n"
+    );
+    let body = event.as_bytes();
+    let start = event.find("AAAA").expect("data");
+    let cx = common::cx(Direction::Output, "/v1/messages", SSE);
+    for cut in start - 1..body.len() {
+        let first = common::parse(
+            &anthropic::ADAPTER,
+            &body[..cut],
+            &Cx {
+                is_final: false,
+                ..cx
+            },
+        );
+        let next = common::parse(
+            &anthropic::ADAPTER,
+            body,
+            &Cx {
+                prefix_len: cut,
+                ..cx
+            },
+        );
+        assert_eq!(first.opaque_parts, u32::from(cut >= start), "{cut}");
+        assert_eq!(first.opaque_parts + next.opaque_parts, 1, "{cut}");
+    }
+    // A replayed opening quote must not suppress newly decodable text.
+    let text = event
+        .replace("application/pdf", "text/plain")
+        .replace("AAAA", "aGk=");
+    let next = Cx {
+        prefix_len: text.find("aGk=").expect("text") + 1,
+        ..cx
+    };
+    let parsed = common::parse(&anthropic::ADAPTER, text.as_bytes(), &next);
+    assert!(has(&parsed, SpanKind::ToolResult, "hi"));
+    assert_eq!(parsed.opaque_parts, 0);
+}
+
 // R41/R177: the `reasoning` field is read in a whole response and in request history, as in a stream.
 #[test]
 fn chat_reasoning_field_is_screened() {
