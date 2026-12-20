@@ -909,6 +909,7 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
         if ps >= pe {
             continue;
         }
+        let prev_opaque = out.opaque_parts;
         let mut v = StreamEv::default();
         // A frame cut off at the end of the buffer walks as truncated; a complete frame whose JSON payload is
         // truncated, or any payload that is not JSON, can't be screened, so the body fails.
@@ -945,7 +946,10 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
             joiner.close_families(out, &SLOTS, idx, 0, ps);
         }
         if let Some(c) = v.chunk {
-            invoke_chunk(buf, c, is_final, &mut joiner, out);
+            invoke_chunk(buf, c, is_final, &mut joiner, &mut text_blocks, out);
+        }
+        if f.end <= cx.prefix_len {
+            out.opaque_parts = prev_opaque;
         }
     }
     reorder_streams_by_key(out, text_blocks);
@@ -955,7 +959,14 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
 // ---------------------------------------------------------------------------------------------------------------
 // InvokeModelWithResponseStream: base64 Anthropic events inside `chunk` messages.
 
-fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &mut Parsed) {
+fn invoke_chunk(
+    buf: &[u8],
+    c: JStr,
+    is_final: bool,
+    joiner: &mut Joiner,
+    text_blocks: &mut Vec<(u32, usize)>,
+    out: &mut Parsed,
+) {
     let (b64_raw, _, _) = json::decode(&buf[c.raw_start..c.raw_end]);
     let b64 = if !c.complete {
         // Cut off by the end of the window: read the whole base64 quanta so far, as far as the event goes. The
@@ -985,7 +996,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
     if v.ty.is_none() {
         // A cut-off chunk too short to show what it is: only the last window can't see the rest.
         let unsure = !c.complete && !is_final;
-        converse_chunk(c, &dec, unsure, joiner, out);
+        converse_chunk(c, &dec, unsure, joiner, text_blocks, out);
         return;
     }
     if v.redacted {
@@ -1007,7 +1018,7 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
         }
     }
     let found = v.deltas.iter().map(|&(f, kind, _, s)| (f, kind, false, s));
-    emit_invoke(c, &dec, v.index, found, joiner, out);
+    emit_invoke(c, &dec, v.index, found, joiner, text_blocks, out);
     if v.is_stop() {
         close_invoke(v.index, c.raw_start, joiner, out);
     }
@@ -1017,7 +1028,14 @@ fn invoke_chunk(buf: &[u8], c: JStr, is_final: bool, joiner: &mut Joiner, out: &
 /// Amazon Nova streams), read by the ConverseStream rules into the same read-only invoke streams. Any other
 /// event (another model family's body) can't be screened and is counted opaque. `unsure`: a chunk cut off in a
 /// non-final window, which may not show its wrapper yet; one without it is left to the next window.
-fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &mut Parsed) {
+fn converse_chunk(
+    c: JStr,
+    dec: &[u8],
+    unsure: bool,
+    joiner: &mut Joiner,
+    text_blocks: &mut Vec<(u32, usize)>,
+    out: &mut Parsed,
+) {
     let mut v = StreamEv::default();
     let walked = walk_one(dec, 0, &mut v).is_ok() && !v.bad_index;
     if walked && unsure && v.wrapper.is_none() && v.chunk.is_none() {
@@ -1040,7 +1058,7 @@ fn converse_chunk(c: JStr, dec: &[u8], unsure: bool, joiner: &mut Joiner, out: &
         .found
         .iter()
         .map(|&(slot, kind, _, s)| (slot, kind, slot == SLOT_CITE, s));
-    emit_invoke(c, dec, v.index, found, joiner, out);
+    emit_invoke(c, dec, v.index, found, joiner, text_blocks, out);
     if v.wrapper == Some(&b"contentBlockStop"[..]) {
         close_invoke(v.index, c.raw_start, joiner, out);
     }
@@ -1054,6 +1072,7 @@ fn emit_invoke(
     index: u32,
     found: impl Iterator<Item = (u32, SpanKind, bool, JStr)>,
     joiner: &mut Joiner,
+    text_blocks: &mut Vec<(u32, usize)>,
     out: &mut Parsed,
 ) {
     let raw_len = c.raw_end - c.raw_start;
@@ -1063,12 +1082,16 @@ fn emit_invoke(
             continue;
         }
         // Read-only (signed): see the module docs.
+        let prev_len = out.streams.len();
         let i = joiner.get(out, key(SLOT_INVOKE + slot, index, 0), kind, true, true);
         let st: &mut Stream = &mut out.streams[i];
         if meta {
             st.meta = true;
         } else if kind == SpanKind::Assistant {
             st.msg = Some(0);
+            if i == prev_len {
+                text_blocks.push((index, i));
+            }
         }
         st.push(c.raw_start, raw_len, Enc::Base64, &text, None);
         st.open = true;

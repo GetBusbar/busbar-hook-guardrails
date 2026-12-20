@@ -3,6 +3,7 @@
 
 //! The engine: one [`Guardrails`] per instance, one [`Guardrails::screen`] per send or output call.
 
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -472,22 +473,29 @@ impl Guardrails {
             }
         }
         if is_whole && c.modules.iter().any(|cm| cm.instance.scans_reply()) {
-            let mut replies: Vec<(Option<u32>, usize, Vec<u8>)> = Vec::new();
+            let mut replies: Vec<(usize, Vec<u8>)> = Vec::new();
+            let mut by_msg: HashMap<u32, usize> = HashMap::new();
             for (si, st) in parsed.streams.iter().enumerate() {
+                if input.deadline.is_some_and(|d| Instant::now() >= d) {
+                    count(counts, Metric::Unscreened(Unscreened::Deadline), None);
+                    if gate {
+                        return Decision::Fail(FailReason::Deadline);
+                    }
+                    return Decision::Abstain;
+                }
                 if st.kind != SpanKind::Assistant || !st.new || st.meta || (gate && st.tap_only) {
                     continue;
                 }
                 if let Some(id) = st.msg {
-                    if let Some((_, _, buf_reply)) =
-                        replies.iter_mut().find(|(mid, _, _)| *mid == Some(id))
-                    {
-                        buf_reply.extend_from_slice(&st.text);
+                    if let Some(&ri) = by_msg.get(&id) {
+                        replies[ri].1.extend_from_slice(&st.text);
                         continue;
                     }
+                    by_msg.insert(id, replies.len());
                 }
-                replies.push((st.msg, si, st.text.clone()));
+                replies.push((si, st.text.clone()));
             }
-            for (_, first_si, reply_bytes) in replies {
+            for (first_si, reply_bytes) in replies {
                 let st = &parsed.streams[first_si];
                 let expired = input.deadline.is_some_and(|d| Instant::now() >= d) || {
                     let job = StreamJob {

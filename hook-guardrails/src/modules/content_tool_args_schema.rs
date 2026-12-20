@@ -723,99 +723,94 @@ impl Instance {
         }
         match v {
             Value::Array(a) => {
+                if dir == Direction::Send && depth > 0 {
+                    return;
+                }
                 for x in a {
                     self.walk(x, dir, depth + 1, partial, out, exhausted);
                 }
             }
             Value::Object(m) => {
                 if dir == Direction::Send {
-                    if let Some(method) = m.get("method").and_then(|x| x.as_str()) {
-                        if method == "tools/call" {
-                            if let Some(p) = m.get("params").and_then(|x| x.as_object()) {
-                                if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
-                                    self.judge(name, p.get("arguments"), partial, out, exhausted);
-                                }
-                            }
-                        }
-                        // Stop traversal inside recognized JSON-RPC request/notification envelopes so
-                        // unrelated payloads (e.g. `notifications/message` containing a `tools/call` example)
-                        // are not misread as actual tool calls.
-                        return;
-                    }
-                    if m.get("jsonrpc").and_then(|x| x.as_str()) == Some("2.0")
-                        && (m.contains_key("result") || m.contains_key("error"))
-                    {
-                        return;
-                    }
-                } else {
-                    // OpenAI chat tool_calls[].function / custom, Responses/Anthropic/Gemini/Bedrock shapes.
-                    if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
-                        if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                            if f.contains_key("arguments") {
-                                self.judge(name, f.get("arguments"), partial, out, exhausted);
-                                return;
+                    if m.get("method").and_then(|x| x.as_str()) == Some("tools/call") {
+                        if let Some(p) = m.get("params").and_then(|x| x.as_object()) {
+                            if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
+                                self.judge(name, p.get("arguments"), partial, out, exhausted);
                             }
                         }
                     }
-                    if let Some(c) = m.get("custom").and_then(|x| x.as_object()) {
-                        if let Some(name) = c.get("name").and_then(|x| x.as_str()) {
-                            self.judge(name, c.get("input"), partial, out, exhausted);
+                    // On send, only top-level MCP JSON-RPC envelopes (single object or batch array
+                    // elements) can be actual calls; never recurse into nested objects such as LLM
+                    // request bodies, tool parameter schema examples, or notification payloads.
+                    return;
+                }
+                // OpenAI chat tool_calls[].function / custom, Responses/Anthropic/Gemini/Bedrock shapes.
+                if let Some(f) = m.get("function").and_then(|x| x.as_object()) {
+                    if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                        if f.contains_key("arguments") {
+                            self.judge(name, f.get("arguments"), partial, out, exhausted);
                             return;
                         }
                     }
-                    let ty = m.get("type").and_then(|x| x.as_str());
-                    if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
-                        // A typed call block is a call even when its arguments key is missing (judged as `{}`).
-                        match ty {
-                            Some("tool_use")
-                            | Some("server_tool_use")
-                            | Some("mcp_tool_use")
-                            | Some("custom_tool_call") => {
-                                self.judge(name, m.get("input"), partial, out, exhausted);
-                                return;
-                            }
-                            Some("function_call") | Some("mcp_call") => {
-                                self.judge(name, m.get("arguments"), partial, out, exhausted);
-                                return;
-                            }
-                            _ => {}
-                        }
+                }
+                if let Some(c) = m.get("custom").and_then(|x| x.as_object()) {
+                    if let Some(name) = c.get("name").and_then(|x| x.as_str()) {
+                        self.judge(name, c.get("input"), partial, out, exhausted);
+                        return;
                     }
-                    for key in ["functionCall", "function_call"] {
-                        if let Some(f) = m.get(key).and_then(|x| x.as_object()) {
-                            if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                                self.judge(
-                                    name,
-                                    f.get("args").or_else(|| f.get("arguments")),
-                                    partial,
-                                    out,
-                                    exhausted,
-                                );
-                                return;
-                            }
+                }
+                let ty = m.get("type").and_then(|x| x.as_str());
+                if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
+                    // A typed call block is a call even when its arguments key is missing (judged as `{}`).
+                    match ty {
+                        Some("tool_use")
+                        | Some("server_tool_use")
+                        | Some("mcp_tool_use")
+                        | Some("custom_tool_call") => {
+                            self.judge(name, m.get("input"), partial, out, exhausted);
+                            return;
                         }
+                        Some("function_call") | Some("mcp_call") => {
+                            self.judge(name, m.get("arguments"), partial, out, exhausted);
+                            return;
+                        }
+                        _ => {}
                     }
-                    // Bedrock Converse `toolUse {toolUseId, name, input}`.
-                    if let Some(f) = m.get("toolUse").and_then(|x| x.as_object()) {
+                }
+                for key in ["functionCall", "function_call"] {
+                    if let Some(f) = m.get(key).and_then(|x| x.as_object()) {
                         if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
-                            self.judge(name, f.get("input"), partial, out, exhausted);
+                            self.judge(
+                                name,
+                                f.get("args").or_else(|| f.get("arguments")),
+                                partial,
+                                out,
+                                exhausted,
+                            );
                             return;
                         }
                     }
-                    // Cohere v1 `tool_calls: [{"name": "...", "parameters": {...}}]` (no nested `function`/`custom`).
-                    if let Some(Value::Array(calls)) = m.get("tool_calls") {
-                        for c in calls {
-                            if let Some(co) = c.as_object() {
-                                if !co.contains_key("function") && !co.contains_key("custom") {
-                                    if let Some(name) = co.get("name").and_then(|x| x.as_str()) {
-                                        self.judge(
-                                            name,
-                                            co.get("parameters"),
-                                            partial,
-                                            out,
-                                            exhausted,
-                                        );
-                                    }
+                }
+                // Bedrock Converse `toolUse {toolUseId, name, input}`.
+                if let Some(f) = m.get("toolUse").and_then(|x| x.as_object()) {
+                    if let Some(name) = f.get("name").and_then(|x| x.as_str()) {
+                        self.judge(name, f.get("input"), partial, out, exhausted);
+                        return;
+                    }
+                }
+                // Cohere v1 `tool_calls: [{"name": "...", "parameters": {...}}]` (no nested `function`/`custom`).
+                if let Some(Value::Array(calls)) = m.get("tool_calls") {
+                    for c in calls {
+                        if let Some(co) = c.as_object() {
+                            if !co.contains_key("function") && !co.contains_key("custom") {
+                                if let Some(name) = co.get("name").and_then(|x| x.as_str()) {
+                                    self.judge(
+                                        name,
+                                        co.get("parameters"),
+                                        partial,
+                                        out,
+                                        exhausted,
+                                    );
                                 }
                             }
                         }
@@ -823,10 +818,9 @@ impl Instance {
                 }
                 for (k, x) in m {
                     // Only a model stream has deltas and start events (Bedrock `contentBlockStart.start` names
-                    // the call before its input arrives): at send the body is the caller's, so nothing in it
-                    // relaxes the check.
-                    let streamed = dir == Direction::Output && (k == "delta" || k == "start");
-                    if dir == Direction::Output && k == "tool_calls" {
+                    // the call before its input arrives).
+                    let streamed = k == "delta" || k == "start";
+                    if k == "tool_calls" {
                         if let Value::Array(calls) = x {
                             for c in calls {
                                 if let Some(co) = c.as_object() {
@@ -1486,10 +1480,10 @@ mod tests {
         let absent = json!({"jsonrpc": "2.0", "id": 1, "type": "response.output_item.added",
             "method": "tools/call", "params": {"name": "get_weather"}});
         assert_eq!(run(&*m, Direction::Send, &absent), ["args-invalid"]);
-        // Or wraps the request in a `delta` member.
-        let wrapped = json!({"delta": {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "get_weather", "arguments": "{\"ci"}}});
-        assert_eq!(run(&*m, Direction::Send, &wrapped), ["args-invalid"]);
+        // Or adds a `delta` field alongside a top-level `tools/call`.
+        let with_delta = json!({"jsonrpc": "2.0", "id": 1, "delta": {}, "method": "tools/call",
+            "params": {"name": "get_weather", "arguments": "{\"ci"}});
+        assert_eq!(run(&*m, Direction::Send, &with_delta), ["args-invalid"]);
     }
 
     #[test]
@@ -2000,5 +1994,40 @@ mod tests {
             }
         ]);
         assert_eq!(run(&*block, Direction::Send, &batch), ["args-invalid"]);
+
+        // Ordinary LLM request data containing embedded `tools/call` examples (e.g. inside tool
+        // parameter schema examples or message content) is never interpreted as an MCP call.
+        let llm_req = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "method": "tools/call",
+                        "params": {"name": "unknown_example", "arguments": {"bad": 1}}
+                    }
+                }
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "send_rpc",
+                        "parameters": {
+                            "type": "object",
+                            "examples": [
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "method": "tools/call",
+                                    "params": {"name": "get_weather", "arguments": {"city": 123}}
+                                }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+        assert!(run(&*block, Direction::Send, &llm_req).is_empty());
     }
 }

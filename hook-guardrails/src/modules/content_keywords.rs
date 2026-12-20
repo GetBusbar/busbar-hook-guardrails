@@ -10,8 +10,9 @@
 //!   character on that side. Terms with other edge characters (`s&m`, emoji) only need the other side checked.
 //!   Chinese, Japanese and Korean text has no word spaces, so those characters never count as word characters;
 //! * case-insensitive: ASCII is folded by the matcher, other scripts by Unicode lowercasing (terms are
-//!   normalised as the engine normalises the text: per-character NFKC, invisible characters dropped, decimal
-//!   digits folded; each term is matched with composed and with decomposed accents);
+//!   normalised as the engine normalises the text: NFKC across combining sequences, invisible characters
+//!   dropped, decimal digits folded; both NFKC and NFD forms are kept so direct unit-test scans on
+//!   unnormalised text also match);
 //! * a term containing spaces matches only with the same single spaces in the text.
 //!
 //! Variants: `operator` (the operator's lists) and `starter` (the bundled CC-BY list, see
@@ -450,7 +451,8 @@ mod tests {
 
     #[test]
     fn r2_composed_term_matches_decomposed_text() {
-        // The engine normalises per character, so a decomposed accent stays decomposed in the text.
+        // The engine normalises combining sequences with NFKC, and keeping both NFKC and NFD forms
+        // ensures composed and decomposed terms also match unnormalised text in direct module scans.
         assert_eq!(
             found(&["café"], "un cafe\u{301} noir".as_bytes()),
             vec![(3, 9)]

@@ -179,17 +179,12 @@ impl<'a> AclState<'a> {
         }
     }
 
-    fn push_joined(&mut self, choice: u32, key: ToolCallKey, fragment: &str, unindexed: bool) {
+    fn push_joined(&mut self, choice: u32, key: ToolCallKey, fragment: &str) {
         if !self.joined.contains_key(&(choice, key)) && self.joined.len() >= MAX_CALLS {
             self.exhausted = true;
             return;
         }
         let entry = self.joined.entry((choice, key)).or_default();
-        // Unindexed streamed calls sharing an ID often repeat the same complete tool name in later chunks;
-        // deduplicate identical names instead of concatenating them into `read_fileread_file`.
-        if unindexed && !entry.is_empty() && entry == fragment {
-            return;
-        }
         if entry.len().saturating_add(fragment.len()) > MAX_JOINED_NAME_LEN {
             self.exhausted = true;
             return;
@@ -996,12 +991,11 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
                 .resolve(ci, dc.index, dc.id.as_deref(), has_name)
             {
                 Ok(key) => {
-                    let unindexed = dc.index == StreamIndex::Absent;
                     if let Some(ref n) = dc.func_name {
-                        self.state.push_joined(ci, key, n, unindexed);
+                        self.state.push_joined(ci, key, n);
                     }
                     if let Some(ref n) = dc.custom_name {
-                        self.state.push_joined(ci, key, n, unindexed);
+                        self.state.push_joined(ci, key, n);
                     }
                 }
                 Err(()) => {
@@ -1879,14 +1873,20 @@ mod tests {
     }
 
     #[test]
-    fn unindexed_repeated_name_under_same_id_is_deduplicated() {
+    fn unindexed_repeated_name_under_same_id_fails_safe_on_concatenation() {
+        // Unindexed fragments sharing an ID (`ls`, `ls`) are evaluated both individually (`ls`) and
+        // concatenated (`lsls`), so a concatenating client cannot bypass an allow-list or deny-list
+        // with a doubled name.
         let repeated = concat!(
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"p\\\":\"}}]}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\\\"a\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"p\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"\\\"a\\\"}\"}}]}}]}\n\n",
             "data: [DONE]\n\n"
         );
+        assert!(blocked(allow(&["ls"]), Direction::Output, SSE, repeated));
+        assert!(blocked(deny(&["lsls"]), Direction::Output, SSE, repeated));
+        assert!(blocked(deny(&["ls"]), Direction::Output, SSE, repeated));
         assert!(!blocked(
-            allow(&["read_file"]),
+            allow(&["ls", "lsls"]),
             Direction::Output,
             SSE,
             repeated

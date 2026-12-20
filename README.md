@@ -100,10 +100,12 @@ pools:
 A guardrail runs when a key names it (directly, by variant, glob, `@family` or `category.*`) or the pack does;
 a `params` entry alone enables nothing. Empty settings open and run nothing. Module parameters are optional
 where the module has built-in checks (`agent.path` finds traversal and sensitive paths without `roots`).
-For guardrails driven only by operator-supplied lists, patterns, schemas or limits (such as `leak.canary` or
-`content.tool-args-schema`), explicitly naming the guardrail in `rules` (`<id>`, `<id>/<variant>`, or
-`<id>/<prefix>*`) without `params` fails configuration at open (`R_CONFIG`); when enabled only through a
-`pack` or a broad selector (`category.*`, `@family`), the module stays inactive until `params` supplies them.
+For `leak.canary`, `content.custom-regex`, `content.size`, and `content.tool-args-schema`, explicitly naming
+the guardrail in `rules` (`<id>`, `<id>/<variant>`, or `<id>/<prefix>*`) without `params` fails configuration
+at open (`R_CONFIG`); when enabled only through a `pack` or a broad selector (`category.*`, `@family`), they
+stay inactive until `params` supplies them. Other parameterised modules without built-in rules (such as
+`content.json-schema`, `agent.tool-acl`, `content.keywords`, `content.params-limit`, and `url.domains`) open
+without `params` and remain inactive until configured.
 
 ### Settings
 

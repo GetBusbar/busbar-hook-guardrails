@@ -354,12 +354,9 @@ impl Phone {
             }
             if self.regions.iter().any(|r| region_ok(r, d)) {
                 let formatted = e - i > nde;
-                let conf = if formatted || has_context(t, i, e) {
-                    0.85
-                } else {
-                    0.5
-                };
-                return Some((e, "national", conf));
+                if formatted || has_context(t, i, e) {
+                    return Some((e, "national", 0.85));
+                }
             }
         }
         None
@@ -583,6 +580,40 @@ mod tests {
         );
         // A digit group after another is still not a number of its own.
         assert!(run(&["US"], "id 1234 4155552671").is_empty());
+    }
+
+    #[test]
+    fn bare_national_number_without_context_emits_no_finding_at_any_threshold() {
+        let scope = Scope::resolve(
+            &ScopeSettings {
+                default_region: Some(vec!["US".to_owned()]),
+                ..ScopeSettings::default()
+            },
+            None,
+        );
+        let null = serde_json::Value::Null;
+        let m = open(&OpenCx {
+            guardrail: "pii.phone",
+            params: &null,
+            scope: &scope,
+        })
+        .expect("open");
+        let text = b"order 4155552671";
+        let cx = ScanCx {
+            kind: SpanKind::User,
+            direction: Direction::Send,
+            path: "/",
+            history: false,
+            meta: false,
+            decoded: text,
+            continued: false,
+        };
+        let mut out = Vec::new();
+        m.scan(text, &cx, &mut out);
+        assert!(
+            out.is_empty(),
+            "context-free bare national number must not emit a low-confidence finding: {out:?}"
+        );
     }
 
     #[test]

@@ -112,12 +112,13 @@ struct Item {
     ty: Vec<u8>,
     role: Vec<u8>,
     encrypted: bool,
-    texts: Vec<(Field, JStr)>,
+    texts: Vec<(Field, u32, JStr)>,
 }
 
 /// A content part inside an item (`content[j]` or `output[j]`), for opaque and file accounting.
 #[derive(Default)]
 struct Part {
+    idx: u32,
     file: bool,
     file_text: Option<JStr>,
 }
@@ -233,7 +234,7 @@ impl<'b> Walker<'b> {
             return;
         }
         match (part.file_text, self.cur.as_mut()) {
-            (Some(s), Some(it)) => it.texts.push((Field::FileData, s)),
+            (Some(s), Some(it)) => it.texts.push((Field::FileData, part.idx, s)),
             _ => self.opaque += 1,
         }
     }
@@ -284,9 +285,14 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 from_item: d == 1,
                 ..Item::default()
             });
-        } else if is_part(&p[d..]) {
+        } else if let [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(j)] =
+            &p[d..]
+        {
             self.finish_part();
-            self.part = Some(Part::default());
+            self.part = Some(Part {
+                idx: *j,
+                ..Part::default()
+            });
         }
     }
 
@@ -321,21 +327,21 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 [PathSeg::Key(b"role")] => it.role = value(buf, s).into_owned(),
                 [PathSeg::Key(b"encrypted_content")] => it.encrypted = s.raw_end > s.raw_start,
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output")] => {
-                    it.texts.push((Field::Text, s))
+                    it.texts.push((Field::Text, 0, s))
                 }
                 [PathSeg::Key(b"arguments") | PathSeg::Key(b"input")] => {
-                    it.texts.push((Field::Args, s))
+                    it.texts.push((Field::Args, 0, s))
                 }
-                [PathSeg::Key(b"summary"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
-                    it.texts.push((Field::Text, s))
+                [PathSeg::Key(b"summary"), PathSeg::Index(j), PathSeg::Key(b"text")] => {
+                    it.texts.push((Field::Text, *j, s))
                 }
-                [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"text") | PathSeg::Key(b"refusal")] => {
-                    it.texts.push((Field::Text, s))
+                [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(j), PathSeg::Key(b"text") | PathSeg::Key(b"refusal")] => {
+                    it.texts.push((Field::Text, *j, s))
                 }
                 [PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"annotations"), PathSeg::Index(_), PathSeg::Key(b"title")
                 | PathSeg::Key(b"url")
                 | PathSeg::Key(b"filename")
-                | PathSeg::Key(b"text")] => it.texts.push((Field::Annot, s)),
+                | PathSeg::Key(b"text")] => it.texts.push((Field::Annot, 0, s)),
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"type")] => {
                     match &value(buf, s)[..] {
                         // Text parts are read by their `text`/`refusal`.
@@ -359,7 +365,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 }
                 // `image_generation_call`: the generated image, base64 (empty while in progress).
                 [PathSeg::Key(b"result")] if s.raw_end > s.raw_start => {
-                    it.texts.push((Field::Image, s))
+                    it.texts.push((Field::Image, 0, s))
                 }
                 [PathSeg::Key(b"content") | PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"file_data")] => {
                     if let Some(part) = self.part.as_mut() {
@@ -376,22 +382,22 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 | [PathSeg::Key(b"action"), PathSeg::Key(b"query") | PathSeg::Key(b"pattern") | PathSeg::Key(b"url")]
                 | [PathSeg::Key(b"action"), PathSeg::Key(b"queries"), PathSeg::Index(_)]
                 | [PathSeg::Key(b"queries"), PathSeg::Index(_)] => {
-                    it.texts.push((Field::Args, s))
+                    it.texts.push((Field::Args, 0, s))
                 }
                 // `file_search_call.results[]`: retrieved document chunks and filenames.
                 [PathSeg::Key(b"results"), PathSeg::Index(_), PathSeg::Key(b"text") | PathSeg::Key(b"filename")] => {
-                    it.texts.push((Field::Result, s))
+                    it.texts.push((Field::Result, 0, s))
                 }
                 // `shell_call_output.output[]`: the item type makes it `tool_result`.
-                [PathSeg::Key(b"output"), PathSeg::Index(_), PathSeg::Key(b"stdout") | PathSeg::Key(b"stderr")] => {
-                    it.texts.push((Field::Text, s))
+                [PathSeg::Key(b"output"), PathSeg::Index(j), PathSeg::Key(b"stdout") | PathSeg::Key(b"stderr")] => {
+                    it.texts.push((Field::Text, *j, s))
                 }
                 [PathSeg::Key(b"outputs"), PathSeg::Index(_), PathSeg::Key(b"logs")] => {
-                    it.texts.push((Field::Result, s))
+                    it.texts.push((Field::Result, 0, s))
                 }
                 [PathSeg::Key(b"tools"), PathSeg::Index(_), PathSeg::Key(b"description")]
                 | [PathSeg::Key(b"tools"), PathSeg::Index(_), PathSeg::Key(b"input_schema"), .., PathSeg::Key(b"description")] => {
-                    it.texts.push((Field::Desc, s))
+                    it.texts.push((Field::Desc, 0, s))
                 }
                 _ => {}
             }
@@ -561,7 +567,14 @@ fn is_output_item(it: &Item) -> bool {
         )
 }
 
-fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
+fn emit_item(
+    out: &mut Parsed,
+    buf: &[u8],
+    it: &Item,
+    side: Side,
+    new: bool,
+    mut assistant_parts: Option<&mut Vec<(u32, usize)>>,
+) {
     let ty = it.ty.as_slice();
     let text: Option<(SpanKind, bool)> = match ty {
         b"message" | b"" => Some((role_kind(&it.role, side), false)),
@@ -574,7 +587,7 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
     };
     // A caller's system/developer message is history wherever it sits (GUARDRAILS §11a O12).
     let text_new = new && !(side == Side::Request && matches!(text, Some((SpanKind::System, _))));
-    for &(f, s) in &it.texts {
+    for &(f, part_idx, s) in &it.texts {
         match f {
             Field::Args => push_single(out, buf, s, SpanKind::ToolCall, new, false),
             Field::Text | Field::Annot => {
@@ -584,12 +597,22 @@ fn emit_item(out: &mut Parsed, buf: &[u8], it: &Item, side: Side, new: bool) {
                     if f == Field::Annot {
                         // Citation metadata is screened, but is not reply text (`Stream::meta`).
                         mark_meta(out, at);
+                    } else if let Some(parts) = assistant_parts.as_mut() {
+                        if out.streams.len() > at && kind == SpanKind::Assistant && text_new {
+                            parts.push((part_idx, at));
+                        }
                     }
                 }
             }
             Field::FileData => {
                 let kind = text.map_or(SpanKind::User, |(k, _)| k);
+                let at = out.streams.len();
                 push_base64_single(out, buf, s, kind, text_new, false, true);
+                if let Some(parts) = assistant_parts.as_mut() {
+                    if out.streams.len() > at && kind == SpanKind::Assistant && text_new {
+                        parts.push((part_idx, at));
+                    }
+                }
             }
             Field::Result => push_single(out, buf, s, SpanKind::ToolResult, new, false),
             Field::Desc => push_single(out, buf, s, SpanKind::ToolDescription, new, false),
@@ -629,7 +652,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     for it in &w.items {
         let new = last_out.is_none_or(|a| it.idx > a);
         let from = out.streams.len();
-        emit_item(out, buf, it, Side::Request, new);
+        emit_item(out, buf, it, Side::Request, new, None);
         tag_msg(out, from, Some(it.idx));
     }
     out.wants_logprobs |= w.logprobs;
@@ -647,7 +670,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     w.finish_item();
     for it in &w.items {
         let from = out.streams.len();
-        emit_item(out, buf, it, Side::Response, true);
+        emit_item(out, buf, it, Side::Response, true, None);
         // An item's content parts are one reply (`content.json-schema` validates them joined).
         tag_msg(out, from, Some(it.idx));
     }
@@ -711,7 +734,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     let mut opened = Opened::default();
     let mut delta_parts: Vec<((u32, u32, u32), usize)> = Vec::new();
     let mut part_snapshots: Vec<(u32, u32, usize)> = Vec::new();
-    let mut item_snapshots: Vec<(u32, Vec<usize>)> = Vec::new();
+    let mut item_snapshots: Vec<(u32, Vec<(u32, usize)>)> = Vec::new();
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
@@ -744,17 +767,11 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             || matches!(part_ty, b"summary_text" | b"reasoning_text");
 
         for it in &w.items {
-            let from = out.streams.len();
-            emit_item(out, buf, it, Side::Stream, true);
-            let assistant_indices: Vec<usize> = (from..out.streams.len())
-                .filter(|&i| {
-                    let st = &out.streams[i];
-                    st.kind == SpanKind::Assistant && st.new && !st.meta
-                })
-                .collect();
-            if !assistant_indices.is_empty() {
+            let mut assistant_parts = Vec::new();
+            emit_item(out, buf, it, Side::Stream, true, Some(&mut assistant_parts));
+            if !assistant_parts.is_empty() {
                 let item_oi = if it.from_item { oi } else { it.idx };
-                item_snapshots.push((item_oi, assistant_indices));
+                item_snapshots.push((item_oi, assistant_parts));
             }
         }
         out.has_logprobs |= w.has_logprobs;
@@ -896,33 +913,36 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     )?;
     // Assemble one authoritative reply per output item for whole-reply schema validation while retaining
     // every snapshot stream for ordinary text scanning (redundant snapshots are marked `meta`).
-    let mut authoritative_items: HashSet<u32> = HashSet::new();
+    // Reconcile per `(output_index, content_index)` so a delta for one part does not discard additional
+    // content parts that appear only in `response.output_item.done` or `response.completed`.
     let mut authoritative_parts: HashSet<(u32, u32)> = HashSet::new();
-    let mut ordered_parts: Vec<((u32, u32, u32), usize)> = Vec::new();
+    let mut ordered_parts: Vec<((u32, u32, u32, usize), usize)> = Vec::new();
     for ((oi, ci, fam), si) in delta_parts {
         out.streams[si].msg = Some(oi);
-        authoritative_items.insert(oi);
         authoritative_parts.insert((oi, ci));
-        ordered_parts.push(((oi, ci, fam), si));
+        ordered_parts.push(((oi, ci, fam, 0), si));
     }
     for (oi, ci, si) in part_snapshots.into_iter().rev() {
         if authoritative_parts.insert((oi, ci)) {
             out.streams[si].msg = Some(oi);
-            authoritative_items.insert(oi);
-            ordered_parts.push(((oi, ci, 2), si));
+            ordered_parts.push(((oi, ci, 2, 0), si));
         } else {
             out.streams[si].meta = true;
         }
     }
-    for (item_oi, indices) in item_snapshots.into_iter().rev() {
-        if authoritative_items.insert(item_oi) {
-            for si in indices {
+    for (item_oi, parts) in item_snapshots.into_iter().rev() {
+        let mut claimed = Vec::new();
+        for (seq, (ci, si)) in parts.into_iter().enumerate() {
+            if !authoritative_parts.contains(&(item_oi, ci)) {
                 out.streams[si].msg = Some(item_oi);
-            }
-        } else {
-            for si in indices {
+                ordered_parts.push(((item_oi, ci, 3, seq), si));
+                claimed.push(ci);
+            } else {
                 out.streams[si].meta = true;
             }
+        }
+        for ci in claimed {
+            authoritative_parts.insert((item_oi, ci));
         }
     }
     reorder_streams_by_key(out, ordered_parts);
@@ -1055,5 +1075,53 @@ mod tests {
             .filter(|st| st.kind == SpanKind::Assistant && st.meta)
             .count();
         assert!(meta_count >= 5);
+    }
+
+    #[test]
+    fn completed_item_parts_without_deltas_are_merged_per_content_index() {
+        // Part 0 streamed as a delta, part 1 present only in the completed item snapshot:
+        // part 0's snapshot is marked meta, while part 1 is kept authoritative and ordered after part 0.
+        let mut body = text_delta(0, 0, "{\\\"a\\\":1");
+        body.push_str("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"a\\\":1\"},{\"type\":\"output_text\",\"text\":\",\\\"b\\\":2}\"}]}}\n\n");
+        let (out, _) = measured(body.as_bytes());
+        let auth: Vec<(Option<u32>, &[u8])> = out
+            .streams
+            .iter()
+            .filter(|st| st.kind == SpanKind::Assistant && !st.meta)
+            .map(|st| (st.msg, st.text.as_slice()))
+            .collect();
+        assert_eq!(
+            auth,
+            vec![
+                (Some(0), b"{\"a\":1".as_slice()),
+                (Some(0), b",\"b\":2}".as_slice())
+            ]
+        );
+        let meta: Vec<&[u8]> = out
+            .streams
+            .iter()
+            .filter(|st| st.kind == SpanKind::Assistant && st.meta)
+            .map(|st| st.text.as_slice())
+            .collect();
+        assert_eq!(meta, vec![b"{\"a\":1".as_slice()]);
+
+        // Reverse: part 1 streamed as a delta, part 0 present only in `response.completed`:
+        // part 0 is merged and reordered ahead of part 1.
+        let mut rev = text_delta(0, 1, ",\\\"b\\\":2}");
+        rev.push_str("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"a\\\":1\"},{\"type\":\"output_text\",\"text\":\",\\\"b\\\":2}\"}]}]}}\n\n");
+        let (out_rev, _) = measured(rev.as_bytes());
+        let auth_rev: Vec<(Option<u32>, &[u8])> = out_rev
+            .streams
+            .iter()
+            .filter(|st| st.kind == SpanKind::Assistant && !st.meta)
+            .map(|st| (st.msg, st.text.as_slice()))
+            .collect();
+        assert_eq!(
+            auth_rev,
+            vec![
+                (Some(0), b"{\"a\":1".as_slice()),
+                (Some(0), b",\"b\":2}".as_slice())
+            ]
+        );
     }
 }

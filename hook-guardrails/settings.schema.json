@@ -60,7 +60,7 @@
     },
     "params": {
       "type": "object",
-      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`). For list-, schema-, or limit-driven guardrails (such as `leak.canary` or `content.tool-args-schema`), explicitly naming the guardrail in `rules` (`<id>`, `<id>/<variant>`, or `<id>/<prefix>*`) without `params` is rejected at open; when activated only via `pack` or broad selectors (`category.*`, `@family`), they stay inactive until `params` are set."
+      "description": "Per-guardrail module parameters (lists, schemas, canaries, limits, pins), keyed by guardrail id. Optional where a module has built-in checks (for example `agent.path` and `agent.ssrf`). Explicitly naming `leak.canary`, `content.custom-regex`, `content.size`, or `content.tool-args-schema` in `rules` (`<id>`, `<id>/<variant>`, or `<id>/<prefix>*`) without `params` is rejected at open; when activated only via `pack` or broad selectors (`category.*`, `@family`), they stay inactive until `params` are set. Other parameterised modules without built-in rules (such as `content.json-schema`, `agent.tool-acl`, `content.keywords`, `content.params-limit`, and `url.domains`) open without `params` and remain inactive until configured."
     }
   },
   "$defs": {
