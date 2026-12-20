@@ -704,6 +704,41 @@ fn tap_counts_a_deferred_sse_finding_in_the_next_window() {
     assert_eq!(n(&v2, Metric::WouldMask), 1, "{:?}", v2.counts);
 }
 
+#[test]
+fn anthropic_tap_counts_a_trailing_card_once_across_stop_type_splits() {
+    let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    for (index, stop) in [
+        (0, r#"{"type":"content_block_stop","index":0}"#),
+        (1, r#"{"index":1,"type":"content_block_stop"}"#),
+        (1, r#"{"type":"content_block_stop","index":1}"#),
+    ] {
+        let body = format!(
+            "event: content_block_delta\n\
+             data: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"text\":\"pay 4111 1111 1111 1111\"}}}}\n\n\
+             event: content_block_stop\ndata: {stop}\n\n"
+        );
+        let start = body.rfind("content_block_stop").unwrap();
+        for cut in start..=start + "content_block_stop".len() {
+            let (first, rest) = body.as_bytes().split_at(cut);
+            let mut i = out_input(first, Role::Tap, "anthropic_messages", SSE);
+            i.is_final = false;
+            let v1 = g.screen(&i, &mut Scratch::default());
+
+            let mut i = out_input(rest, Role::Tap, "anthropic_messages", SSE);
+            i.prior_tail = first;
+            i.tail_at_start = true;
+            let v2 = g.screen(&i, &mut Scratch::default());
+            assert_eq!(
+                n(&v1, Metric::WouldMask) + n(&v2, Metric::WouldMask),
+                1,
+                "{stop} at {cut}: {:?} then {:?}",
+                v1.counts,
+                v2.counts
+            );
+        }
+    }
+}
+
 /// R33: a finding followed by more text inside PRIOR_TAIL was handled by the previous window and is not
 /// counted again.
 #[test]
