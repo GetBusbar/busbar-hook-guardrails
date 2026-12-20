@@ -505,13 +505,13 @@ Columns:
 
 **Scanning cost.** Overlap is rescanned on every window. At default settings, rescanning ranges from about **4× to 16×** the released bytes at 60 tokens per second or more. With 250 ms cuts the scanned rate is about 100 KB/s **per active stream**, whatever the token rate, so slow streams reach more than 40×. Size per active stream (W0f). With a 16 KiB `PRIOR_TAIL` and an 8 KiB holdback, a 1.6 KB time-cut window (Anthropic at about 60 tokens per second) rescans about 25.6 KB. The W0f throughput target includes this.
 
-**Window edges.** See §2. Gates hold back 8 KiB, so a split value of about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas) is detected and blocked before release. In 1.6.0, operator `mask` and `strip` actions are refused at open, enforcing `mask`/`strip` defaults are converted to `block`, and no rewritten content is ever emitted; findings straddling already-released bytes count `split_unmasked` (or refuse under `split_finding: block`). Taps see split values whole through `PRIOR_TAIL` and count them once.
+**Window edges.** See §2. Gates hold back 8 KiB, so a split value of about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas) is detected and blocked before release. In 1.6.0, operator `mask` and `strip` actions are refused at open, enforcing `mask`/`strip` defaults are converted to `block`, and no rewritten content is ever emitted. An enforcing match that straddles already-released bytes counts `split_unmasked` and blocks. With `split_finding: block`, the rejection identifies the split. Taps see split values whole through `PRIOR_TAIL` and count them once.
 
 **Guarantees per guardrail.** `whole` is always bounded: up to `max_content_bytes` (8 MiB at output), and only between the forced cuts caused by follow exchanges and upgrade commits.
 
 | Guardrail(s) | Monitor (tap) | Enforce gate, windowed | Enforce gate, `whole` |
 |---|---|---|---|
-| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Block only (1.6.0):** operator `mask` and `strip` actions are refused and enforcing `mask`/`strip` defaults become `block` (no content is rewritten). Values within the 8 KiB holdback (about 25–120 streamed characters; 25–50 on Gemini, Bedrock and tool-argument deltas) are stopped before release; longer split values end the stream though a prefix may already be released (counted as `split_unmasked`, or refused under `split_finding: block`). | Full blocking (no live rewriting in 1.6.0), up to `max_content_bytes` and between forced cuts |
+| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Block only (1.6.0):** operator `mask` and `strip` actions are refused and enforcing `mask`/`strip` defaults become `block` (no content is rewritten). Values within the 8 KiB holdback (about 25–120 streamed characters; 25–50 on Gemini, Bedrock and tool-argument deltas) are stopped before release; longer split values end the stream though a prefix may already be released. Both policies count `split_unmasked` and `split_finding: block` gives a split-specific rejection. | Full blocking (no live rewriting in 1.6.0), up to `max_content_bytes` and between forced cuts |
 | secrets.private-key | Counted | The header variant blocks at output at the `BEGIN` line (its default); part of the key may already be released. If an operator sets the header variant to `log`, a streamed full key is detected but not stopped. | Full |
 | agent.\* | Counted, for arguments within the tail coverage | Arguments within the holdback: about 25 characters for OpenAI tool deltas (escaped twice), more on other formats. Longer ones need `whole`. | Full |
 | content.script, content.code | Counted, approximate | Per window, approximate | Full |
@@ -567,7 +567,7 @@ custom: [ ...at most 20... ]   # not implemented yet
   - `guardrail_would_block_total`, `guardrail_would_mask_total`, `guardrail_would_strip_total`, `guardrail_would_alert_total`;
   - `guardrail_logged_total`, `guardrail_alerted_total`.
 - Each counter has at most about **73** label sets: 45 built-in, 8 curated secrets families, and at most 20 custom. Guardrail ids are at most 64 bytes.
-- Plus `guardrail_unscreened_total{reason}`, where `reason` is `binary`, `unknown_format`, `deadline`, `module_error`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` (a finding in a signed span left unedited; it carries the guardrail) or `degraded` (a window that started mid-document, scanned as raw text). Variants whose action is `log` count in `guardrail_logged_total` whatever their mode, so there is no `would_log`.
+- Plus `guardrail_unscreened_total{reason}`, where `reason` is `binary`, `unknown_format`, `deadline`, `module_error`, `budget_exhausted`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` (a finding in a signed span left unedited; it carries the guardrail) or `degraded` (a window that started mid-document, scanned as raw text). Variants whose action is `log` count in `guardrail_logged_total` whatever their mode, so there is no `would_log`.
 - That's about **730 series per instance** (10 × 73), plus the unscreened series. DESIGN C5a sizes Console ingest from this figure.
 
 **Console prerequisite (DESIGN C5a, hard).** Labelled series must be kept. Today the Console agent:
@@ -778,7 +778,7 @@ These are settled in implementation, each with a red-then-green test in CI. None
 
 9. **Remove "plane kind" from the §2.2 fact list.** `S_PLANE` is retired, and the plane is inferred from the format.
 10. **§2.2 and §5 unadapted formats.** Superseded by DESIGN v10: a gate rejects an unadapted format, and a tap counts it.
-11. **The `unscreened` reasons the plugin emits** (`needs_whole`, `short_tail`, `split_unmasked`, `signed`, `degraded`, `module_error`, `unknown_format`, `binary`, `deadline`). These are the plugin's own metric, distinct from core's `busbar_hook_unscreened_total`.
+11. **The `unscreened` reasons the plugin emits** (`needs_whole`, `short_tail`, `split_unmasked`, `signed`, `degraded`, `module_error`, `budget_exhausted`, `unknown_format`, `binary`, `deadline`). These are the plugin's own metric, distinct from core's `busbar_hook_unscreened_total`.
 
 **Requested in v7, applied in DESIGN v10:**
 

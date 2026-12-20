@@ -948,7 +948,8 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
         if let Some(c) = v.chunk {
             invoke_chunk(buf, c, is_final, &mut joiner, &mut text_blocks, out);
         }
-        if f.end <= cx.prefix_len {
+        // Only the payload carries media. The CRC trailer can arrive in a later window.
+        if pe <= cx.prefix_len {
             out.opaque_parts = prev_opaque;
         }
     }

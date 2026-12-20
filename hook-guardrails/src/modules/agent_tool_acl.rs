@@ -45,15 +45,11 @@ const MAX_GLOB_LEN: usize = 256;
 const MAX_CALLS: usize = 4096;
 const MAX_JOINED_NAME_LEN: usize = 65_536;
 
-/// Argument values, tool definitions and MCP result data are not invocation envelopes.
-const SKIP_KEYS: [&str; 6] = [
-    "input",
-    "arguments",
-    "args",
-    "parameters",
-    "tools",
-    "structuredContent",
-];
+/// Neither argument values nor response data are invocation envelopes.
+fn skip_key(key: &str) -> bool {
+    matches!(key, "input" | "arguments" | "args" | "parameters")
+        || crate::modules::is_tool_data(key)
+}
 
 enum Policy {
     /// No params: nothing to enforce.
@@ -693,7 +689,7 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
         let mut bytes: Option<String> = None;
         let mut has_func_or_custom = false;
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
-            if SKIP_KEYS.contains(&k.as_ref()) {
+            if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "type" {
                 ty = map.next_value_seed(OptStringSeed)?;
@@ -942,7 +938,7 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
         let mut delta_calls: Vec<DeltaToolCall> = Vec::new();
         let mut delta_func_name: Option<String> = None;
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
-            if SKIP_KEYS.contains(&k.as_ref()) {
+            if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "index" {
                 choice_idx = map.next_value_seed(StreamIndexSeed)?;
@@ -1075,7 +1071,7 @@ impl<'de> serde::de::Visitor<'de> for DeltaSeed<'_, '_> {
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
-            if SKIP_KEYS.contains(&k.as_ref()) {
+            if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "tool_calls" {
                 map.next_value_seed(DeltaToolCallsSeed {

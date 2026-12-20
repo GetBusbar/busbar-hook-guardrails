@@ -685,6 +685,12 @@ impl<'de> serde::de::Visitor<'de> for StreamIndexSeed {
     }
 }
 
+/// Tool definitions, structured results and error diagnostics can contain call-shaped examples.
+/// Both output policies skip these subtrees while still checking calls in sibling fields.
+fn is_tool_data(key: &str) -> bool {
+    matches!(key, "tools" | "structuredContent" | "error")
+}
+
 /// Key for a streamed OpenAI `delta.tool_calls[]` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ToolCallKey {

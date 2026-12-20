@@ -204,7 +204,7 @@ struct Part {
     thought: bool,
     sig: bool,
     call: bool,
-    file: bool,
+    file_start: Option<usize>,
     /// Cut off by the end of the buffer: `thought` / `thoughtSignature` may still follow.
     cut: bool,
     nested_opaque: u32,
@@ -221,7 +221,7 @@ impl Part {
             thought: false,
             sig: false,
             call: false,
-            file: false,
+            file_start: None,
             cut: false,
             nested_opaque: 0,
             mime: Vec::new(),
@@ -270,6 +270,9 @@ const CHUNK_KEYS: &[&str] = &[
 struct Walk<'b> {
     buf: &'b [u8],
     mode: Mode,
+    /// Count each opaque value in the window containing its opening delimiter, even
+    /// when the rest of the candidate arrives in a later window.
+    prefix_len: usize,
     parts: Vec<Part>,
     cur: Option<Part>,
     // Request.
@@ -294,10 +297,11 @@ struct Walk<'b> {
 }
 
 impl<'b> Walk<'b> {
-    fn new(buf: &'b [u8], mode: Mode) -> Walk<'b> {
+    fn new(buf: &'b [u8], mode: Mode, prefix_len: usize) -> Walk<'b> {
         Walk {
             buf,
             mode,
+            prefix_len,
             parts: Vec::new(),
             cur: None,
             roles: Vec::new(),
@@ -376,7 +380,7 @@ impl<'b> Walk<'b> {
 }
 
 impl<'a> Visitor<'a> for Walk<'a> {
-    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+    fn enter_at(&mut self, p: &[PathSeg<'a>], is_obj: bool, offset: usize) {
         self.note_top(p);
         // A duplicate `contents` key: the receiver's JSON parser keeps the last one, so its roles are the ones
         // that count. (The earlier one's strings are still screened.)
@@ -396,7 +400,7 @@ impl<'a> Visitor<'a> for Walk<'a> {
             if at(rest, &["functionCall"]) || at(rest, &["toolCall"]) {
                 cur.call = true;
             } else if at(rest, &["fileData"]) {
-                cur.file = true;
+                cur.file_start.get_or_insert(offset);
             }
             return;
         }
@@ -472,7 +476,8 @@ impl<'a> Visitor<'a> for Walk<'a> {
                 cur.texts.push((Field::FnResponse, s));
             } else if starts(rest, &["functionResponse", "parts"]) {
                 // Multimodal function responses: nested media is opaque.
-                if matches!(rest.last(), Some(PathSeg::Key(k)) if key_eq(k, b"data") || key_eq(k, b"fileUri"))
+                if s.raw_start > self.prefix_len
+                    && matches!(rest.last(), Some(PathSeg::Key(k)) if key_eq(k, b"data") || key_eq(k, b"fileUri"))
                 {
                     cur.nested_opaque += 1;
                 }
@@ -481,7 +486,8 @@ impl<'a> Visitor<'a> for Walk<'a> {
             } else if at(rest, &["inlineData", "data"]) {
                 cur.texts.push((Field::Data, s));
             } else if starts(rest, &["fileData"]) {
-                cur.file = true;
+                // Retain the object offset when present, or the first string for other shapes.
+                cur.file_start.get_or_insert(s.raw_start - 1);
             } else if at(rest, &["executableCode", "code"]) {
                 cur.texts.push((Field::Code, s));
             } else if at(rest, &["codeExecutionResult", "output"]) {
@@ -617,7 +623,7 @@ fn emit_part(
             _ => emit_field(out, buf, part, f, s, kind, new),
         }
     }
-    count_opaque(out, part);
+    count_opaque(out, part, 0);
 }
 
 /// Emit one string of a part other than its `text` (the same rules for whole bodies and streams). `kind` is
@@ -649,8 +655,8 @@ fn emit_field(
 }
 
 /// Count a part's opaque media (`fileData`, nested function-response media).
-fn count_opaque(out: &mut Parsed, part: &Part) {
-    if part.file {
+fn count_opaque(out: &mut Parsed, part: &Part, prefix_len: usize) {
+    if part.file_start.is_some_and(|start| start >= prefix_len) {
         out.opaque_parts += 1;
     }
     out.opaque_parts += part.nested_opaque;
@@ -665,7 +671,7 @@ fn role_kind(role: &[u8]) -> SpanKind {
 }
 
 fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walk::new(buf, Mode::Request);
+    let mut w = Walk::new(buf, Mode::Request, 0);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))? {
         out.truncated = true;
     } else if !w.known {
@@ -739,7 +745,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
 }
 
 fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walk::new(buf, Mode::Chunk);
+    let mut w = Walk::new(buf, Mode::Chunk, 0);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))? {
         out.truncated = true;
     } else if !w.known {
@@ -884,6 +890,14 @@ impl Joined {
                     continue;
                 }
                 if f != Field::Text {
+                    // Keep replayed text for screening, including decoded text/* attachments.
+                    // Only the opaque counter belongs to the first window.
+                    if f == Field::Data
+                        && s.raw_start <= w.prefix_len
+                        && (!s.complete || !is_text_media(&part.mime))
+                    {
+                        continue;
+                    }
                     let from = out.streams.len();
                     emit_field(out, buf, part, f, s, SpanKind::Assistant, true);
                     if part.cut {
@@ -899,7 +913,7 @@ impl Joined {
                 push_json(st, buf, s);
                 st.open = true;
             }
-            count_opaque(out, part);
+            count_opaque(out, part, w.prefix_len);
         }
         // Grounding text is metadata about the reply, not the reply.
         let from = out.streams.len();
@@ -956,8 +970,7 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         if ev.is_done_or_prefix(buf, cx.is_final) {
             continue;
         }
-        let prev_opaque = out.opaque_parts;
-        let mut w = Walk::new(buf, Mode::Chunk);
+        let mut w = Walk::new(buf, Mode::Chunk, cx.prefix_len);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is read
         // as far as it goes; a malformed one can't be screened, so the body fails, and so does a complete one
         // with none of the keys a chunk carries (a shape this adapter doesn't read).
@@ -971,9 +984,6 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
         }
         w.finish();
         j.chunk(out, buf, &w, ev.data_start);
-        if ev.data_end <= cx.prefix_len {
-            out.opaque_parts = prev_opaque;
-        }
     }
     ensure_sse_events(
         buf,
@@ -1106,7 +1116,7 @@ fn parse_elements(
             // Not an element we can read (including leading, duplicate, or trailing commas): fail closed.
             return Err(i);
         }
-        let mut w = Walk::new(buf, Mode::Chunk);
+        let mut w = Walk::new(buf, Mode::Chunk, prefix_len);
         let walked = json::walk(buf, i, &mut w);
         if w.bad_index && walked.is_ok() {
             // An element with a candidate index that can't key a stream: its text would join the wrong one.
@@ -1119,23 +1129,15 @@ fn parse_elements(
                 return Err(if i < prefix_len { i } else { usize::MAX });
             }
             Ok(End::Complete(end)) => {
-                let prev_opaque = out.opaque_parts;
                 w.finish();
                 j.chunk(out, buf, &w, i);
-                if end <= prefix_len {
-                    out.opaque_parts = prev_opaque;
-                }
                 saw_element = true;
                 i = end;
             }
             Ok(End::Truncated) => {
-                let prev_opaque = out.opaque_parts;
                 out.truncated = true;
                 w.finish();
                 j.chunk(out, buf, &w, i);
-                if buf.len() <= prefix_len {
-                    out.opaque_parts = prev_opaque;
-                }
                 break;
             }
             Err(_) => {

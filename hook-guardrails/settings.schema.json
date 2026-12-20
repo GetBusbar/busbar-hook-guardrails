@@ -37,7 +37,7 @@
     "split_finding": {
       "type": "string",
       "enum": ["count", "block"],
-      "description": "A value split across windows: count `split_unmasked` (default), or refuse."
+      "description": "When an enforcing match straddles already-released bytes, the gate counts `split_unmasked` and blocks. The default `count` uses the normal block reason. Choose `block` for a split-specific rejection."
     },
     "block_scope": {
       "type": "string",

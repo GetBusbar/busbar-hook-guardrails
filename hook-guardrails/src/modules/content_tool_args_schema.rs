@@ -846,9 +846,7 @@ impl Instance {
                     }
                 }
                 for (k, x) in m {
-                    // MCP structured results are arbitrary business data, even when they contain
-                    // fields that look like nested model calls.
-                    if k == "structuredContent" {
+                    if crate::modules::is_tool_data(k) {
                         continue;
                     }
                     // Only a model stream has deltas and start events (Bedrock `contentBlockStart.start` names

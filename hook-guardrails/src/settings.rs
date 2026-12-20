@@ -45,14 +45,14 @@ pub enum SignedFinding {
     Block,
 }
 
-/// What a gate does with a split value it can't mask whole.
+/// How a gate reports an enforcing match that straddles already-released bytes.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitFinding {
-    /// Mask what it can and count `split_unmasked` (default).
+    /// Count `split_unmasked` and still block the match (default).
     #[default]
     Count,
-    /// Refuse.
+    /// Count `split_unmasked` and reject with a split-specific reason.
     Block,
 }
 

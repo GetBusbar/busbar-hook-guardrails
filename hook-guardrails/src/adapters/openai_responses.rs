@@ -46,6 +46,7 @@ use super::{
 };
 use crate::json::{index_at, path_is, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
+use crate::view::Stream;
 
 /// The adapter.
 pub struct OpenAiResponses;
@@ -533,7 +534,7 @@ fn text_data_url(buf: &[u8], s: JStr) -> Option<JStr> {
 enum Side {
     Request,
     Response,
-    Stream,
+    Stream { completed: bool },
 }
 
 fn role_kind(role: &[u8], side: Side) -> SpanKind {
@@ -567,6 +568,26 @@ fn is_output_item(it: &Item) -> bool {
         )
 }
 
+/// An explicit empty reply still needs schema validation. Empty annotations, unfinished
+/// strings and placeholders on added events follow the usual empty-string filtering.
+fn push_snapshot(
+    out: &mut Parsed,
+    buf: &[u8],
+    s: JStr,
+    kind: SpanKind,
+    new: bool,
+    signed: bool,
+    completed_text: bool,
+) {
+    if completed_text && kind == SpanKind::Assistant && s.complete {
+        let mut stream = Stream::new(kind, new, signed);
+        super::push_json(&mut stream, buf, s);
+        out.streams.push(stream);
+    } else {
+        push_single(out, buf, s, kind, new, signed);
+    }
+}
+
 fn emit_item(
     out: &mut Parsed,
     buf: &[u8],
@@ -578,7 +599,10 @@ fn emit_item(
     let ty = it.ty.as_slice();
     let text: Option<(SpanKind, bool)> = match ty {
         b"message" | b"" => Some((role_kind(&it.role, side), false)),
-        b"reasoning" => Some((SpanKind::Reasoning, it.encrypted || side == Side::Stream)),
+        b"reasoning" => Some((
+            SpanKind::Reasoning,
+            it.encrypted || matches!(side, Side::Stream { .. }),
+        )),
         b"mcp_call" => Some((SpanKind::ToolResult, false)),
         t if t.ends_with(b"_output") => Some((SpanKind::ToolResult, false)),
         // An item type this adapter doesn't know: its text is still read by the receiver, so screen it as a
@@ -593,7 +617,9 @@ fn emit_item(
             Field::Text | Field::Annot => {
                 if let Some((kind, signed)) = text {
                     let at = out.streams.len();
-                    push_single(out, buf, s, kind, text_new, signed);
+                    let completed = f == Field::Text
+                        && matches!(side, Side::Response | Side::Stream { completed: true });
+                    push_snapshot(out, buf, s, kind, text_new, signed, completed);
                     if f == Field::Annot {
                         // Citation metadata is screened, but is not reply text (`Stream::meta`).
                         mark_meta(out, at);
@@ -766,9 +792,23 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         let reasoning_ev = memchr::memmem::find(ty, b"reasoning").is_some()
             || matches!(part_ty, b"summary_text" | b"reasoning_text");
 
+        let completed = matches!(
+            ty,
+            b"response.output_item.done"
+                | b"response.completed"
+                | b"response.incomplete"
+                | b"response.failed"
+        );
         for it in &w.items {
             let mut assistant_parts = Vec::new();
-            emit_item(out, buf, it, Side::Stream, true, Some(&mut assistant_parts));
+            emit_item(
+                out,
+                buf,
+                it,
+                Side::Stream { completed },
+                true,
+                Some(&mut assistant_parts),
+            );
             if !assistant_parts.is_empty() {
                 let item_oi = if it.from_item { oi } else { it.idx };
                 item_snapshots.push((item_oi, assistant_parts));
@@ -861,7 +901,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             };
             if let Some((kind, signed)) = single {
                 let at = out.streams.len();
-                push_single(out, buf, s, kind, true, signed);
+                let completed = top != Top::Annotation && ty.ends_with(b".done");
+                push_snapshot(out, buf, s, kind, true, signed, completed);
                 if top == Top::Annotation {
                     mark_meta(out, at);
                 } else if kind == SpanKind::Assistant && out.streams.len() > at {
@@ -917,11 +958,11 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     // content parts that appear only in `response.output_item.done` or `response.completed`.
     let mut authoritative_parts: HashSet<(u32, u32)> = HashSet::new();
     let mut ordered_parts: Vec<((u32, u32, u32, usize), usize)> = Vec::new();
-    let mut empty_deltas = Vec::new();
+    let mut empty_parts = Vec::new();
     for ((oi, ci, fam), si) in delta_parts {
         if out.streams[si].text.is_empty() {
             // A placeholder must not claim the part before its completed text arrives.
-            empty_deltas.push((oi, ci, si));
+            empty_parts.push((oi, ci, si));
             continue;
         }
         out.streams[si].msg = Some(oi);
@@ -929,7 +970,9 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         ordered_parts.push(((oi, ci, fam, 0), si));
     }
     for (oi, ci, si) in part_snapshots.into_iter().rev() {
-        if authoritative_parts.insert((oi, ci)) {
+        if out.streams[si].text.is_empty() {
+            empty_parts.push((oi, ci, si));
+        } else if authoritative_parts.insert((oi, ci)) {
             out.streams[si].msg = Some(oi);
             ordered_parts.push(((oi, ci, 2, 0), si));
         } else {
@@ -939,7 +982,9 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     for (item_oi, parts) in item_snapshots.into_iter().rev() {
         let mut claimed = Vec::new();
         for (seq, (ci, si)) in parts.into_iter().enumerate() {
-            if !authoritative_parts.contains(&(item_oi, ci)) {
+            if out.streams[si].text.is_empty() {
+                empty_parts.push((item_oi, ci, si));
+            } else if !authoritative_parts.contains(&(item_oi, ci)) {
                 out.streams[si].msg = Some(item_oi);
                 ordered_parts.push(((item_oi, ci, 3, seq), si));
                 claimed.push(ci);
@@ -952,7 +997,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
     }
     // Preserve explicit empty replies for schema validation when there was no replacement.
-    for (oi, ci, si) in empty_deltas {
+    for (oi, ci, si) in empty_parts {
         if authoritative_parts.insert((oi, ci)) {
             out.streams[si].msg = Some(oi);
             ordered_parts.push(((oi, ci, 4, 0), si));

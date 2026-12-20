@@ -45,6 +45,10 @@ pub trait Visitor<'a> {
     fn scalar(&mut self, _path: &[PathSeg<'a>], _raw: &'a [u8]) {}
     /// An object or array opens; `path` names it.
     fn enter(&mut self, _path: &[PathSeg<'a>], _is_obj: bool) {}
+    /// Like `enter`, with the offset of the opening delimiter for window-aware visitors.
+    fn enter_at(&mut self, path: &[PathSeg<'a>], is_obj: bool, _offset: usize) {
+        self.enter(path, is_obj);
+    }
     /// An object or array closes; `path` names it.
     fn leave(&mut self, _path: &[PathSeg<'a>], _is_obj: bool) {}
 }
@@ -177,7 +181,7 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
                 if frames.len() >= MAX_JSON_DEPTH {
                     return Err(Malformed(i));
                 }
-                v.enter(&path, true);
+                v.enter_at(&path, true, i);
                 frames.push(Frame {
                     is_obj: true,
                     has_key: false,
@@ -189,7 +193,7 @@ pub fn walk<'a, V: Visitor<'a>>(b: &'a [u8], start: usize, v: &mut V) -> Result<
                 if frames.len() >= MAX_JSON_DEPTH {
                     return Err(Malformed(i));
                 }
-                v.enter(&path, false);
+                v.enter_at(&path, false, i);
                 let next = skip_ws(b, i + 1);
                 if next < b.len() && b[next] == b']' {
                     v.leave(&path, false);
