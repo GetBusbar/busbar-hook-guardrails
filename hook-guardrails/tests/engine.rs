@@ -915,6 +915,117 @@ fn anthropic_tap_counts_only_the_assembled_email_after_a_late_index() {
 }
 
 #[test]
+fn anthropic_tap_waits_for_an_email_after_a_leading_separator() {
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    for sep in [".", "+", "-", "%"] {
+        let first = format!(
+            "data: {{\"index\":0,\"delta\":{{\"text\":\"contact john\"}}}}\n\n\
+             data: {{\"delta\":{{\"text\":\"{sep}doe@acme.io now\"}},"
+        );
+        for index in [0, 1] {
+            let body = format!("{first}\"index\":{index}}}\n\n");
+            for tail_at_start in [false, true] {
+                let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
+                for metric in [Metric::Detected, Metric::Logged] {
+                    assert_eq!(
+                        (n(&before, metric), n(&after, metric)),
+                        (0, 1),
+                        "{sep} {index}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_anthropic_word_replay(data: &str, suffix: &str, expected: usize) {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "monitor"}},
+            "params": {"content.keywords": {"lists": {"words": ["art", "other"]}}}
+        }"#,
+    )
+    .expect("open");
+    let prefix = "data: {\"index\":0,\"delta\":{\"text\":\"c\"}}\n\n";
+    let first = format!("{prefix}data: {data}");
+    let body = format!("{first}{suffix}\n\n");
+    for cut in first.len()..=body.len() {
+        for tail_at_start in [false, true] {
+            let (before, after) = anthropic_tap_windows(&g, &body, cut, tail_at_start);
+            let counts = (n(&before, Metric::Detected), n(&after, Metric::Detected));
+            assert_eq!(counts.0 + counts.1, expected, "{body} at {cut}: {counts:?}");
+            if cut == first.len() {
+                assert_eq!(counts.0, 0, "{body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_tap_waits_for_the_normalised_left_edge() {
+    let data = r#"{"delta":{"text":"\u200Bart now"},"#;
+    assert_anthropic_word_replay(data, "\"index\":0}", 0);
+    assert_anthropic_word_replay(data, "\"index\":1}", 1);
+}
+
+#[test]
+fn anthropic_tap_replays_a_word_separated_by_a_data_first_message_header() {
+    for data in [
+        r#"{"delta":{"text":"art now"}}"#,
+        r#"{"index":0,"delta":{"text":"art now"}}"#,
+    ] {
+        assert_anthropic_word_replay(data, "\nevent: message_delta", 1);
+    }
+}
+
+#[test]
+fn anthropic_tap_counts_a_later_metadata_field_once_after_reclassification() {
+    assert_anthropic_word_replay(
+        r#"{"delta":{"stop_details":{"explanation":"done.","recommended_model":"other-model"}},"#,
+        "\"type\":\"message_delta\"}",
+        1,
+    );
+}
+
+#[test]
+fn anthropic_gate_screens_a_partial_delta_in_context_before_release() {
+    let g = Guardrails::open(
+        br#"{
+            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "params": {"content.keywords": {"lists": {"words": ["art"]}}}
+        }"#,
+    )
+    .expect("open");
+    for (prefix, text, blocked) in [
+        ("c", "art now", false),
+        ("see ", "art now", true),
+        ("a", "rt now", true),
+    ] {
+        let body = format!(
+            "data: {{\"index\":0,\"delta\":{{\"text\":\"{prefix}\"}}}}\n\n\
+             data: {{\"delta\":{{\"text\":\"{text}\"}},"
+        );
+        let mut i = out_gate_input(body.as_bytes(), "anthropic_messages", SSE);
+        i.is_final = false;
+        let v = g.screen(&i, &mut Scratch::default());
+        if blocked {
+            assert!(
+                matches!(v.decision, Decision::Reject(RejectReason::Blocked(_))),
+                "{v:?}"
+            );
+        } else {
+            assert_eq!(v.decision, Decision::Abstain, "{v:?}");
+        }
+        // A held delta can wait for its real index, even if the default would block.
+        i.release_len = Some(0);
+        assert_eq!(
+            g.screen(&i, &mut Scratch::default()).decision,
+            Decision::Abstain
+        );
+    }
+}
+
+#[test]
 fn anthropic_tap_closes_message_metadata_when_its_type_arrives() {
     let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let body =
@@ -932,20 +1043,24 @@ fn anthropic_tap_closes_message_metadata_when_its_type_arrives() {
 }
 
 #[test]
-fn anthropic_tap_closes_at_the_first_of_two_identical_stop_headers() {
+fn anthropic_tap_waits_for_the_last_event_header_before_closing_a_block() {
     let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
-    let body = concat!(
+    let first = concat!(
         "data: {\"index\":0,\"delta\":{\"text\":\"pay 4111 1111 1111 1111\"}}\n\n",
-        "data: {\"index\":0}\nevent: content_block_stop\nevent: content_block_stop\n\n",
+        "data: {\"index\":0}\nevent: content_block_stop\n",
     );
-    let first_end = body.find("event:").unwrap() + "event: content_block_stop".len();
-    for cut in first_end - 1..=body.len() {
-        for tail_at_start in [false, true] {
-            assert_eq!(
-                anthropic_tap_split(&g, body, cut, tail_at_start),
-                if cut < first_end { (0, 1) } else { (1, 0) },
-                "at {cut}, tail_at_start={tail_at_start}"
-            );
+    for last in ["content_block_stop", "content_block_delta"] {
+        let event = format!("{first}event: {last}\n\n");
+        let body = format!("{event}data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n");
+        for cut in first.find("event:").unwrap()..=event.len() {
+            for tail_at_start in [false, true] {
+                let closed = cut == event.len() && last == "content_block_stop";
+                assert_eq!(
+                    anthropic_tap_split(&g, &body, cut, tail_at_start),
+                    if closed { (1, 0) } else { (0, 1) },
+                    "{last} at {cut}, tail_at_start={tail_at_start}"
+                );
+            }
         }
     }
 }
