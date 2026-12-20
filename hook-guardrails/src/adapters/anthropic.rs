@@ -36,9 +36,8 @@ impl Adapter for Anthropic {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Send => parse_body(buf, out, true),
             Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
-            Direction::Output => parse_body(buf, out, false),
+            _ => parse_body(buf, cx, out),
         }
     }
 }
@@ -49,7 +48,11 @@ pub(crate) struct Block {
     msg: Option<u32>,
     /// For a block nested in a tool result's `content` list: its position there.
     at: u32,
+    prefix_len: usize,
     ty: Vec<u8>,
+    /// A typed image or reference is identifiable once its discriminator is visible.
+    type_end: usize,
+    source_type_end: usize,
     media_type: Vec<u8>,
     source_type: Vec<u8>,
     pub(crate) texts: Vec<(Field, JStr)>,
@@ -65,6 +68,7 @@ impl Block {
         if self.nested.last().is_none_or(|x| x.at != n) {
             self.nested.push(Block {
                 at: n,
+                prefix_len: self.prefix_len,
                 ..Block::default()
             });
         }
@@ -72,18 +76,44 @@ impl Block {
         &mut self.nested[last]
     }
 
+    fn record_type(&mut self, buf: &[u8], s: JStr) {
+        self.ty = value(buf, s).into_owned();
+        self.type_end = s.raw_end;
+    }
+
+    fn base64_text(&self) -> bool {
+        self.source_type == b"base64" && is_text_media(&self.media_type)
+    }
+
+    /// If the image source came first, the untyped block already counted its
+    /// opaque data. A source previously read as text still needs the image count.
+    fn new_image(&self) -> bool {
+        if self.type_end <= self.prefix_len {
+            return false;
+        }
+        self.source_type == b"text"
+            || self.base64_text()
+            || !self
+                .texts
+                .iter()
+                .any(|&(f, s)| f == Field::Data && s.raw_start <= self.prefix_len)
+    }
+
     /// Record a `source.*` field on this block (top-level, nested, or fetched document).
     fn record_source(&mut self, buf: &[u8], rest: &[PathSeg<'_>], s: JStr) {
         use PathSeg::{Index, Key};
         match rest {
-            [Key(b"type")] => self.source_type = value(buf, s).into_owned(),
+            [Key(b"type")] => {
+                self.source_type = value(buf, s).into_owned();
+                self.source_type_end = s.raw_end;
+            }
             [Key(b"media_type")] => self.media_type = value(buf, s).into_owned(),
             [Key(b"data")] => self.texts.push((Field::Data, s)),
             [Key(b"content")] | [Key(b"content"), Index(_), Key(b"text")] => {
                 self.texts.push((Field::Text, s))
             }
             [Key(b"content"), Index(_), Key(b"type")] if &value(buf, s)[..] == b"image" => {
-                self.images += 1
+                self.images += u32::from(s.raw_end > self.prefix_len)
             }
             _ => {}
         }
@@ -106,6 +136,7 @@ pub(crate) enum Field {
 struct Body<'b> {
     buf: &'b [u8],
     request: bool,
+    prefix_len: usize,
     /// `(message index, role)` of the last `messages` array, in message order (the walk visits messages in
     /// order, and a duplicate `role` key's copies are adjacent).
     roles: Vec<(u32, Cow<'b, [u8]>)>,
@@ -163,6 +194,7 @@ impl<'a> Visitor<'a> for Body<'a> {
         }
         if is_obj && self.block_depth(p) == Some(p.len()) {
             self.cur = Some(Block {
+                prefix_len: self.prefix_len,
                 msg: if self.request { index_at(p, 1) } else { None },
                 ..Block::default()
             });
@@ -190,7 +222,7 @@ impl<'a> Visitor<'a> for Body<'a> {
             let rest = &p[d..];
             let Some(b) = self.cur.as_mut() else { return };
             match rest {
-                [Key(b"type")] => b.ty = value(self.buf, s).into_owned(),
+                [Key(b"type")] => b.record_type(self.buf, s),
                 [Key(b"text")] => b.texts.push((Field::Text, s)),
                 [Key(b"thinking")] => b.texts.push((Field::Thinking, s)),
                 [Key(b"citations"), Index(_), Key(b"cited_text")] => {
@@ -212,7 +244,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                 }
                 // A block nested in a tool result's content list with its own source (`document`, `image`).
                 [Key(b"content"), Index(n), Key(b"type")] => {
-                    b.nested_at(*n).ty = value(self.buf, s).into_owned()
+                    b.nested_at(*n).record_type(self.buf, s)
                 }
                 [Key(b"content"), Index(n), Key(b"source"), tail @ ..] => {
                     b.nested_at(*n).record_source(self.buf, tail, s)
@@ -249,12 +281,14 @@ impl<'a> Visitor<'a> for Body<'a> {
 
 /// A document's `source.data`: decoded base64 `text/*`, plain `text`, otherwise opaque.
 fn push_data(out: &mut Parsed, buf: &[u8], b: &Block, s: JStr, kind: SpanKind, new: bool) {
-    if b.source_type == b"base64" && is_text_media(&b.media_type) {
+    if s.complete && b.base64_text() {
         push_base64_single(out, buf, s, kind, new, false, false);
     } else if b.source_type == b"text" {
         push_single(out, buf, s, kind, new, false);
     } else {
-        out.opaque_parts += 1;
+        // Opaque or incomplete data belongs to the window with its opening quote.
+        // Complete text above is still decoded when it spans the replay boundary.
+        out.opaque_parts += u32::from(s.raw_start > b.prefix_len);
     }
 }
 
@@ -283,7 +317,7 @@ fn push_by_reference(out: &mut Parsed, b: &Block) {
     if matches!(b.source_type.as_slice(), b"url" | b"file")
         && !b.texts.iter().any(|&(f, _)| f == Field::Data)
     {
-        out.opaque_parts += 1;
+        out.opaque_parts += u32::from(b.type_end.max(b.source_type_end) > b.prefix_len);
     }
 }
 
@@ -292,7 +326,7 @@ fn push_by_reference(out: &mut Parsed, b: &Block) {
 fn push_nested(out: &mut Parsed, buf: &[u8], b: &Block, new: bool) {
     for n in &b.nested {
         match n.ty.as_slice() {
-            b"image" => out.opaque_parts += 1,
+            b"image" => out.opaque_parts += u32::from(n.new_image()),
             b"" => push_untyped(out, buf, n, SpanKind::ToolResult, new),
             _ => {
                 for &(f, s) in &n.texts {
@@ -312,8 +346,10 @@ fn push_nested(out: &mut Parsed, buf: &[u8], b: &Block, new: bool) {
     }
 }
 
-fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
+fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+    let request = cx.direction == Direction::Send;
     let mut v = Body {
+        prefix_len: cx.prefix_len,
         buf,
         request,
         roles: Vec::new(),
@@ -441,7 +477,8 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
                 }
                 push_by_reference(out, b);
             }
-            b"image" | b"redacted_thinking" => out.opaque_parts += 1,
+            b"image" => out.opaque_parts += u32::from(b.new_image()),
+            b"redacted_thinking" => out.opaque_parts += u32::from(b.type_end > b.prefix_len),
             // An unknown type (`compaction`, or one added later) or no type at all: its text is still screened.
             _ => push_untyped(out, buf, b, role(b.msg), new),
         }
@@ -458,7 +495,7 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
         SpanKind::Assistant
     };
     for &s in &v.legacy {
-        push_single(out, buf, s, legacy_kind, true, false);
+        super::push_snapshot(out, buf, s, legacy_kind, true, false, !request);
     }
     Ok(())
 }
@@ -600,8 +637,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
-        let prev_opaque = out.opaque_parts;
         let mut v = StreamEv::new(buf, false);
+        v.block.prefix_len = cx.prefix_len;
         // An event that is not JSON (or carries several `data:` lines, or a second document after the first)
         // can't be screened: fail rather than pass it.
         if walk_sse_event(buf, &ev, &mut v, out).is_err() || v.bad_index {
@@ -630,9 +667,6 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         }
         if v.is_stop() {
             joiner.close_families(out, &F_ALL, idx, 0, ev.data_start);
-        }
-        if ev.data_end <= cx.prefix_len {
-            out.opaque_parts = prev_opaque;
         }
     }
     // One stream carries one reply: its blocks share message 0 (`content.json-schema` joins them).

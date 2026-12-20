@@ -63,7 +63,7 @@ impl Adapter for Gemini {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Send => parse_request(buf, out),
+            Direction::Send => parse_request(buf, cx.prefix_len, out),
             Direction::Output if cx.is_sse(buf) => parse_sse(buf, cx, out),
             Direction::Output => {
                 let i = skip_ws(buf, 0);
@@ -71,7 +71,7 @@ impl Adapter for Gemini {
                     Some(&b'[') => parse_array(buf, i + 1, false, cx, out),
                     // A JSON-array stream resynced at an element boundary (GUARDRAILS §11a O22).
                     Some(&b',') if cx.continued => parse_array(buf, i, true, cx, out),
-                    _ => parse_response(buf, out),
+                    _ => parse_response(buf, cx.prefix_len, out),
                 }
             }
         }
@@ -597,25 +597,16 @@ impl<'a> Visitor<'a> for Walk<'a> {
 // ---------------------------------------------------------------------------------------------------------
 // Whole bodies: request and non-streamed response.
 
-/// Push one base64 `inlineData` part (`text/*` decoded, anything else opaque).
-fn push_data(out: &mut Parsed, buf: &[u8], part: &Part, s: JStr, kind: SpanKind, new: bool) {
-    // Media types are case-insensitive (RFC 9110 §8.3.1).
-    if !is_text_media(&part.mime) {
-        out.opaque_parts += 1;
-        return;
-    }
-    push_base64_single(out, buf, s, kind, new, part.sig, false);
-}
-
 /// Emit a complete part as one stream per string. `text_signed`: its turn's model text is signed.
 fn emit_part(
     out: &mut Parsed,
-    buf: &[u8],
+    w: &Walk<'_>,
     part: &Part,
     kind: SpanKind,
     new: bool,
     text_signed: bool,
 ) {
+    let buf = w.buf;
     for &(f, s) in &part.texts {
         match f {
             Field::Text if part.thought => push_single(out, buf, s, SpanKind::Reasoning, new, true),
@@ -629,23 +620,24 @@ fn emit_part(
                 // An empty text part can carry only a thinking signature after a call.
                 matches!(part.owner, Owner::Cand(_)) && !part.sig,
             ),
-            _ => emit_field(out, buf, part, f, s, kind, new),
+            _ => emit_field(out, w, part, f, s, kind, new),
         }
     }
-    count_opaque(out, part, 0);
+    count_opaque(out, part, w.prefix_len);
 }
 
 /// Emit one string of a part other than its `text` (the same rules for whole bodies and streams). `kind` is
 /// the kind of the part's decoded `inlineData`.
 fn emit_field(
     out: &mut Parsed,
-    buf: &[u8],
+    w: &Walk<'_>,
     part: &Part,
     f: Field,
     s: JStr,
     kind: SpanKind,
     new: bool,
 ) {
+    let buf = w.buf;
     match f {
         Field::Text => {}
         Field::Args | Field::Code | Field::PartialArg(_) => push_single(
@@ -659,7 +651,11 @@ fn emit_field(
         Field::FnResponse | Field::CodeOutput => {
             push_single(out, buf, s, SpanKind::ToolResult, new, part.sig)
         }
-        Field::Data => push_data(out, buf, part, s, kind, new),
+        // Complete text still needs decoding even if its opening quote was released.
+        Field::Data if s.complete && is_text_media(&part.mime) => {
+            push_base64_single(out, buf, s, kind, new, part.sig, false)
+        }
+        Field::Data => out.opaque_parts += u32::from(s.raw_start > w.prefix_len),
     }
 }
 
@@ -679,8 +675,8 @@ fn role_kind(role: &[u8]) -> SpanKind {
     }
 }
 
-fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walk::new(buf, Mode::Request, 0);
+fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walk::new(buf, Mode::Request, prefix_len);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini request"))? {
         out.truncated = true;
     } else if !w.known {
@@ -723,7 +719,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         match part.owner {
             Owner::System => {
                 let from = out.streams.len();
-                emit_part(out, buf, part, SpanKind::System, false, false);
+                emit_part(out, &w, part, SpanKind::System, false, false);
                 tag_msg(out, from, Some(SYSTEM_MSG));
             }
             Owner::Msg(m) => {
@@ -731,7 +727,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 let from = out.streams.len();
                 emit_part(
                     out,
-                    buf,
+                    &w,
                     part,
                     role_kind(role_of(&w.roles, m)),
                     new,
@@ -739,7 +735,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
                 );
                 tag_msg(out, from, Some(m));
             }
-            Owner::Embed => emit_part(out, buf, part, SpanKind::User, true, false),
+            Owner::Embed => emit_part(out, &w, part, SpanKind::User, true, false),
             Owner::Cand(_) => {}
         }
     }
@@ -753,8 +749,8 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walk::new(buf, Mode::Chunk, 0);
+fn parse_response(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walk::new(buf, Mode::Chunk, prefix_len);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("gemini response"))? {
         out.truncated = true;
     } else if !w.known {
@@ -777,7 +773,7 @@ fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
             let from = out.streams.len();
             emit_part(
                 out,
-                buf,
+                &w,
                 part,
                 SpanKind::Assistant,
                 true,
@@ -911,12 +907,8 @@ impl Joined {
                     continue;
                 }
                 if f != Field::Text {
-                    // Remaining inline data is opaque or unfinished. Count its opening quote once.
-                    if f == Field::Data && s.raw_start <= w.prefix_len {
-                        continue;
-                    }
                     let from = out.streams.len();
-                    emit_field(out, buf, part, f, s, SpanKind::Assistant, true);
+                    emit_field(out, w, part, f, s, SpanKind::Assistant, true);
                     if part.cut {
                         self.cut_spans.extend(from..out.streams.len());
                     }

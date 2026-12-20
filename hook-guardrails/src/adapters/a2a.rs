@@ -37,8 +37,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{
-    ensure_sse_events, is_text_media, push_base64_single, push_json, push_single, sse_events,
-    tag_msg, value, Adapter, Cx, ParseError, Parsed,
+    buf_end_offset, ensure_sse_events, is_text_media, push_base64_single, push_json, push_single,
+    sse_events, tag_msg, value, Adapter, Cx, ParseError, Parsed,
 };
 use crate::json::{JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -57,9 +57,8 @@ impl Adapter for A2a {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Send => parse_doc(buf, out, true),
             Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
-            Direction::Output => parse_doc(buf, out, false),
+            _ => parse_doc(buf, cx, out),
         }
     }
 }
@@ -100,7 +99,7 @@ struct Part<'b> {
     bytes: Vec<JStr>,
     /// Any `mimeType`/`mediaType` copy is `text/*` (a duplicate can't turn decoding off).
     text_media: bool,
-    uri: bool,
+    uri_start: Option<usize>,
 }
 
 impl Part<'_> {
@@ -113,7 +112,7 @@ impl Part<'_> {
             data: Vec::new(),
             bytes: Vec::new(),
             text_media: false,
-            uri: false,
+            uri_start: None,
         }
     }
 
@@ -179,6 +178,7 @@ impl EventMeta<'_> {
 struct Doc<'b> {
     buf: &'b [u8],
     request: bool,
+    prefix_len: usize,
     /// Each message's role (which may come after its parts), by holder.
     holders: HashMap<HKey, Cow<'b, [u8]>>,
     parts: Vec<Part<'b>>,
@@ -193,10 +193,11 @@ struct Doc<'b> {
 }
 
 impl<'b> Doc<'b> {
-    fn new(buf: &'b [u8], request: bool) -> Self {
+    fn new(buf: &'b [u8], cx: &Cx<'_>) -> Self {
         Doc {
             buf,
-            request,
+            request: cx.direction == Direction::Send,
+            prefix_len: cx.prefix_len,
             holders: HashMap::new(),
             parts: Vec::new(),
             artifacts: HashMap::new(),
@@ -406,7 +407,9 @@ impl<'b> Visitor<'b> for Doc<'b> {
                         part.text_media |= is_text_media(&value(buf, s))
                     }
                     [PathSeg::Key(b"file"), PathSeg::Key(b"uri" | b"url" | b"fileWithUri" | b"file_with_uri")]
-                    | [PathSeg::Key(b"url" | b"uri")] => part.uri = true,
+                    | [PathSeg::Key(b"url" | b"uri")] => {
+                        part.uri_start.get_or_insert(s.raw_start);
+                    }
                     _ => {}
                 }
             }
@@ -471,15 +474,6 @@ impl<'b> Visitor<'b> for Doc<'b> {
             _ => {}
         }
     }
-}
-
-/// Exclusive end offset of subslice `slice` inside `buf`.
-#[inline]
-fn buf_end_offset(buf: &[u8], slice: &[u8]) -> usize {
-    let base = buf.as_ptr() as usize;
-    let ptr = slice.as_ptr() as usize;
-    debug_assert!(ptr >= base && ptr + slice.len() <= base + buf.len());
-    ptr.saturating_sub(base) + slice.len()
 }
 
 /// Per-task artifact stream state within one SSE body.
@@ -645,13 +639,13 @@ fn emit_part(
     if part.is(b"file") {
         let text = part.text_media;
         for &s in &part.bytes {
-            if text {
+            if text && s.complete {
                 push_base64_single(out, buf, s, kind, new, false, false);
             } else {
-                out.opaque_parts += 1;
+                out.opaque_parts += u32::from(s.raw_start > d.prefix_len);
             }
         }
-        if part.bytes.is_empty() && part.uri {
+        if part.bytes.is_empty() && part.uri_start.is_some_and(|start| start > d.prefix_len) {
             out.opaque_parts += 1;
         }
     }
@@ -733,8 +727,8 @@ fn emit(d: &Doc<'_>, out: &mut Parsed, mut arts: Option<&mut ArtJoin>, ev_close_
     }
 }
 
-fn parse_doc(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
-    let mut d = Doc::new(buf, request);
+fn parse_doc(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+    let mut d = Doc::new(buf, cx);
     if super::walk_one(buf, 0, &mut d).map_err(|_| ParseError::Malformed("a2a body"))? {
         out.truncated = true;
     }
@@ -747,16 +741,12 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     let mut saw_event = false;
     for ev in sse_events(buf, 0) {
         saw_event = true;
-        let prev_opaque = out.opaque_parts;
-        let mut d = Doc::new(buf, false);
+        let mut d = Doc::new(buf, cx);
         // Walk within the full buffer so offsets are absolute. An event cut off at the end of the window is
         // read as far as it goes; a malformed one can't be screened, so the body fails.
         super::walk_sse_event(buf, &ev, &mut d, out)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
         emit(&d, out, Some(&mut arts), ev.data_end.saturating_sub(1));
-        if ev.data_end <= cx.prefix_len {
-            out.opaque_parts = prev_opaque;
-        }
     }
     ensure_sse_events(
         buf,

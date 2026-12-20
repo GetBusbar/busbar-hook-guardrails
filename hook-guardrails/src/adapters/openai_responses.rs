@@ -61,9 +61,9 @@ impl Adapter for OpenAiResponses {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Send => parse_request(buf, out),
+            Direction::Send => parse_request(buf, cx.prefix_len, out),
             Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
-            Direction::Output => parse_response(buf, out),
+            Direction::Output => parse_response(buf, cx.prefix_len, out),
         }
     }
 }
@@ -442,7 +442,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                         [PathSeg::Key(b"type")]
                             if matches!(&value(buf, s)[..], b"input_image" | b"input_file") =>
                         {
-                            self.opaque += 1
+                            self.opaque += u32::from(s.raw_end > self.prefix_len)
                         }
                         _ => {}
                     }
@@ -670,8 +670,8 @@ fn emit_item(
     }
 }
 
-fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walker::new(buf, Mode::Request, 0);
+fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walker::new(buf, Mode::Request, prefix_len);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses request"))? {
         out.truncated = true;
     } else if !w.known {
@@ -705,8 +705,8 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn parse_response(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
-    let mut w = Walker::new(buf, Mode::Response, 0);
+fn parse_response(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
+    let mut w = Walker::new(buf, Mode::Response, prefix_len);
     if walk_one(buf, 0, &mut w).map_err(|_| ParseError::Malformed("openai_responses response"))? {
         out.truncated = true;
     } else if !w.known {

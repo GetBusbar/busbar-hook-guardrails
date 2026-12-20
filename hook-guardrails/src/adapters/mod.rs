@@ -64,7 +64,9 @@ pub struct Parsed {
     pub wants_logprobs: bool,
     /// The response carries logprobs data (OpenAI Chat/Responses, Gemini `logprobsResult`, Cohere `logprobs`).
     pub has_logprobs: bool,
-    /// Parts no detector can read (images, PDFs, audio).
+    /// Parts no detector can read (images, PDFs, audio). Count only parts newly
+    /// visible after `Cx::prefix_len`. The engine replays with a longer prefix to
+    /// separate released parts from holdback, including for single JSON bodies.
     pub opaque_parts: u32,
     /// The structure couldn't be followed (a window starting mid-document); streams are raw text.
     pub degraded: bool,
@@ -229,6 +231,15 @@ impl Joiner {
             self.close(out, key(f, b, c), at);
         }
     }
+}
+
+/// Exclusive end offset of subslice `slice` inside `buf`.
+#[inline]
+fn buf_end_offset(buf: &[u8], slice: &[u8]) -> usize {
+    let base = buf.as_ptr() as usize;
+    let ptr = slice.as_ptr() as usize;
+    debug_assert!(ptr >= base && ptr + slice.len() <= base + buf.len());
+    ptr.saturating_sub(base) + slice.len()
 }
 
 /// Append a JSON string token to a stream.

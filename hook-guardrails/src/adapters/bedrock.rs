@@ -90,7 +90,7 @@ impl Adapter for Bedrock {
                 if anthropic_shaped {
                     anthropic::ADAPTER.parse(buf, cx, out)
                 } else if top.messages || top.system || top.tool_config || top.prompt_variables {
-                    parse_body(buf, out, true)?;
+                    parse_body(buf, cx, out)?;
                     // A mixed InvokeModel body (typed Anthropic blocks alongside untyped Converse blocks): screen
                     // the union so neither block family's nested fields (such as tool_result content) are dropped.
                     if !is_converse_path(cx.path) && (top.typed_block || top.anthropic_version) {
@@ -124,7 +124,7 @@ impl Adapter for Bedrock {
             }
             Direction::Output => {
                 if top.output {
-                    parse_body(buf, out, false)
+                    parse_body(buf, cx, out)
                 } else if top.content {
                     anthropic::ADAPTER.parse(buf, cx, out)
                 } else if !top.unknown {
@@ -266,6 +266,7 @@ enum Cat {
 
 /// A `document` block (or a document inside a tool result), held until its `format` is known.
 struct Doc<'b> {
+    start: usize,
     msg: Option<u32>,
     tool_result: bool,
     format: Cow<'b, [u8]>,
@@ -274,6 +275,7 @@ struct Doc<'b> {
 }
 
 struct Body<'b> {
+    prefix_len: usize,
     buf: &'b [u8],
     request: bool,
     roles: Vec<(u32, Cow<'b, [u8]>)>,
@@ -314,7 +316,7 @@ fn doc_prefix(rest: &[PathSeg<'_>]) -> Option<(bool, usize)> {
 }
 
 impl<'a> Visitor<'a> for Body<'a> {
-    fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+    fn enter_at(&mut self, p: &[PathSeg<'a>], is_obj: bool, offset: usize) {
         // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
         // ones that count. (The earlier array's strings are still screened.)
         if self.request && !is_obj && path_is(p, &["messages"]) {
@@ -325,7 +327,7 @@ impl<'a> Visitor<'a> for Body<'a> {
         }
         // A system guardContent block may hold an image (GuardrailConverseContentBlock): the model reads it.
         if self.request && path_is(p, &["system", "*", "guardContent", "image"]) {
-            self.opaque += 1;
+            self.opaque += u32::from(offset >= self.prefix_len);
             return;
         }
         let Some((msg, rest)) = self.block(p) else {
@@ -334,6 +336,7 @@ impl<'a> Visitor<'a> for Body<'a> {
         if let Some((tool_result, n)) = doc_prefix(rest) {
             if rest.len() == n {
                 self.doc = Some(Doc {
+                    start: offset,
                     msg,
                     tool_result,
                     format: Cow::Borrowed(&[]),
@@ -354,7 +357,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                     PathSeg::Key(b"image" | b"video")
                 ]
         ) {
-            self.opaque += 1;
+            self.opaque += u32::from(offset >= self.prefix_len);
         }
     }
 
@@ -421,7 +424,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                     Cat::Reasoning
                 }
                 [PathSeg::Key(b"reasoningContent"), PathSeg::Key(b"redactedContent")] => {
-                    self.opaque += 1;
+                    self.opaque += u32::from(s.raw_start > self.prefix_len);
                     return;
                 }
                 [PathSeg::Key(b"toolUse"), PathSeg::Key(b"input"), ..] => Cat::ToolCall,
@@ -469,8 +472,10 @@ fn is_text_format(f: &[u8]) -> bool {
     matches!(f, b"txt" | b"md" | b"html" | b"csv" | b"markdown" | b"text")
 }
 
-fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseError> {
+fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
+    let request = cx.direction == Direction::Send;
     let mut v = Body {
+        prefix_len: cx.prefix_len,
         buf,
         request,
         roles: Vec::new(),
@@ -540,15 +545,14 @@ fn parse_body(buf: &[u8], out: &mut Parsed, request: bool) -> Result<(), ParseEr
             role(d.msg)
         };
         match d.bytes {
-            Some(b) if is_text_format(&d.format) => {
+            Some(b) if b.complete && is_text_format(&d.format) => {
                 let from = out.streams.len();
                 push_base64_single(out, buf, b, kind, is_new(d.msg), false, true);
                 tag_msg(out, from, d.msg);
             }
-            Some(_) => v.opaque += 1,
-            // `s3Location`: nothing to read here.
-            None if !d.has_text => v.opaque += 1,
-            None => {}
+            None if d.has_text => {}
+            // Binary bytes, unfinished documents and references share the document opening.
+            _ => v.opaque += u32::from(d.start >= cx.prefix_len),
         }
     }
     out.opaque_parts += v.opaque;

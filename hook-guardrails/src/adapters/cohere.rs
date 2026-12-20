@@ -59,7 +59,7 @@ impl Adapter for Cohere {
 
     fn parse(&self, buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
         match cx.direction {
-            Direction::Send => parse_request(buf, out),
+            Direction::Send => parse_request(buf, cx.prefix_len, out),
             Direction::Output if cx.is_sse(buf) => parse_stream(buf, cx, out),
             Direction::Output => parse_response(buf, out),
         }
@@ -112,6 +112,7 @@ struct Req<'b> {
     v1_roles: Vec<(u32, Cow<'b, [u8]>)>,
     history: Vec<(u32, Which, JStr)>,
     logprobs: bool,
+    prefix_len: usize,
     opaque: u32,
     /// A top-level key this adapter reads was seen.
     known: bool,
@@ -182,13 +183,13 @@ impl<'a> Visitor<'a> for Req<'a> {
                 } else if path_is(p, &["inputs", "*", "content", "*", "type"])
                     && &value(self.buf, s)[..] != b"text"
                 {
-                    self.opaque += 1;
+                    self.opaque += u32::from(s.raw_start > self.prefix_len);
                 }
                 return;
             }
             Some(PathSeg::Key(b"images")) => {
                 if path_is(p, &["images", "*"]) {
-                    self.opaque += 1;
+                    self.opaque += u32::from(s.raw_start > self.prefix_len);
                 }
                 return;
             }
@@ -227,7 +228,7 @@ impl<'a> Visitor<'a> for Req<'a> {
             && !matches!(&value(self.buf, s)[..], b"text" | b"thinking" | b"document")
         {
             // Every part that is not read above (`image_url`, and any other type) is unscreened: count it.
-            self.opaque += 1;
+            self.opaque += u32::from(s.raw_start > self.prefix_len);
         }
     }
 
@@ -269,7 +270,7 @@ fn role_of<'r>(roles: &'r [(u32, Cow<'_, [u8]>)], i: u32) -> &'r [u8] {
     last_at_by(roles, i, || work(1)).map_or(b"user".as_slice(), |r| &r[..])
 }
 
-fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
+fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), ParseError> {
     let mut v = Req {
         buf,
         pending: Vec::new(),
@@ -280,6 +281,7 @@ fn parse_request(buf: &[u8], out: &mut Parsed) -> Result<(), ParseError> {
         v1_roles: Vec::new(),
         history: Vec::new(),
         logprobs: false,
+        prefix_len,
         opaque: 0,
         known: false,
     };
