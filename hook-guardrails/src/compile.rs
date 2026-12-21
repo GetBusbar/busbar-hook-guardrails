@@ -179,6 +179,61 @@ fn build_regex_many(
         .map_err(|e| e.to_string())
 }
 
+/// Validates that every active variant across both directions resolves to a single mode
+/// (`Mode::Enforce` for a gate, or `Mode::Monitor` for a tap), refusing mixed configs at open.
+pub fn resolved_mode(
+    defs: &[Definition],
+    settings: &Settings,
+    pack: Option<&PackDef>,
+) -> Result<Option<crate::types::Mode>, String> {
+    let mut has_enforce = false;
+    let mut has_monitor = false;
+    for def in defs {
+        for v in &def.variants {
+            if !settings::named(&settings.rules, pack, def, v) {
+                continue;
+            }
+            let allowed = kind_mask(def, v);
+            for dir in [Direction::Send, Direction::Output] {
+                if !applies(def, v, dir) {
+                    continue;
+                }
+                let resolved = settings::resolve(
+                    &settings.rules,
+                    settings.default_mode,
+                    pack,
+                    def,
+                    v,
+                    dir,
+                    allowed,
+                );
+                for (m, a) in resolved.per_kind {
+                    if a == crate::types::Action::Off {
+                        continue;
+                    }
+                    match m {
+                        crate::types::Mode::Enforce => has_enforce = true,
+                        crate::types::Mode::Monitor => has_monitor = true,
+                    }
+                }
+            }
+        }
+    }
+    if has_enforce && has_monitor {
+        return Err(
+            "settings: cannot mix monitor and enforce modes in one guardrails hook; mount a separate tap (monitor) and gate (enforce) hook"
+                .to_owned(),
+        );
+    }
+    Ok(if has_enforce {
+        Some(crate::types::Mode::Enforce)
+    } else if has_monitor {
+        Some(crate::types::Mode::Monitor)
+    } else {
+        None
+    })
+}
+
 /// Compile one (role, direction).
 pub fn compile(
     defs: &[Definition],
@@ -214,15 +269,33 @@ pub fn compile(
                 dir,
                 allowed,
             );
-            // A variant that enforces for any kind belongs to the gate, which counts its log kinds inline; a tap
-            // carries only monitor-mode and log/alert variants (GUARDRAILS §1.1, §2, O23), so no finding is
-            // counted by both.
-            let keep = match role {
-                Role::Gate => resolved.any_enforcing(),
-                Role::Tap => resolved.any_active() && !resolved.any_enforcing(),
-            };
-            if !keep {
+            // Strict 1:1 rule: monitor is tap (off-path), enforce is gate (inline). Refuse
+            // role/mode mismatches instead of silently dropping rules.
+            if !resolved.any_active() {
                 continue;
+            }
+            let has_enforce = resolved
+                .per_kind
+                .iter()
+                .any(|(m, a)| *a != crate::types::Action::Off && *m == crate::types::Mode::Enforce);
+            let has_monitor = resolved
+                .per_kind
+                .iter()
+                .any(|(m, a)| *a != crate::types::Action::Off && *m == crate::types::Mode::Monitor);
+            match role {
+                Role::Gate if has_monitor => {
+                    return Err(format!(
+                        "{}/{}: monitor mode is only valid on a tap hook (monitor == tap, enforce == gate)",
+                        def.id, v.id
+                    ));
+                }
+                Role::Tap if has_enforce => {
+                    return Err(format!(
+                        "{}/{}: enforce mode is only valid on a gate hook (monitor == tap, enforce == gate)",
+                        def.id, v.id
+                    ));
+                }
+                _ => {}
             }
             let kinds = SpanKind::ALL
                 .iter()
@@ -439,7 +512,7 @@ variants:
         assert!(compile(&[ok], &settings, None, &scope, Role::Tap, Direction::Send).is_ok());
     }
 
-    /// R7: an enforce-mode variant compiles into the gate only; a monitor-mode one into the tap only.
+    /// Strict 1:1 rule: enforce compiles only for Role::Gate; monitor compiles only for Role::Tap.
     #[test]
     fn taps_carry_only_variants_the_gate_does_not() {
         let yaml = r#"
@@ -454,7 +527,7 @@ variants:
     default_action: mask
 "#;
         let def = parse_definition("test.roles", yaml).expect("parse");
-        let kept = |mode: Mode, role: Role| -> usize {
+        let run = |mode: Mode, role: Role| {
             let mut settings = Settings::default();
             settings.rules.insert(
                 "test.roles".to_owned(),
@@ -472,13 +545,16 @@ variants:
                 role,
                 Direction::Send,
             )
-            .expect("compile")
-            .variants
-            .len()
         };
-        assert_eq!(kept(Mode::Enforce, Role::Gate), 1);
-        assert_eq!(kept(Mode::Enforce, Role::Tap), 0);
-        assert_eq!(kept(Mode::Monitor, Role::Gate), 0);
-        assert_eq!(kept(Mode::Monitor, Role::Tap), 1);
+        assert_eq!(
+            run(Mode::Enforce, Role::Gate).expect("gate").variants.len(),
+            1
+        );
+        assert!(run(Mode::Enforce, Role::Tap).is_err());
+        assert!(run(Mode::Monitor, Role::Gate).is_err());
+        assert_eq!(
+            run(Mode::Monitor, Role::Tap).expect("tap").variants.len(),
+            1
+        );
     }
 }

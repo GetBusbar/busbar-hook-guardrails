@@ -21,4 +21,4 @@ rules:
   pii.us-health/mbi: { action: mask }
   pii.email: { action: mask }
   pii.phone: { action: mask }
-  pii.ip: { mode: monitor, action: log }
+  pii.ip: { action: log }
