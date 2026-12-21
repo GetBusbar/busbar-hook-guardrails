@@ -1053,11 +1053,15 @@ fn anthropic_stream_unknown_delta_is_screened_and_stop_reason_ignored() {
 #[test]
 fn opaque_reject_and_pass_end_to_end_on_gate_and_tap() {
     let g_reject = Guardrails::open(
-        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"mode": "enforce"}, "pii.email": {"mode": "monitor", "action": "log"}}}"#,
+        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
     )
     .expect("open");
     let g_pass = Guardrails::open(
-        br#"{"opaque": "pass", "rules": {"pii.payment-card": {"mode": "enforce"}, "pii.email": {"mode": "monitor", "action": "log"}}}"#,
+        br#"{"opaque": "pass", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+    )
+    .expect("open");
+    let g_tap = Guardrails::open(
+        br#"{"opaque": "reject", "rules": {"pii.email": {"mode": "monitor", "action": "log"}}}"#,
     )
     .expect("open");
 
@@ -1086,7 +1090,7 @@ fn opaque_reject_and_pass_end_to_end_on_gate_and_tap() {
         Metric::Unscreened(Unscreened::Binary)
     ));
 
-    let v_tap = g_reject.screen(
+    let v_tap = g_tap.screen(
         &common::input(image_req, Direction::Send, Role::Tap, "openai_chat", JSON),
         &mut scratch,
     );
@@ -1128,7 +1132,7 @@ fn opaque_reject_and_pass_end_to_end_on_gate_and_tap() {
         Metric::Unscreened(Unscreened::Binary)
     ));
 
-    let v_bin_tap = g_reject.screen(
+    let v_bin_tap = g_tap.screen(
         &common::input(png_bytes, Direction::Send, Role::Tap, "binary", "image/png"),
         &mut scratch,
     );
