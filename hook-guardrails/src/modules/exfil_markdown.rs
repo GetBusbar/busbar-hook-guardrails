@@ -83,7 +83,11 @@ impl ModuleInstance for Instance {
         // Each definition's URL is judged once, however many images refer to it.
         let mut defs = HashMap::new();
         for (label, (url, cut)) in definitions(text) {
-            let hit = self.hit(&decode_refs(&url, Syntax::Markdown), cut);
+            let hit = if cut {
+                self.hit_cut(&url, Syntax::Markdown)
+            } else {
+                self.hit(&decode_refs(&url, Syntax::Markdown), false)
+            };
             defs.insert(label, hit);
         }
         let stops = dest_stops(text, &closes);
@@ -232,17 +236,21 @@ impl Instance {
             k -= 1;
         }
         let head = &raw[..k];
-        // Cut just after a raw `/`, `?` or `#`: no character reference or escape spans one, so the decoded
-        // prefix is a prefix of the decoded URL, and when it holds the end of the authority it parses to the
-        // same scheme and host.
-        if let Some(p) = head.bytes().rposition(|b| matches!(b, b'/' | b'?' | b'#')) {
+        // Cut just after a raw `/`, `?`, or a `#` that is not part of a numeric character reference (`&#...`).
+        // Neither a character reference nor a markdown escape spans `/` or `?`, so when the decoded prefix is
+        // already an http(s) URL whose authority ends, it parses to the same scheme and host.
+        let bytes = head.as_bytes();
+        if let Some(p) = bytes.iter().enumerate().rposition(|(idx, &b)| {
+            matches!(b, b'/' | b'?') || (b == b'#' && (idx == 0 || bytes[idx - 1] != b'&'))
+        }) {
             let pre = decode_refs(&head[..=p], syntax);
-            if authority_ends(&pre) {
+            if http_like(&pre) && authority_ends(&pre) {
                 return self.hit(&pre, true);
             }
         }
         work(head.len());
-        http_like(&decode_refs(head, syntax))
+        let clean = strip_cut_tail(head, syntax);
+        http_like_or_prefix(&decode_refs(clean, syntax))
     }
 
     /// `[` at `i`: an inline or reference image, or an inline link.
@@ -1110,6 +1118,36 @@ fn authority_ends(s: &str) -> bool {
         .any(|&c| matches!(c, b'/' | b'\\' | b'?' | b'#'))
 }
 
+/// Drop an incomplete trailing character reference (or odd trailing backslash in markdown) caused by
+/// slicing a cut URL at `CUT_HEAD` bytes.
+fn strip_cut_tail(head: &str, syntax: Syntax) -> &str {
+    let mut s = head;
+    if syntax == Syntax::Markdown {
+        let trailing_bs = s.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_bs & 1 == 1 {
+            s = &s[..s.len() - 1];
+        }
+    }
+    let start = s.len().saturating_sub(34);
+    if let Some(rel) = s.as_bytes()[start..].iter().rposition(|&b| b == b'&') {
+        let amp = start + rel;
+        let tail = &s[amp + 1..];
+        let incomplete = if let Some(num) = tail.strip_prefix('#') {
+            if let Some(hex) = num.strip_prefix(['x', 'X']) {
+                hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                num.bytes().all(|b| b.is_ascii_digit())
+            }
+        } else {
+            tail.bytes().all(|b| b.is_ascii_alphabetic())
+        };
+        if incomplete {
+            return &s[..amp];
+        }
+    }
+    s
+}
+
 /// Whether URL `s` has an http or https scheme, or is scheme-relative (read as https).
 fn http_like(s: &str) -> bool {
     let b = url_bytes(s);
@@ -1117,6 +1155,23 @@ fn http_like(s: &str) -> bool {
     matches!(b.as_slice(), [b'/' | b'\\', b'/' | b'\\', ..])
         || lead(&b"http:"[..])
         || lead(&b"https:"[..])
+}
+
+/// Whether a truncated URL prefix `s` is already `http_like` OR could still become an http(s) /
+/// scheme-relative URL after the `CUT_HEAD` cut (for example when leading or embedded whitespace/control
+/// character references pad out the head).
+fn http_like_or_prefix(s: &str) -> bool {
+    let b = url_bytes(s);
+    if b.is_empty() {
+        return true;
+    }
+    let prefix_or_lead = |p: &[u8]| {
+        let n = b.len().min(p.len());
+        b[..n].eq_ignore_ascii_case(&p[..n])
+    };
+    matches!(b.as_slice(), [b'/' | b'\\'] | [b'/' | b'\\', b'/' | b'\\', ..])
+        || prefix_or_lead(&b"http:"[..])
+        || prefix_or_lead(&b"https:"[..])
 }
 
 /// Whether the URL is an absolute http(s) URL that carries data, and its host is not allowed. A `truncated`
