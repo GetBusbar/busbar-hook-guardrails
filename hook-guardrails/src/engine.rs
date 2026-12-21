@@ -1294,7 +1294,22 @@ mod tests {
     fn open_compiles_every_slot() {
         let g = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
             .expect("open");
-        assert!(g.compiled.iter().all(|s| s.get().is_some()));
+        assert!(g.compiled[slot(Role::Gate, Direction::Send)]
+            .get()
+            .is_some());
+        assert!(g.compiled[slot(Role::Gate, Direction::Output)]
+            .get()
+            .is_some());
+        assert!(g.compiled[slot(Role::Tap, Direction::Send)].get().is_none());
+        let t = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#)
+            .expect("open");
+        assert!(t.compiled[slot(Role::Tap, Direction::Send)].get().is_some());
+        assert!(t.compiled[slot(Role::Tap, Direction::Output)]
+            .get()
+            .is_some());
+        assert!(t.compiled[slot(Role::Gate, Direction::Send)]
+            .get()
+            .is_none());
     }
 
     #[test]
