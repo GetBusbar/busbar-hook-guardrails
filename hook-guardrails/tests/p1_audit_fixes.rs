@@ -415,14 +415,12 @@ fn gemini_outer_array_rejects_leading_duplicate_and_trailing_commas() {
 
 #[test]
 fn tool_args_schema_budget_exhaustion_at_gate_and_monitor_reporting_at_tap() {
-    // Compilation assigns monitor-mode `unknown-tool` to the tap and enforcing `args-invalid` to the gate.
-    // On a payload carrying both an unknown tool call and a schema-validation bomb:
-    // - the gate fails closed with `BudgetExhausted` (the monitor-only variant is not compiled into the gate);
+    // Separate gate (enforce) and tap (monitor) instances (strict 1:1 rule):
+    // - the gate fails closed with `BudgetExhausted`;
     // - the tap reports the monitor-mode `unknown-tool` finding alongside `Unscreened::BudgetExhausted`.
-    let g = Guardrails::open(
+    let g_gate = Guardrails::open(
         br##"{
             "rules": {
-                "content.tool-args-schema/unknown-tool": {"mode": "monitor", "action": "block"},
                 "content.tool-args-schema/args-invalid": {"mode": "enforce", "action": "block"}
             },
             "params": {
@@ -439,9 +437,29 @@ fn tool_args_schema_budget_exhaustion_at_gate_and_monitor_reporting_at_tap() {
             }
         }"##,
     )
-    .expect("open");
+    .expect("open gate");
+    let g_tap = Guardrails::open(
+        br##"{
+            "rules": {
+                "content.tool-args-schema/unknown-tool": {"mode": "monitor", "action": "block"}
+            },
+            "params": {
+                "content.tool-args-schema": {
+                    "unknown_tools": "block",
+                    "tools": {
+                        "bomb": {
+                            "not": {
+                                "anyOf": [{"$ref": "#"}, {"$ref": "#"}]
+                            }
+                        }
+                    }
+                }
+            }
+        }"##,
+    )
+    .expect("open tap");
     let body = br#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"unlisted_tool","arguments":"{}"}},{"id":"2","type":"function","function":{"name":"bomb","arguments":"{\"x\":1}"}}]}}]}"#;
-    let v_gate = g.screen(
+    let v_gate = g_gate.screen(
         &ro(body, Direction::Output, Role::Gate, "openai_chat", JSON),
         &mut Scratch::default(),
     );
@@ -454,7 +472,7 @@ fn tool_args_schema_budget_exhaustion_at_gate_and_monitor_reporting_at_tap() {
         Metric::Unscreened(Unscreened::BudgetExhausted)
     ));
 
-    let v_tap = g.screen(
+    let v_tap = g_tap.screen(
         &ro(body, Direction::Output, Role::Tap, "openai_chat", JSON),
         &mut Scratch::default(),
     );
