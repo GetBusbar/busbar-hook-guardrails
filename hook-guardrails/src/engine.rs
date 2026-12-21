@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::adapters::{self, Cx, Parsed};
-use crate::compile::{compile, Compiled};
+use crate::compile::{compile, resolved_mode, Compiled};
 use crate::def::{Definition, PackDef};
 use crate::framing::Framing;
 use crate::modules::{CallCx, ModuleOutcome, Sha256Fn};
@@ -140,6 +140,7 @@ impl Guardrails {
                     .ok_or_else(|| format!("settings: unknown pack {id}"))?,
             ),
         };
+        let mode = resolved_mode(&cat.definitions, &settings, pack.as_ref())?;
         let scope = Scope::resolve(&settings.scope, pack.as_ref().map(|p| &p.settings));
         let g = Guardrails {
             defs: &cat.definitions,
@@ -148,8 +149,14 @@ impl Guardrails {
             scope,
             compiled: Default::default(),
         };
-        // Every slot is compiled here, so the first call on the request path never pays for it.
-        for role in [Role::Tap, Role::Gate] {
+        // Compile only the matching role at open (enforce -> gate, monitor -> tap), cutting boot
+        // memory and compile time in half while failing closed if invoked under the opposite role.
+        let roles: &[Role] = match mode {
+            Some(Mode::Enforce) => &[Role::Gate],
+            Some(Mode::Monitor) => &[Role::Tap],
+            None => &[Role::Tap, Role::Gate],
+        };
+        for &role in roles {
             for dir in [Direction::Send, Direction::Output] {
                 g.compiled_for(role, dir).map_err(Clone::clone)?;
             }
@@ -1287,7 +1294,22 @@ mod tests {
     fn open_compiles_every_slot() {
         let g = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
             .expect("open");
-        assert!(g.compiled.iter().all(|s| s.get().is_some()));
+        assert!(g.compiled[slot(Role::Gate, Direction::Send)]
+            .get()
+            .is_some());
+        assert!(g.compiled[slot(Role::Gate, Direction::Output)]
+            .get()
+            .is_some());
+        assert!(g.compiled[slot(Role::Tap, Direction::Send)].get().is_none());
+        let t = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#)
+            .expect("open");
+        assert!(t.compiled[slot(Role::Tap, Direction::Send)].get().is_some());
+        assert!(t.compiled[slot(Role::Tap, Direction::Output)]
+            .get()
+            .is_some());
+        assert!(t.compiled[slot(Role::Gate, Direction::Send)]
+            .get()
+            .is_none());
     }
 
     #[test]

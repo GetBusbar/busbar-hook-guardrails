@@ -50,7 +50,7 @@ base64 = "0.22"
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
-serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
 sha2 = "0.10"
 smallvec = "1"
 unicode-normalization = "0.1.25"

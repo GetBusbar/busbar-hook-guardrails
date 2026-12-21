@@ -396,7 +396,8 @@ impl Resolved {
     }
 
     /// Any kind enforcing a traffic-changing action.
-    pub fn any_enforcing(&self) -> bool {
+    #[cfg(test)]
+    fn any_enforcing(&self) -> bool {
         self.per_kind
             .iter()
             .any(|(m, a)| *m == Mode::Enforce && a.enforcing())

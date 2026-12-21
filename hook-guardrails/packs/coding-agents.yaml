@@ -3,7 +3,7 @@ id: coding-agents
 title: Coding agents
 summary: "Block secrets and server-side request forgery, and watch shell, path and injection risks."
 helps_with: [OWASP LLM02, OWASP LLM06]
-default_mode: monitor
+default_mode: enforce
 settings:
   split_finding: block
 does_not_cover:
@@ -12,16 +12,16 @@ does_not_cover:
   - "Long streamed tool arguments without whole mode."
   - "A blocked user turn refuses the request until the user changes it."
 rules:
-  secrets.gitleaks: { mode: enforce, action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
+  secrets.gitleaks: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
   secrets.gitleaks/freemius-secret-key: { action: log }
   secrets.gitleaks/hashicorp-tf-password: { action: log }
   secrets.gitleaks/kubernetes-secret-yaml: { action: log }
   secrets.gitleaks/nuget-config-password: { action: log }
-  secrets.db-uri: { mode: enforce, action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
-  secrets.jwt-bearer: { mode: enforce, action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
-  secrets.private-key/full: { mode: enforce, action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
-  secrets.private-key/header: { mode: enforce }
-  agent.ssrf: { mode: enforce, action: block }
+  secrets.db-uri: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
+  secrets.jwt-bearer: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
+  secrets.private-key/full: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
+  secrets.private-key/header: {}
+  agent.ssrf: { action: block }
   agent.shell: { action: log }
   agent.path: { action: log }
   injection.tool-result: { action: log }

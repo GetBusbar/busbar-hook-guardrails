@@ -224,10 +224,19 @@ fn tap_never_changes_traffic_and_counts_would_mask() {
     assert!(v.counts.iter().any(|c| c.metric == Metric::WouldMask));
 }
 
-/// R7: an enforce-mode variant belongs to the gate alone. A tap in the same scope neither counts `would_mask`
-/// for it nor counts it `detected` a second time.
+/// Strict 1:1 rule: monitor is tap, enforce is gate. Mixing monitor and enforce in one hook
+/// instance is refused at open, and calling an enforce instance at Role::Tap (or a monitor
+/// instance at Role::Gate) fails closed instead of silently dropping rules.
 #[test]
-fn tap_does_not_count_an_enforce_mode_finding() {
+fn strict_tap_monitor_and_gate_enforce_rejects_mixed_and_mismatched_roles() {
+    let mixed = Guardrails::open(
+        br#"{"rules": {"pii.payment-card": {"mode": "enforce"}, "pii.email": {"mode": "monitor", "action": "log"}}}"#,
+    );
+    assert!(
+        mixed.is_err(),
+        "mixed monitor+enforce config must be refused at open"
+    );
+
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body = br#"{"messages":[{"role":"user","content":"card 4111111111111111"}]}"#;
     let card = |v: &busbar_hook_guardrails::Verdict, m: Metric| {
@@ -257,8 +266,30 @@ fn tap_does_not_count_an_enforce_mode_finding() {
         &mut Scratch::default(),
     );
     assert_eq!(tap.decision, Decision::Abstain);
-    assert!(!card(&tap, Metric::WouldMask), "{:?}", tap.counts);
-    assert!(!card(&tap, Metric::Detected), "{:?}", tap.counts);
+    assert!(
+        tap.counts
+            .iter()
+            .any(|c| c.metric == Metric::Unscreened(Unscreened::ModuleError)),
+        "calling an enforce-only instance at Role::Tap must record Unscreened::ModuleError: {:?}",
+        tap.counts
+    );
+
+    let mon = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
+    let mismatched_gate = mon.screen(
+        &input(
+            body,
+            Direction::Send,
+            Role::Gate,
+            "openai_chat",
+            "application/json",
+        ),
+        &mut Scratch::default(),
+    );
+    assert!(
+        matches!(mismatched_gate.decision, Decision::Fail(_)),
+        "calling a monitor-only instance at Role::Gate must fail closed: {:?}",
+        mismatched_gate.decision
+    );
 }
 
 #[test]
