@@ -1698,4 +1698,27 @@ mod tests {
         assert!(f.is_empty());
         assert!(work <= 8 * t.len(), "work {work} for {} bytes", t.len());
     }
+
+    #[test]
+    fn r7_cut_destination_padding_character_references_do_not_bypass_detection() {
+        let tail = "a".repeat(MAX_URL + 100);
+        for prefix in [
+            "&#9;".repeat(70),
+            "&#1;".repeat(70),
+            "&Tab;".repeat(60),
+            "&NewLine;".repeat(35),
+            format!("{}htt", "&Tab;".repeat(51)),
+        ] {
+            let bare = format!("![x]({prefix}https://evil.example/{tail})");
+            assert_eq!(run(&[], bare.as_bytes()).len(), 1, "bare {prefix:?}");
+            let angled = format!("![x](<{prefix}https://evil.example/{tail}>)");
+            assert_eq!(run(&[], angled.as_bytes()).len(), 1, "angled {prefix:?}");
+        }
+        // Padding embedded inside the scheme itself.
+        let split_scheme = format!("![x](h{}ttps://evil.example/{tail})", "&#9;".repeat(70));
+        assert_eq!(run(&[], split_scheme.as_bytes()).len(), 1);
+        // Long relative path is still not reported.
+        let rel = format!("![x](/assets/{tail})");
+        assert!(run(&[], rel.as_bytes()).is_empty());
+    }
 }
