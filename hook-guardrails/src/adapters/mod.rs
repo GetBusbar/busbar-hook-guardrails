@@ -257,7 +257,7 @@ fn buf_end_offset(buf: &[u8], slice: &[u8]) -> usize {
 /// Append a JSON string token to a stream.
 pub fn push_json(stream: &mut Stream, buf: &[u8], s: JStr) {
     let raw = &buf[s.raw_start..s.raw_end];
-    let (text, map, consumed) = json::decode(raw);
+    let (text, map, consumed) = json::decode_str(raw, s.complete);
     stream.push(s.raw_start, consumed, Enc::Json, &text, map);
     if !s.complete {
         stream.open = true;
@@ -294,7 +294,7 @@ pub fn push_base64(stream: &mut Stream, buf: &[u8], s: JStr) -> bool {
     // still covers the whole raw string, which a rewrite replaces with plain (escape-free) base64.
     let unescaped;
     let b64: &[u8] = if s.escaped {
-        unescaped = json::decode(raw).0;
+        unescaped = json::decode_str(raw, true).0;
         &unescaped
     } else {
         raw
@@ -361,7 +361,7 @@ pub(crate) fn push_base64_single(
 pub(crate) fn value(buf: &[u8], s: JStr) -> Cow<'_, [u8]> {
     let raw = json::str_value(buf, s);
     if s.escaped {
-        json::decode(raw).0
+        json::decode_str(raw, s.complete).0
     } else {
         Cow::Borrowed(raw)
     }

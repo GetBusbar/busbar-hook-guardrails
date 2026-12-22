@@ -28,8 +28,9 @@
 //!   `agent_message`; an elicitation `url`: `url`; a sampling request's `tools[]` descriptions (the tool's and
 //!   every `description` inside its `inputSchema`/`outputSchema`): `tool_description`.
 //!
-//! Base64 blobs (`resource.blob`, `contents[].blob`) with a `text/*` `mimeType` are decoded and screened;
-//! other blobs, images and audio are opaque. MCP has no history: every span is new, none is signed.
+//! Base64 blobs (`resource.blob`, in sampling content too, and `contents[].blob`) with a `text/*` `mimeType` are
+//! decoded and screened, as the kind of the text around them; other blobs, images and audio are opaque. MCP has
+//! no history: every span is new, none is signed.
 
 use std::collections::HashSet;
 
@@ -177,6 +178,12 @@ fn sampling_piece(rest: &[PathSeg<'_>]) -> Piece {
     }) {
         return Piece::Text;
     }
+    // A resource embedded in a block or in a tool result's content.
+    match rest {
+        [.., PathSeg::Key(b"resource"), PathSeg::Key(b"blob")] => return Piece::Blob,
+        [.., PathSeg::Key(b"resource"), PathSeg::Key(b"mimeType")] => return Piece::Mime,
+        _ => {}
+    }
     match last_key(rest) {
         Some(b"text") | Some(b"description") => Piece::Text,
         Some(b"data") | Some(b"blob") => Piece::Opaque,
@@ -235,6 +242,19 @@ struct Answer<'b> {
     entry: Option<&'b [u8]>,
     /// How a sampling answer reads it.
     sampling: Piece,
+    /// The id of the object holding it.
+    owner: u32,
+    s: JStr,
+}
+
+/// A base64 blob held until its object's `mimeType` is known.
+struct Blob {
+    /// The id of the object holding it.
+    owner: u32,
+    /// What its text is.
+    kind: SpanKind,
+    /// The sampling answer it belongs to.
+    msg: Option<u32>,
     s: JStr,
 }
 
@@ -256,8 +276,8 @@ struct Msg<'b, 'o> {
     accepted: HashSet<Option<&'b [u8]>>,
     /// The entry the last `action` was recorded for (see [`same_entry`]).
     last_action: Option<Option<&'b [u8]>>,
-    /// Base64 blobs, by the id of the object holding them.
-    blobs: Vec<(u32, JStr)>,
+    /// The message's base64 blobs.
+    blobs: Vec<Blob>,
     /// Ids of the objects whose `mimeType` is `text/*`.
     text_owners: HashSet<u32>,
 }
@@ -273,7 +293,12 @@ impl<'b> Msg<'b, '_> {
             Piece::Url => self.push(s, SpanKind::Url),
             Piece::Desc => self.push(s, SpanKind::ToolDescription),
             Piece::Opaque => self.out.opaque_parts += u32::from(s.raw_start > self.prefix_len),
-            Piece::Blob => self.blobs.push((owner, s)),
+            Piece::Blob => self.blobs.push(Blob {
+                owner,
+                kind,
+                msg: None,
+                s,
+            }),
             Piece::Mime => {
                 if is_text_media(&value(self.buf, s)) {
                     self.text_owners.insert(owner);
@@ -298,12 +323,12 @@ impl<'b> Msg<'b, '_> {
         } else if path_is(rest, &["uri"]) {
             self.push(s, SpanKind::Url);
         } else if let [PathSeg::Key(b"inputResponses"), PathSeg::Key(k), tail @ ..] = rest {
-            self.answer(Some(*k), tail, s);
+            self.answer(Some(*k), tail, s, owner);
         }
     }
 
     /// A string in an answer (an elicitation or sampling result), `rest` being the path below the answer.
-    fn answer(&mut self, entry: Option<&'b [u8]>, rest: &[PathSeg<'b>], s: JStr) {
+    fn answer(&mut self, entry: Option<&'b [u8]>, rest: &[PathSeg<'b>], s: JStr, owner: u32) {
         match rest {
             [PathSeg::Key(b"action")] => {
                 // Repeated `action` keys of one entry insert (and hash the entry key) once.
@@ -316,6 +341,7 @@ impl<'b> Msg<'b, '_> {
             [PathSeg::Key(b"content"), tail @ ..] => self.answers.push(Answer {
                 entry,
                 sampling: sampling_piece(tail),
+                owner,
                 s,
             }),
             _ => {}
@@ -377,7 +403,8 @@ impl<'b> Msg<'b, '_> {
         let answers = std::mem::take(&mut self.answers);
         // An entry's strings are contiguous, so its key is hashed once per run, not once per string.
         let mut last: Option<(Option<&'b [u8]>, bool)> = None;
-        let mut sampling_msgs: Vec<(Option<&'b [u8]>, u32)> = Vec::new();
+        // The last sampling answer's message id, reused for the rest of its run.
+        let mut last_sampling: Option<(Option<&'b [u8]>, u32)> = None;
         for a in &answers {
             let cached = last.and_then(|(e, hit)| same_entry(e, a.entry).then_some(hit));
             let accepted = match cached {
@@ -393,40 +420,36 @@ impl<'b> Msg<'b, '_> {
                 // An elicitation answer: every value the user typed or chose.
                 self.push(a.s, SpanKind::User);
             } else {
-                let msg_id = if let Some(&(_, id)) = sampling_msgs
-                    .iter()
-                    .find(|&&(entry, _)| same_entry(entry, a.entry))
-                {
-                    id
-                } else {
-                    let id = self.next_msg;
-                    self.next_msg = self.next_msg.wrapping_add(1);
-                    sampling_msgs.push((a.entry, id));
-                    id
+                let msg_id = match last_sampling {
+                    Some((entry, id)) if same_entry(entry, a.entry) => id,
+                    _ => {
+                        let id = self.next_msg;
+                        self.next_msg = self.next_msg.wrapping_add(1);
+                        last_sampling = Some((a.entry, id));
+                        id
+                    }
                 };
-                let from = self.out.streams.len();
-                self.piece(a.sampling, a.s, SpanKind::User, 0);
+                let (from, held) = (self.out.streams.len(), self.blobs.len());
+                self.piece(a.sampling, a.s, SpanKind::User, a.owner);
                 tag_msg(self.out, from, Some(msg_id));
+                for blob in &mut self.blobs[held..] {
+                    blob.msg = Some(msg_id);
+                }
             }
         }
         let blobs = std::mem::take(&mut self.blobs);
-        for &(owner, s) in &blobs {
+        for blob in &blobs {
+            let s = blob.s;
             work(1);
             // Only the first window containing the opening quote counts a blob.
             // A complete text blob still needs decoding, including on replay.
-            if !s.complete || !self.text_owners.contains(&owner) {
+            if !s.complete || !self.text_owners.contains(&blob.owner) {
                 self.out.opaque_parts += u32::from(s.raw_start > self.prefix_len);
                 continue;
             }
-            push_base64_single(
-                self.out,
-                self.buf,
-                s,
-                SpanKind::ToolResult,
-                true,
-                false,
-                true,
-            );
+            let from = self.out.streams.len();
+            push_base64_single(self.out, self.buf, s, blob.kind, true, false, true);
+            tag_msg(self.out, from, blob.msg);
         }
         // Clearing a non-empty set walks its whole capacity, which never shrinks: after one big message every
         // later message of the batch would pay for it. A grown set is dropped instead.
@@ -472,7 +495,7 @@ impl<'b> Visitor<'b> for Msg<'b, '_> {
         let owner = self.stack.last().copied().unwrap_or(0);
         match p {
             [PathSeg::Key(b"params"), rest @ ..] => self.params(rest, s, owner),
-            [PathSeg::Key(b"result"), rest @ ..] if self.send => self.answer(None, rest, s),
+            [PathSeg::Key(b"result"), rest @ ..] if self.send => self.answer(None, rest, s, owner),
             [PathSeg::Key(b"result"), rest @ ..] => self.result(rest, s, owner),
             [PathSeg::Key(b"error"), PathSeg::Key(b"message")]
             | [PathSeg::Key(b"error"), PathSeg::Key(b"data"), ..]
@@ -674,5 +697,75 @@ mod tests {
         // One insert, M one-segment content scans, one lookup.
         assert_eq!(w, M as u64 + 2, "work {w}");
         assert_eq!(texts(&p), vec![(SpanKind::User, b"e0".to_vec())]);
+    }
+
+    #[test]
+    fn text_blobs_in_sampling_content_are_decoded() {
+        // The blob is "card 4111 1111 1111 1111".
+        let content = |mime: &str| {
+            format!(
+                "[{{\"type\":\"tool_result\",\"toolUseId\":\"t\",\"content\":[{{\"type\":\"resource\",\"resource\":{{\"uri\":\"u\",\"mimeType\":\"{mime}\",\"blob\":\"Y2FyZCA0MTExIDExMTEgMTExMSAxMTEx\"}}}}]}}]"
+            )
+        };
+        let answer = |mime: &str| {
+            let content = content(mime);
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"role\":\"user\",\"content\":{content}}}}}"
+            )
+        };
+        let ask = |mime: &str| {
+            let content = content(mime);
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{{\"messages\":[{{\"role\":\"user\",\"content\":{content}}}],\"maxTokens\":5}}}}"
+            )
+        };
+        let card = b"card 4111 1111 1111 1111".to_vec();
+
+        let (p, _) = measured(answer("text/plain").as_bytes(), Direction::Send);
+        assert_eq!(texts(&p), vec![(SpanKind::User, card.clone())]);
+        assert!(p.streams[0].msg.is_some());
+        assert_eq!(p.opaque_parts, 0);
+
+        let (p, _) = measured(ask("text/plain").as_bytes(), Direction::Output);
+        assert_eq!(texts(&p), vec![(SpanKind::AgentMessage, card)]);
+        assert_eq!(p.opaque_parts, 0);
+
+        for (body, direction) in [
+            (answer("image/png"), Direction::Send),
+            (ask("image/png"), Direction::Output),
+        ] {
+            let (p, _) = measured(body.as_bytes(), direction);
+            assert!(p.streams.is_empty());
+            assert_eq!(p.opaque_parts, 1);
+        }
+    }
+
+    #[test]
+    fn sampling_answer_ids_cost_linear_work() {
+        // Every string of an answer without `action` compared its entry with all the entries before it (N x N).
+        const N: usize = 2000;
+        let mut body = String::from(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"t\",\"inputResponses\":{",
+        );
+        for i in 0..N {
+            body.push_str(&format!(
+                "\"k{i}\":{{\"content\":{{\"type\":\"text\",\"text\":\"x\"}}}},"
+            ));
+        }
+        // Many strings in the last entry, after all the others.
+        body.push_str("\"last\":{\"content\":[");
+        for i in 0..N {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"text\":\"y\"}");
+        }
+        body.push_str("]}}}}");
+        let (p, w) = measured(body.as_bytes(), Direction::Send);
+        assert_eq!(p.streams.len(), 2 * N);
+        assert_eq!(p.streams[0].msg, Some(0));
+        assert_eq!(p.streams[N - 1].msg, Some(N as u32 - 1));
+        assert!(p.streams[N..].iter().all(|s| s.msg == Some(N as u32)));
+        assert!(w <= 7 * N as u64, "work {w}");
     }
 }

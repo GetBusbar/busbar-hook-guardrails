@@ -331,7 +331,7 @@ secrets.gitleaks: { action: block, action_by_kind: { tool_result: mask, tool_arg
 - Across layers, the normal chain applies. A **more specific layer's plain `action` overrides a less specific layer's `action_by_kind`**. For example, an operator's `secrets.gitleaks: {action: block}` overrides the pack's per-kind masks for that guardrail. Console warns when that happens.
 - Console shows per-kind actions in the guardrail editor.
 - **The private-key header is protected.** Keys broader than `secrets.private-key/header` itself (guardrail, category prefix, pack guardrail-level) may only **strengthen** it or set it `off`. They can never turn its output `block` into `mask` or `log`. Weakening it needs the exact key `secrets.private-key/header`, and Console warns when that is set. Otherwise a broad mask could hide the `BEGIN` line of a streamed key while the body goes out.
-- **Inside the pack layer,** the same specificity order applies (variant > glob > family > guardrail > prefix). **Settings other than mode and action** (`split_finding`, `signed_finding`, `default_region`) resolve as operator > pack > default. `default_region` is a list.
+- **Inside the pack layer,** the same specificity order applies (variant > glob > `id/@family` > `@family` > guardrail > prefix). **Settings other than mode and action** (`split_finding`, `signed_finding`, `default_region`) resolve as operator > pack > default. `default_region` is a list.
 
 **One resolution chain for both `mode` and `action`.** The first layer that sets a value wins:
 1. Operator key for the variant.
@@ -343,7 +343,7 @@ secrets.gitleaks: { action: block, action_by_kind: { tool_result: mask, tool_arg
 **Gitleaks addressing.**
 - Variants are named `secrets.gitleaks/<rule-id>`, for example `secrets.gitleaks/aws-access-token`.
 - **Families** are a **curated map** from each Gitleaks rule to one of 8 families: `cloud`, `scm`, `registry`, `ai`, `saas`, `payments`, `comms`, `other`. The map is part of the import (W0g). Families are addressed as `secrets.gitleaks/@<family>`, for example `secrets.gitleaks/@cloud`, and they are the metric label for their rules. Rule-id globs (`secrets.gitleaks/aws-*`) can also be used for addressing; they are never used as metric labels.
-- **Precedence:** exact variant, then the longest-literal-prefix glob, then `@family`, then the guardrail key, then the category prefix, then the pack layer, then the default.
+- **Precedence:** exact variant, then the longest-literal-prefix glob, then `id/@family`, then `@family`, then the guardrail key, then the category prefix, then the pack layer, then the default.
 - A single rule can be disabled with `{ action: off }`, the equivalent of Bifrost's `disabled_rules`.
 
 **Operator definitions** go under `custom:`. At most 20 are allowed.
@@ -507,11 +507,11 @@ Columns:
 
 **Window edges.** See §2. Gates hold back 8 KiB, so a split value of about 25–120 streamed characters (25–50 on Gemini, Bedrock and tool-argument deltas) is detected and blocked before release. In 1.6.0, operator `mask` and `strip` actions are refused at open, enforcing `mask`/`strip` defaults are converted to `block`, and no rewritten content is ever emitted. An enforcing match that straddles already-released bytes counts `split_unmasked` and blocks. With `split_finding: block`, the rejection identifies the split. Taps see split values whole through `PRIOR_TAIL` and count them once.
 
-**Guarantees per guardrail.** `whole` is always bounded: up to `max_content_bytes` (8 MiB at output), and only between the forced cuts caused by follow exchanges and upgrade commits.
+**Guarantees per guardrail.** `whole` is always bounded: up to `max_content_bytes` (8 MiB at output), and only between the forced cuts caused by follow exchanges and upgrade commits. Above `max_content_bytes` an enforce gate refuses the content with reason `ceiling` and releases nothing it holds.
 
 | Guardrail(s) | Monitor (tap) | Enforce gate, windowed | Enforce gate, `whole` |
 |---|---|---|---|
-| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Block only (1.6.0):** operator `mask` and `strip` actions are refused and enforcing `mask`/`strip` defaults become `block` (no content is rewritten). Values within the 8 KiB holdback (about 25–120 streamed characters; 25–50 on Gemini, Bedrock and tool-argument deltas) are stopped before release; longer split values end the stream though a prefix may already be released. Both policies count `split_unmasked` and `split_finding: block` gives a split-specific rejection. | Full blocking (no live rewriting in 1.6.0), up to `max_content_bytes` and between forced cuts |
+| pii.\*, secrets.jwt-bearer, secrets.gitleaks, secrets.db-uri, secrets.entropy, url.\*, content.keywords, content.custom-regex, leak.canary, injection.tool-result, injection.hidden-text, exfil.markdown | Counted (`would_*`) per tap window. Split values are seen through `PRIOR_TAIL`. | **Block only (1.6.0):** operator `mask` and `strip` actions are refused and enforcing `mask`/`strip` defaults become `block` (no content is rewritten). Values within the 8 KiB holdback (about 25–120 streamed characters; 25–50 on Gemini, Bedrock and tool-argument deltas) are stopped before release; longer split values end the stream though a prefix may already be released. Both policies count `split_unmasked` and `split_finding: block` gives a split-specific rejection. | Full blocking (no live rewriting in 1.6.0) between forced cuts; content over `max_content_bytes` is refused |
 | secrets.private-key | Counted | The header variant blocks at output at the `BEGIN` line (its default); part of the key may already be released. If an operator sets the header variant to `log`, a streamed full key is detected but not stopped. | Full |
 | agent.\* | Counted, for arguments within the tail coverage | Arguments within the holdback: about 25 characters for OpenAI tool deltas (escaped twice), more on other formats. Longer ones need `whole`. | Full |
 | content.script, content.code | Counted, approximate | Per window, approximate | Full |
@@ -603,7 +603,7 @@ Frames are already split at 256 samples / 56 KiB (`state.rs:503-545`), so frame 
 - With action `mask`, every text span goes to the vendor, because nothing is remembered between units.
 - So cost per turn **grows with the length of the conversation**: the whole history is sent each turn.
 - **In enforce mode, a conversation is refused once its text exceeds the call cap × the vendor's maximum per call.** Example: Azure Language, 8 calls × 5 documents × 5,120 characters ≈ 205k characters. Console previews this limit.
-- A deterministic Tier A pre-mask (for example `pii.email`, `pii.phone`) can run first, so values it has already masked don't need vendor detection again.
+- **No Tier A pre-mask in 1.6.0.** Masking values with Tier A (for example `pii.email`, `pii.phone`) before the vendor call needs live rewriting, which 1.6.0 does not have. In 1.6.0 a Tier A gate either blocks the call or passes the text to the vendor unmasked.
 - Log, alert and block actions send only new spans.
 
 **Timeouts.** Tier B gates above 2 s must declare `D_CEILING` ≥ timeout ÷ 20, or the bind check refuses them.
@@ -715,8 +715,8 @@ These are settled in implementation, each with a red-then-green test in CI. None
 **Added after the final audit:**
 - **O16.** The private-key header's default depends on direction (block at output, log at send). The W0d schema adds a per-direction `default_action`, or the header is split into two direction-scoped variants.
 - **O17. Logprobs generator.** Build the list from dialect rows with `prim = "logprobs"` **plus a code-level list**: Responses `include: ["message.output_text.logprobs"]`, handled in code (`openai_responses/mod.rs:334`, `reader.rs:832-836`, `writer.rs:804-810`). The test kit checks each dialect writer.
-- **O18. Batch output files.** When an output mask or strip is enforced, the output gate also refuses adapted content that carries logprobs fields, such as a batch JSONL output file.
-- **O19. Deferral at flushes.** Defer an end-reaching match **only when `S_RELEASE_LEN` < content length** (a holdback follows) **and the match starts at or after `S_RELEASE_LEN`**; one that starts earlier is acted on now. At forced and ceiling cuts there's nothing to defer to, so act. `S_RELEASE_LEN` is normative for this.
+- **O18. Batch output files.** When a windowed output gate enforces any action (`block`, `mask` or `strip`), the output gate also refuses adapted content that carries logprobs fields, such as a batch JSONL output file. A `whole` output gate that enforces only `block` is exempt (§2, "Duplicated-text fields").
+- **O19. Deferral at flushes.** Defer an end-reaching match **only when `S_RELEASE_LEN` < content length** (a holdback follows) **and the match starts at or after `S_RELEASE_LEN`**; one that starts earlier is acted on now. At forced cuts there's nothing to defer to, so act. The content ceiling is not a cut: an enforce gate fails closed there with reason `ceiling`. `S_RELEASE_LEN` is normative for this.
 - **O20. Tap boundary.** Taps count findings that end **at or after** the `PRIOR_TAIL` boundary. The double-count sentence in §2 is superseded.
 - **O21. Gemini signed scope, stateless.** When the thought part is outside `PRIOR_TAIL`, the text is treated as **signed** unless per-chunk metadata shows no thinking (for example `usageMetadata.thoughtsTokenCount`). Add a fixture with a long thought part.
 - **O22. Gemini JSON-array streams.** Resync on element boundaries using `PRIOR_TAIL`. Only a fragment that can't be resynced fails closed.
@@ -742,7 +742,7 @@ These are settled in implementation, each with a red-then-green test in CI. None
    - The FIPS image never loads dropped-in plugins.
    - Connectors are compiled in per customer build, use host FETCH for TLS, and use host crypto for signing.
    - AWS SigV4 has to move off `ring` first.
-   - Tier A is built into the FIPS image.
+   - Tier A will be built into the FIPS image in 1.6.x, once WF lands (§1.2, G1). It is not in the 1.6.0 FIPS image.
 5. **Packs get outcome names, not regulation names.** For example: "Payment cards", "Health identifiers", "EU national IDs", "India identifiers", "Coding agents", "Agent safety", "OWASP LLM Top 10" (the OWASP name refers to a taxonomy, not compliance). The docs map packs to regulations, each with a "does not cover" list. §8's row names are renamed to match.
 6. **Start with the W0 foundations:**
    - W0b validators and test vectors;

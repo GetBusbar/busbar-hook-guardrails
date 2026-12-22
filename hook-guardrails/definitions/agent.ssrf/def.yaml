@@ -39,7 +39,8 @@ guarantee: >
   IPv6 forms are resolved before the check, and JSON string escapes in the arguments (\u0031, \/) are
   decoded as the tool decodes them. Tabs, line feeds and carriage returns inside a URL are removed before the
   check, as such a client removes them; when one directly follows the colon or slashes after the scheme, the URL
-  must also open the text or a JSON string. Bare values are reported only when unambiguous: a dotted quad,
+  must also open the text or a JSON string. The local-use NAT64 prefix 64:ff9b:1::/48 is always treated as
+  internal, whatever IPv4 address it carries. Bare values are reported only when unambiguous: a dotted quad,
   any IPv4 with a port, a 0x-prefixed integer, localhost, a metadata hostname, or an IPv6 literal; a bare
   decimal integer or short form without a port ("2130706433", "127.1") is not, so numbers in prose are left
   alone. Names are never resolved: DNS rebinding, and any public hostname that resolves to an internal

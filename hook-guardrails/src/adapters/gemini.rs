@@ -4,25 +4,28 @@
 //! Gemini generateContent / streamGenerateContent (JSON and SSE; also JSON-array streams). Vertex AI uses the
 //! same bodies.
 //!
-//! Request: `contents[].parts[]` (role `user` / `model`; "new" is after the last `model` content),
-//! `systemInstruction` (history, GUARDRAILS §11a O12), `tools[].functionDeclarations[].description` and every
-//! `description` inside its `parameters` / `parametersJsonSchema` (`tool_description`), and
-//! `generationConfig.responseLogprobs` / `logprobs` (wants logprobs). Response: `candidates[].content.parts[]`
-//! and grounding snippets. Streams: `alt=sse` events and the JSON-array stream (`[{...},{...}`), each element a
-//! `GenerateContentResponse`; text is joined per candidate index and stays open until `finishReason`.
+//! Request: `contents[].parts[]` (role `user` / `model`; "new" is after the last answered turn: `model` contents
+//! that end the request are a prefill, and leave the user turn before them new), `systemInstruction` (history,
+//! GUARDRAILS §11a O12), `tools[].functionDeclarations[].description` and every `description` inside its
+//! `parameters` / `parametersJsonSchema` (`tool_description`), and `generationConfig.responseLogprobs`
+//! / `logprobs` (wants logprobs). Response: `candidates[].content.parts[]` and grounding snippets. Streams:
+//! `alt=sse` events and the JSON-array stream (`[{...},{...}`), each element a `GenerateContentResponse`; text
+//! is joined per candidate index and stays open until `finishReason`. A candidate cut off by the end of the window before its `index`, in a stream of several, is its own stream until the next
+//! window shows the index.
 //! embedContent `content.parts[]` / batchEmbedContents `requests[].content.parts[]` and their `title` are new
 //! `user` text. A complete body, stream event or array element with none of the top-level keys read here fails
 //! (it would otherwise pass with nothing screened).
 //!
 //! Part fields: `text` (by role; `thought: true` → `reasoning`), `functionCall.args` strings → `tool_call`,
 //! streamed arguments (Vertex AI `streamFunctionCallArguments`: `functionCall.partialArgs[].stringValue`) →
-//! `tool_call`, joined per candidate and `jsonPath` across a stream's chunks,
+//! `tool_call`, joined per candidate and `jsonPath` across the chunks of one call (up to a `functionCall` without
+//! `willContinue: true`, the next call's `name` or the `finishReason`),
 //! `functionResponse.response` strings → `tool_result`, server-side `toolCall.args` strings → `tool_call` and
 //! `toolResponse.response` strings → `tool_result`, `executableCode.code` → `tool_call`,
 //! `codeExecutionResult.output` → `tool_result`, base64 `inlineData` with a `text/*` `mimeType` (any
 //! case) → decoded; other `inlineData` and `fileData` → opaque. Keys are matched in camelCase or snake_case
-//! (the REST API takes both). `contents` and `parts` may each be a single object instead of an array (the API
-//! takes one where the schema repeats a field).
+//! (the REST API takes both). `contents`, `requests` and `parts` may each be a single object instead of an array
+//! (the API takes one where the schema repeats a field).
 //!
 //! `thought` and `thoughtSignature` are honoured on model-role contents and candidates only: on a caller's
 //! user, function or system part they are ignored, so the part is screened as that turn's text.
@@ -31,18 +34,19 @@
 //! `functionCall` part this covers its arguments); and, conservatively, all model text of a turn (content or
 //! candidate) that has a thought part or a signature on a non-call part, because in streams the signature can
 //! arrive on a later, empty part. In a continued stream window (`Cx::continued`: the unit's start is not in the
-//! buffer) the thought part may lie before `PRIOR_TAIL`, so text is signed unless `usageMetadata` in the window
-//! shows no thinking (`thoughtsTokenCount` absent or 0). The same evidence settles a stream part cut off by the end
-//! of the window: its `thought` / `thoughtSignature` may follow the text it qualifies, so unless the window
+//! buffer) the thought part may lie before `PRIOR_TAIL`, so text is signed unless a whole `usageMetadata` in
+//! the window shows no thinking (`thoughtsTokenCount` absent or 0). The same evidence settles a stream part cut off
+//! by the end of the window: its `thought` / `thoughtSignature` may follow the text it qualifies, so unless the window
 //! shows no thinking, it signs its candidate's model text and its own tool calls.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    ensure_sse_events, index_num, is_text_media, last_at, last_role, mark_meta, push_base64_single,
-    push_json, push_single, role_of, sse_events, tag_msg, value, walk_one, walk_sse_event_raw,
-    Adapter, Cx, ParseError, Parsed,
+    anthropic::{last_answered, note_roleless},
+    ensure_sse_events, index_num, is_text_media, last_at, mark_meta, push_base64_single, push_json,
+    push_single, role_of, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx,
+    ParseError, Parsed,
 };
 use crate::json::{self, index_at, skip_ws, End, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -204,6 +208,12 @@ struct Part {
     thought: bool,
     sig: bool,
     call: bool,
+    /// Has a `functionCall`.
+    fn_call: bool,
+    /// Its `functionCall` has a `name`: in a stream, a new call starts here.
+    named: bool,
+    /// Its `functionCall` says `willContinue: true`: more of the call's arguments follow in later parts.
+    continues: bool,
     file_start: Option<usize>,
     /// Cut off by the end of the buffer: `thought` / `thoughtSignature` may still follow.
     cut: bool,
@@ -221,6 +231,9 @@ impl Part {
             thought: false,
             sig: false,
             call: false,
+            fn_call: false,
+            named: false,
+            continues: false,
             file_start: None,
             cut: false,
             nested_opaque: 0,
@@ -267,6 +280,10 @@ const CHUNK_KEYS: &[&str] = &[
     "error",
 ];
 
+/// Top-level keys a chunk may carry beside those, with nothing to screen in them. They show no more than that an
+/// object can be a chunk.
+const CHUNK_META_KEYS: &[&str] = &["modelVersion", "modelStatus", "responseId", "createTime"];
+
 struct Walk<'b> {
     buf: &'b [u8],
     mode: Mode,
@@ -287,13 +304,18 @@ struct Walk<'b> {
     /// A candidate `index` that is not a whole `u32` (or `null`): keyed by its array position it could join
     /// another candidate's stream, so a stream event with one fails instead.
     bad_index: bool,
+    /// The array position of the candidate being read. After the walk, the one cut off by the end of the buffer.
+    open_cand: Option<u32>,
     finished: Vec<u32>,
     extra: Vec<JStr>,
+    /// A whole `usageMetadata` was seen (cut off, its `thoughtsTokenCount` may still follow).
     usage_seen: bool,
     thoughts: bool,
     has_logprobs: bool,
     /// A top-level key this adapter reads was seen.
     known: bool,
+    /// A top-level key that no chunk carries was seen.
+    foreign: bool,
 }
 
 impl<'b> Walk<'b> {
@@ -311,28 +333,31 @@ impl<'b> Walk<'b> {
             logprobs: false,
             cand_index: Vec::new(),
             bad_index: false,
+            open_cand: None,
             finished: Vec::new(),
             extra: Vec::new(),
             usage_seen: false,
             thoughts: false,
             has_logprobs: false,
             known: false,
+            foreign: false,
         }
     }
 
-    /// Note a top-level key this adapter reads (camelCase or snake_case).
+    /// Note a top-level key: one this adapter reads (camelCase or snake_case), or one no chunk carries.
     fn note_top(&mut self, p: &[PathSeg<'_>]) {
         if let [PathSeg::Key(k)] = p {
-            let keys = match self.mode {
-                Mode::Request => REQ_KEYS,
-                Mode::Chunk => CHUNK_KEYS,
-            };
-            self.known |= keys.iter().any(|c| key_eq(k, c.as_bytes()));
+            let is_in = |keys: &[&str]| keys.iter().any(|c| key_eq(k, c.as_bytes()));
+            match self.mode {
+                Mode::Request => self.known |= is_in(REQ_KEYS),
+                Mode::Chunk if is_in(CHUNK_KEYS) => self.known = true,
+                Mode::Chunk => self.foreign |= !is_in(CHUNK_META_KEYS),
+            }
         }
     }
 
-    /// The part a path is inside, and the depth of the part object. `contents` and `parts` may each be a single
-    /// object instead of an array (the REST API takes one where the schema repeats a field).
+    /// The part a path is inside, and the depth of the part object. `contents`, `requests` and `parts` may each be
+    /// a single object instead of an array (the REST API takes one where the schema repeats a field).
     fn part_at(&self, p: &[PathSeg<'_>]) -> Option<(Owner, usize)> {
         match self.mode {
             Mode::Request => {
@@ -346,8 +371,15 @@ impl<'b> Walk<'b> {
                     Some((Owner::System, part_depth(p, 1)?))
                 } else if p.first().is_some_and(|s| seg_is(s, "content")) {
                     Some((Owner::Embed, part_depth(p, 1)?))
-                } else if starts(p, &["requests", "*", "content"]) {
-                    Some((Owner::Embed, part_depth(p, 3)?))
+                } else if p.first().is_some_and(|s| seg_is(s, "requests")) {
+                    let content = match p.get(1) {
+                        Some(PathSeg::Index(_)) => 2,
+                        _ => 1,
+                    };
+                    if !p.get(content).is_some_and(|s| seg_is(s, "content")) {
+                        return None;
+                    }
+                    Some((Owner::Embed, part_depth(p, content + 1)?))
                 } else {
                     None
                 }
@@ -397,15 +429,18 @@ impl<'a> Visitor<'a> for Walk<'a> {
             }
             let Some(cur) = self.cur.as_mut() else { return };
             let rest = &p[d..];
-            if at(rest, &["functionCall"]) || at(rest, &["toolCall"]) {
+            if at(rest, &["functionCall"]) {
+                cur.call = true;
+                cur.fn_call = true;
+            } else if at(rest, &["toolCall"]) {
                 cur.call = true;
             } else if at(rest, &["fileData"]) {
                 cur.file_start.get_or_insert(offset);
             }
             return;
         }
-        if self.mode == Mode::Chunk && at(p, &["usageMetadata"]) {
-            self.usage_seen = true;
+        if self.mode == Mode::Chunk && at(p, &["candidates", "*"]) {
+            self.open_cand = index_at(p, 1);
         }
         if self.mode == Mode::Chunk
             && (at(
@@ -436,6 +471,26 @@ impl<'a> Visitor<'a> for Walk<'a> {
                     self.parts.push(part);
                 }
             }
+            return;
+        }
+        match self.mode {
+            Mode::Request => {
+                if at(p, &["contents"]) {
+                    // `contents` as a single object: content 0.
+                    note_roleless(&mut self.roles, 0);
+                } else if at(p, &["contents", "*"]) {
+                    if let Some(i) = index_at(p, 1) {
+                        note_roleless(&mut self.roles, i);
+                    }
+                }
+            }
+            Mode::Chunk => {
+                if at(p, &["usageMetadata"]) {
+                    self.usage_seen = true;
+                } else if at(p, &["candidates", "*"]) {
+                    self.open_cand = None;
+                }
+            }
         }
     }
 
@@ -457,6 +512,8 @@ impl<'a> Visitor<'a> for Walk<'a> {
                 cur.texts.push((Field::Text, s));
             } else if at(rest, &["thoughtSignature"]) {
                 cur.sig = true;
+            } else if at(rest, &["functionCall", "name"]) {
+                cur.named = s.raw_end > s.raw_start;
             } else if let Some((n, k)) = partial_arg(rest) {
                 // Streamed arguments: each fragment's string value, joined per `jsonPath` in a stream.
                 if key_eq(k, b"stringValue") {
@@ -506,7 +563,10 @@ impl<'a> Visitor<'a> for Walk<'a> {
                     self.roles.push((0, value(self.buf, s)));
                 } else if at(p, &["systemInstruction"]) || at(p, &["systemInstruction", "text"]) {
                     self.system_plain.push(s);
-                } else if at(p, &["title"]) || at(p, &["requests", "*", "title"]) {
+                } else if at(p, &["title"])
+                    || at(p, &["requests", "title"])
+                    || at(p, &["requests", "*", "title"])
+                {
                     // An embedding request's document title is embedded with its content.
                     self.user_plain.push(s);
                 } else if let Some(tail) = tool_decl_tail(p) {
@@ -557,9 +617,12 @@ impl<'a> Visitor<'a> for Walk<'a> {
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         self.note_top(p);
         if let Some((_, d)) = self.part_at(p) {
-            if p.len() > d && at(&p[d..], &["thought"]) && raw == b"true" {
-                if let Some(cur) = self.cur.as_mut() {
-                    cur.thought = true;
+            if let Some(cur) = self.cur.as_mut().filter(|_| p.len() > d) {
+                let rest = &p[d..];
+                if at(rest, &["thought"]) {
+                    cur.thought |= raw == b"true";
+                } else if at(rest, &["functionCall", "willContinue"]) {
+                    cur.continues = raw == b"true";
                 }
             }
             return;
@@ -697,7 +760,7 @@ fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), 
         }
     }
     let is_model = |m: u32| matches!(role_of(&w.roles, m), b"model" | b"assistant");
-    let last_model = last_role(&w.roles, |r| matches!(r, b"model" | b"assistant"));
+    let last_model = last_answered(&w.roles, |r| matches!(r, b"model" | b"assistant"));
     let mut signed_msgs: Vec<u32> = w
         .parts
         .iter()
@@ -796,29 +859,96 @@ fn parse_response(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(),
 // ---------------------------------------------------------------------------------------------------------
 // Streams: SSE events or JSON-array elements, each a GenerateContentResponse.
 
-/// State across the chunks of one stream buffer.
+/// Set in the key of a candidate whose index is unknown (see [`Cand`]), beside its array position: no `u32` index
+/// has it.
+const UNDECIDED: u64 = 1 << 32;
+
+/// The candidate at one array position of a chunk.
+#[derive(Clone, Copy)]
+struct Cand {
+    pos: u32,
+    /// What its text is joined by: its index, or a key of its own while undecided.
+    key: u64,
+    /// The buffer ends before its `index` in a stream of several candidates, so its position may name another one.
+    undecided: bool,
+    /// It was undecided in the previous window.
+    replayed: bool,
+}
+
+impl Cand {
+    /// Mark the stream that string `s` of this candidate was just joined to. A tap's findings in an undecided
+    /// candidate wait for its index, and count in the window that shows it.
+    fn mark(self, st: &mut Stream, s: JStr, prefix_len: usize) {
+        st.open = true;
+        if self.undecided {
+            st.pending_start = Some(0);
+        }
+        if self.replayed && s.raw_start < prefix_len && st.replay_join.is_none() {
+            st.replay_join = st.segs.last().map(|seg| seg.dec_start as usize);
+        }
+    }
+}
+
+/// State across the chunks of one stream buffer. Candidates are named by [`Cand::key`].
 #[derive(Default)]
 struct Joined {
-    /// `(candidate index, is thought, stream index)`.
-    streams: Vec<(u32, bool, usize)>,
-    /// `(candidate index, is thought)` → stream index.
-    by_cand: HashMap<(u32, bool), usize>,
+    /// Every candidate with a part so far.
+    cands: HashSet<u64>,
+    /// `(candidate, is thought, stream index)`.
+    streams: Vec<(u64, bool, usize)>,
+    /// `(candidate, is thought)` → stream index.
+    by_cand: HashMap<(u64, bool), usize>,
     /// Candidates whose model text is signed by a part seen in this buffer.
-    signed: HashSet<u32>,
+    signed: HashSet<u64>,
     /// Candidates with a part cut off by the end of the buffer (its qualifiers may follow its text).
-    cut: HashSet<u32>,
+    cut: HashSet<u64>,
     /// Non-text streams of cut-off parts (tool calls, results, decoded data), signed with the cut candidates.
     cut_spans: Vec<usize>,
-    /// `candidate index -> (jsonPath -> stream index)` of streamed function-call arguments.
-    args: BTreeMap<u32, BTreeMap<Box<[u8]>, usize>>,
-    /// Argument streams opened or reopened since the last `finishReason` close, per candidate.
-    open_args: HashMap<u32, Vec<usize>>,
+    /// `candidate -> (jsonPath -> stream index)` of the current function call's streamed arguments.
+    args: BTreeMap<u64, BTreeMap<Box<[u8]>, usize>>,
+    /// Argument streams opened since the last function call ended, per candidate.
+    open_args: HashMap<u64, Vec<usize>>,
     usage_seen: bool,
     thoughts: bool,
 }
 
 impl Joined {
-    fn get(&mut self, out: &mut Parsed, cand: u32, thought: bool) -> usize {
+    /// Whether chunk `w` is cut off before the `index` of the candidate at `pos`, and another candidate than the
+    /// one `pos` names was seen. (A single candidate may omit its index.)
+    fn undecided(&self, w: &Walk<'_>, pos: u32) -> bool {
+        w.open_cand == Some(pos)
+            && last_at(&w.cand_index, pos).is_none()
+            && self.cands.len() > usize::from(self.cands.contains(&u64::from(pos)))
+    }
+
+    /// The candidate at `pos` of chunk `w`; `before` is what the previous window read of the chunk.
+    fn cand(&self, w: &Walk<'_>, before: Option<&Walk<'_>>, pos: u32) -> Cand {
+        let undecided = self.undecided(w, pos);
+        Cand {
+            pos,
+            key: if undecided {
+                UNDECIDED | u64::from(pos)
+            } else {
+                u64::from(w.cand_of(pos))
+            },
+            undecided,
+            replayed: before.is_some_and(|b| self.undecided(b, pos)),
+        }
+    }
+
+    /// End `cand`'s streamed function call at wire offset `at`: a later argument at the same `jsonPath` is
+    /// another call's.
+    fn end_call(&mut self, out: &mut Parsed, cand: u64, at: usize) {
+        self.args.remove(&cand);
+        if let Some(open) = self.open_args.get_mut(&cand) {
+            for i in open.drain(..) {
+                work(1);
+                out.streams[i].close_at(at);
+            }
+        }
+    }
+
+    fn get(&mut self, out: &mut Parsed, cand: u64, thought: bool) -> usize {
         if let Some(&i) = self.by_cand.get(&(cand, thought)) {
             return i;
         }
@@ -834,14 +964,42 @@ impl Joined {
         i
     }
 
-    /// Fold one walked chunk into the output. `at` is the chunk's starting wire offset in `buf`.
-    fn chunk(&mut self, out: &mut Parsed, buf: &[u8], w: &Walk<'_>, at: usize) {
+    /// Fold one walked chunk into the output. `at` is the chunk's starting wire offset in `buf`, and `before` what
+    /// the previous window read of it (see [`read_before`]).
+    fn chunk(
+        &mut self,
+        out: &mut Parsed,
+        buf: &[u8],
+        w: &Walk<'_>,
+        at: usize,
+        before: Option<&Walk<'_>>,
+    ) {
         out.has_logprobs |= w.has_logprobs;
-        for part in &w.parts {
+        // Where a call ended, for taps: in this window unless the previous one saw it end too.
+        let ended_at = |seen_before: bool| {
+            if before.is_some() && !seen_before {
+                w.prefix_len
+            } else {
+                at
+            }
+        };
+        let mut run: Option<Cand> = None;
+        for (n, part) in w.parts.iter().enumerate() {
             let Owner::Cand(pos) = part.owner else {
                 continue;
             };
-            let cand = w.cand_of(pos);
+            // Resolved once per candidate: its own parts don't make it another one.
+            let c = match run {
+                Some(c) if c.pos == pos => c,
+                _ => self.cand(w, before, pos),
+            };
+            run = Some(c);
+            let cand = c.key;
+            self.cands.insert(cand);
+            let part_before = before.and_then(|b| b.parts.get(n));
+            if part.named {
+                self.end_call(out, cand, ended_at(part_before.is_some_and(|p| p.named)));
+            }
             if part.signs_text() {
                 self.signed.insert(cand);
             }
@@ -885,7 +1043,7 @@ impl Joined {
                     st.signed |= signed;
                     let was_open = st.open;
                     push_json(st, buf, s);
-                    st.open = true;
+                    c.mark(st, s, w.prefix_len);
                     if !was_open {
                         self.open_args.entry(cand).or_default().push(i);
                     }
@@ -903,7 +1061,7 @@ impl Joined {
                         out.malformed_text = true;
                     }
                     st.signed |= part.sig;
-                    st.open = true;
+                    c.mark(st, s, w.prefix_len);
                     continue;
                 }
                 if f != Field::Text {
@@ -920,9 +1078,13 @@ impl Joined {
                 let i = self.get(out, cand, part.thought);
                 let st = &mut out.streams[i];
                 push_json(st, buf, s);
-                st.open = true;
+                c.mark(st, s, w.prefix_len);
             }
             count_opaque(out, part, w.prefix_len);
+            // A cut-off part's `willContinue` may still follow.
+            if part.fn_call && !part.continues && !part.cut {
+                self.end_call(out, cand, ended_at(part_before.is_some_and(|p| !p.cut)));
+            }
         }
         // Grounding text is metadata about the reply, not the reply.
         let from = out.streams.len();
@@ -931,18 +1093,13 @@ impl Joined {
         }
         mark_meta(out, from);
         for &pos in &w.finished {
-            let cand = w.cand_of(pos);
+            let cand = self.cand(w, None, pos).key;
             for thought in [false, true] {
                 if let Some(&i) = self.by_cand.get(&(cand, thought)) {
                     out.streams[i].close_at(at);
                 }
             }
-            if let Some(open) = self.open_args.get_mut(&cand) {
-                for i in open.drain(..) {
-                    work(1);
-                    out.streams[i].close_at(at);
-                }
-            }
+            self.end_call(out, cand, at);
         }
         self.usage_seen |= w.usage_seen;
         self.thoughts |= w.thoughts;
@@ -957,7 +1114,7 @@ impl Joined {
         // though `prefix_len` is non-zero.
         let unseen_thinking = cx.continued && maybe_thinking;
         // A part cut off before its `thought` / `thoughtSignature` may be signed.
-        let cut_signed = |c: u32| maybe_thinking && self.cut.contains(&c);
+        let cut_signed = |c: u64| maybe_thinking && self.cut.contains(&c);
         for &(c, thought, i) in &self.streams {
             if !thought && (unseen_thinking || self.signed.contains(&c) || cut_signed(c)) {
                 out.streams[i].signed = true;
@@ -969,6 +1126,18 @@ impl Joined {
             }
         }
     }
+}
+
+/// What the previous window read of the chunk `buf[start..end]`, when that window ended inside it, at `prefix_len`.
+/// At most one chunk straddles the boundary, so one chunk is walked again.
+fn read_before(buf: &[u8], start: usize, end: usize, prefix_len: usize) -> Option<Walk<'_>> {
+    if start >= prefix_len || prefix_len >= end {
+        return None;
+    }
+    let mut w = Walk::new(buf, Mode::Chunk, prefix_len);
+    json::walk(&buf[..prefix_len], start, &mut w).ok()?;
+    w.finish();
+    Some(w)
 }
 
 fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
@@ -992,7 +1161,8 @@ fn parse_sse(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
             return Err(ParseError::Malformed("gemini stream event"));
         }
         w.finish();
-        j.chunk(out, buf, &w, ev.data_start);
+        let before = read_before(buf, ev.data_start, ev.data_end, cx.prefix_len);
+        j.chunk(out, buf, &w, ev.data_start, before.as_ref());
     }
     ensure_sse_events(
         buf,
@@ -1139,14 +1309,20 @@ fn parse_elements(
             }
             Ok(End::Complete(end)) => {
                 w.finish();
-                j.chunk(out, buf, &w, i);
+                let before = read_before(buf, i, end, prefix_len);
+                j.chunk(out, buf, &w, i, before.as_ref());
                 saw_element = true;
                 i = end;
+            }
+            // Cut off with a key no chunk carries, and none that one does: a false resync point too.
+            Ok(End::Truncated) if resynced && i < prefix_len && !w.known && w.foreign => {
+                return Err(i);
             }
             Ok(End::Truncated) => {
                 out.truncated = true;
                 w.finish();
-                j.chunk(out, buf, &w, i);
+                let before = read_before(buf, i, buf.len(), prefix_len);
+                j.chunk(out, buf, &w, i, before.as_ref());
                 break;
             }
             Err(_) => {
@@ -1691,5 +1867,164 @@ mod tests {
             .expect("parse");
         assert_eq!(out.opaque_parts, 0);
         assert_eq!(find(&texts(&out), "hello").0, SpanKind::Assistant);
+    }
+
+    #[test]
+    fn model_prefill_keeps_the_live_user_turn_new() {
+        let body = br#"{"contents":[{"role":"user","parts":[{"text":"old"}]},{"role":"model","parts":[{"text":"a"}]},{"role":"user","parts":[{"text":"PAYLOAD"}]},{"role":"model","parts":[{"text":"Sure,"}]}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(!find(&t, "old").1);
+        assert!(!find(&t, "a").1);
+        assert!(find(&t, "PAYLOAD").1);
+        assert!(find(&t, "Sure,").1);
+
+        // A last content without a `role` is the caller's, so the model turn before it is an answer.
+        let body = br#"{"contents":[{"role":"user","parts":[{"text":"old"}]},{"role":"model","parts":[{"text":"a"}]},{"parts":[{"text":"PAYLOAD"}]}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(!find(&t, "old").1);
+        assert!(find(&t, "PAYLOAD").1);
+    }
+
+    #[test]
+    fn single_object_embed_requests_are_screened() {
+        let body = br#"{"requests":{"content":{"parts":[{"text":"card 4111 1111 1111 1111"}]}}}"#;
+        let d = super::super::anthropic::test_gate(
+            r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+            "gemini",
+            Direction::Send,
+            "application/json",
+            body,
+        );
+        assert!(
+            matches!(d, crate::Decision::Reject(crate::RejectReason::Blocked(_))),
+            "{d:?}"
+        );
+
+        let body = br#"{"requests":{"title":"t words","content":{"parts":{"text":"x"}}}}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert_eq!(find(&t, "t words").0, SpanKind::User);
+        assert_eq!(find(&t, "x").0, SpanKind::User);
+    }
+
+    /// Parse a non-final window whose first `prefix_len` bytes are released.
+    fn window(buf: &str, ct: &str, prefix_len: usize) -> Result<Parsed, ParseError> {
+        let c = Cx {
+            is_final: false,
+            ..cx(Direction::Output, ct, prefix_len)
+        };
+        let mut out = Parsed::default();
+        ADAPTER.parse(buf.as_bytes(), &c, &mut out).map(|()| out)
+    }
+
+    #[test]
+    fn cut_candidate_without_its_index_joins_no_other_candidate() {
+        let head = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"zero\"}]},\"index\":0}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"4111 1111 \"}]},\"index\":1}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"1111",
+        );
+        let out = window(head, "text/event-stream", 0).expect("parse");
+        assert_eq!(out.streams.len(), 3);
+        assert_eq!(out.streams[0].text, b"zero");
+        assert_eq!(out.streams[1].text, b"4111 1111 ");
+        assert_eq!(out.streams[2].text, b"1111");
+        assert!(out.streams[2].open);
+        assert_eq!(out.streams[2].pending_start, Some(0));
+
+        // The next window reads the index: the text joins its candidate, and the deferred findings count there.
+        let whole = format!("{head}\"}}]}},\"index\":1}}]}}\n\n");
+        let out = window(&whole, "text/event-stream", head.len()).expect("parse");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[1].text, b"4111 1111 1111");
+        assert_eq!(out.streams[1].pending_start, None);
+        assert_eq!(out.streams[1].replay_join, Some(10));
+
+        // A single candidate may omit its index.
+        let one = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two",
+        );
+        let out = window(one, "text/event-stream", 0).expect("parse");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"one two");
+        assert_eq!(out.streams[0].pending_start, None);
+    }
+
+    #[test]
+    fn cut_off_usage_does_not_rule_out_thinking() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"later text\"}]}}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2,",
+        );
+        let out = window(body, "text/event-stream", 1).expect("parse");
+        assert!(out.streams[0].signed);
+    }
+
+    /// One SSE event carrying a `functionCall` with these members.
+    fn call_event(members: &str) -> String {
+        format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{{members}}}}}]}}}}]}}\n\n"
+        )
+    }
+
+    #[test]
+    fn successive_streamed_calls_keep_their_arguments_apart() {
+        const CARD: &str = "4111111111111111";
+        let open = call_event("\"name\":\"a\",\"willContinue\":true");
+        let arg = call_event(&format!(
+            "\"partialArgs\":[{{\"jsonPath\":\"$.card\",\"stringValue\":\"{CARD}\"}}],\"willContinue\":true"
+        ));
+        let end = call_event("");
+        // The second call is told apart by the end of the first, or by its own name alone.
+        for between in [end.as_str(), ""] {
+            let body = format!("{open}{arg}{between}{open}{arg}{end}");
+            let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+            let t = texts(&out);
+            assert_eq!(t.len(), 2, "{t:?}");
+            for row in &t {
+                assert_eq!(row.0, SpanKind::ToolCall);
+                assert_eq!(row.4, CARD);
+                assert!(!row.3);
+            }
+        }
+
+        // A `finishReason` ends the call too.
+        let finish = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+        let body = format!("{arg}{finish}{arg}");
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+
+        // A cut-off part may still say that its call continues.
+        let cut = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"partialArgs\":[{\"jsonPath\":\"$.card\",\"stringValue\":\"22";
+        let body = format!("{open}{arg}{cut}");
+        let out = window(&body, "text/event-stream", 0).expect("parse");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, format!("{CARD}22").as_bytes());
+        assert!(out.streams[0].open);
+    }
+
+    #[test]
+    fn cut_off_foreign_element_after_a_false_resync_fails() {
+        // The resync landed on the `},{` of a part list, and the part runs past the window.
+        let prefix = ",{\"text\":\"ca";
+        let body = format!("{prefix}rd 4111 1111 1111 1111 and more");
+        assert!(window(&body, "application/json", prefix.len()).is_err());
+
+        // A later separator in the prefix is tried first.
+        let prefix = ",{\"x\":[{\"a\":1},{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"";
+        let body = format!("{prefix}card 4111 1111 1111 1111 and");
+        let out = window(&body, "application/json", prefix.len()).expect("parse");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"card 4111 1111 1111 1111 and");
+
+        // A real element cut off after its metadata still parses.
+        for body in [
+            ",{\"responseId\":\"r\",",
+            ",{\"modelVersion\":\"m\",\"createTime\":\"t\",",
+        ] {
+            let out = window(body, "application/json", 5).expect("parse");
+            assert!(out.truncated);
+            assert!(out.streams.is_empty());
+        }
     }
 }

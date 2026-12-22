@@ -138,7 +138,10 @@ impl RawRanges {
         }
     }
 
-    fn overlaps(&self, var: u32, start: usize, end: usize) -> bool {
+    /// Whether the raw findings of `var` already cover `start..end`, so reporting it again adds nothing. One that
+    /// reaches past them is kept: the engine merges overlapping findings into one group. An empty range is
+    /// covered by one at the same position, or by a range around it.
+    fn covers(&self, var: u32, start: usize, end: usize) -> bool {
         if start == end {
             if self.zero_len.binary_search(&(var, start)).is_ok() {
                 return true;
@@ -151,22 +154,14 @@ impl RawRanges {
                 .get(p)
                 .is_some_and(|&(v, es, ee)| v == var && start < ee && es < end);
         }
-        let zp = self
-            .zero_len
-            .partition_point(|&(v, pos)| (v, pos) <= (var, start));
-        if self
-            .zero_len
-            .get(zp)
-            .is_some_and(|&(v, pos)| v == var && pos < end)
-        {
-            return true;
-        }
+        // The ranges of one variant are disjoint and ascending: only the first ending at or after `end` can
+        // cover it.
         let p = self
             .non_empty
-            .partition_point(|&(v, _, ee)| v < var || (v == var && ee <= start));
+            .partition_point(|&(v, _, ee)| v < var || (v == var && ee < end));
         self.non_empty
             .get(p)
-            .is_some_and(|&(v, es, ee)| v == var && start < ee && es < end)
+            .is_some_and(|&(v, es, _)| v == var && es <= start)
     }
 }
 
@@ -271,7 +266,7 @@ fn scan_regex_text(
                         }
                         None => (sec.start, sec.end, false),
                     };
-                    if unesc.is_some_and(|(_, r)| r.overlaps(vi as u32, start, end)) {
+                    if unesc.is_some_and(|(_, r)| r.covers(vi as u32, start, end)) {
                         at = next_at(text, m.start, m.end);
                         continue;
                     }
@@ -533,7 +528,7 @@ pub(crate) fn scan_stream_with_whole_and_modules<'a>(
                     if end > st.text.len() || start > end {
                         continue;
                     }
-                    if mod_raw_ranges.overlaps(vi, start, end) {
+                    if mod_raw_ranges.covers(vi, start, end) {
                         continue;
                     }
                     out.push(Finding {
@@ -820,6 +815,105 @@ mod tests {
             out.len(),
             1,
             "expected single deduplicated finding: {out:?}"
+        );
+    }
+
+    #[test]
+    fn raw_ranges_cover_only_what_they_contain() {
+        let st = Stream::new(SpanKind::ToolCall, true, false);
+        let raw = |var, start, end| Finding {
+            var,
+            stream: 0,
+            start,
+            end,
+            confidence: 0.9,
+            decoded: true,
+        };
+        let r = RawRanges::from_findings(
+            &[raw(0, 10, 20), raw(0, 40, 50), raw(0, 45, 60), raw(1, 5, 5)],
+            &st,
+        );
+        for (start, end) in [(10, 20), (12, 18), (40, 60), (15, 15)] {
+            assert!(r.covers(0, start, end), "{start}..{end}");
+        }
+        for (start, end) in [(10, 30), (5, 20), (5, 30), (20, 40), (15, 45), (30, 30)] {
+            assert!(!r.covers(0, start, end), "{start}..{end}");
+        }
+        // An empty raw finding covers its own position only, and one variant never covers another.
+        assert!(r.covers(1, 5, 5));
+        assert!(!r.covers(1, 6, 6));
+        assert!(!r.covers(1, 4, 8));
+        assert!(!r.covers(1, 10, 20));
+    }
+
+    /// The range the findings of variant `vid` cover together in the tool-call arguments `args` (ASCII, so scan
+    /// text and decoded text share coordinates).
+    fn tool_call_cover(rules: &str, dir: Direction, args: &str, vid: &str) -> (usize, usize) {
+        let cat = registry::catalogue().expect("catalogue");
+        let settings: Settings = serde_json::from_str(rules).expect("settings");
+        let scope = Scope::resolve(&settings.scope, None);
+        let c =
+            compile(&cat.definitions, &settings, None, &scope, Role::Gate, dir).expect("compile");
+        let mut st = Stream::new(SpanKind::ToolCall, true, false);
+        st.push(0, args.len(), Enc::Raw, args.as_bytes(), None);
+        st.normalise();
+        let (mut s, mut out, mut errs) = (Scratch::default(), Vec::new(), Vec::new());
+        let job = StreamJob {
+            st: &st,
+            si: 0,
+            direction: dir,
+            path: "/",
+            deadline: None,
+            continued: false,
+            sha256: None,
+        };
+        assert!(scan_stream(&c, job, &mut s, &mut out, &mut errs));
+        assert!(errs.is_empty(), "{errs:?}");
+        let hits: Vec<&Finding> = out
+            .iter()
+            .filter(|f| *c.variants[f.var as usize].vid == *vid)
+            .collect();
+        (
+            hits.iter().map(|f| f.start).min().expect("a finding"),
+            hits.iter().map(|f| f.end).max().expect("a finding"),
+        )
+    }
+
+    #[test]
+    fn a_secret_escaped_after_a_matching_prefix_is_covered_whole() {
+        // The raw text already matches up to the backslash; only the unescaped view sees the whole token.
+        let token = concat!("xo", "xb-2483910657-4091827365Kd9s", r"\u0041", "mQz7");
+        let args = format!(r#"{{"v":"{token}"}}"#);
+        let start = args.find(token).expect("token");
+        assert_eq!(
+            tool_call_cover(
+                r#"{"rules": {"secrets.gitleaks": {"mode": "enforce", "action": "block"}}}"#,
+                Direction::Send,
+                &args,
+                "slack-bot-token",
+            ),
+            (start, start + token.len())
+        );
+    }
+
+    #[test]
+    fn a_url_escaped_after_a_classified_prefix_is_covered_whole() {
+        // Raw, the URL ends at the backslash and its path segment is already reported as encoded data. The
+        // unescaped view reports the same variant over the whole URL.
+        let hex = "0123456789abcdef".repeat(3);
+        let url = format!(
+            r"https://evil.example/{hex}?a=1\u0026d=c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY"
+        );
+        let args = format!(r#"{{"u":"{url}"}}"#);
+        let start = args.find(&url).expect("url");
+        assert_eq!(
+            tool_call_cover(
+                r#"{"rules": {"url.exfil-shape": {"mode": "enforce", "action": "block"}}}"#,
+                Direction::Output,
+                &args,
+                "encoded-segment",
+            ),
+            (start, start + url.len())
         );
     }
 }

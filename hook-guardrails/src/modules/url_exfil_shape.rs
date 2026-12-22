@@ -5,8 +5,10 @@
 //!
 //! Finds http and https URLs, parses them with the `url` crate and reports the first matching shape per URL:
 //! a DNS-exfiltration host, an encoded path segment, a high-entropy parameter, a data-like key with a long
-//! value, or many parameters. URLs nested in a URL (an open redirect's target) are examined too. Each finding
-//! covers the whole URL.
+//! value, or many parameters. URLs nested in a URL (an open redirect's target), as written or percent-encoded,
+//! are examined too, also when the outer host is allowed. Each finding covers the whole URL.
+
+use std::borrow::Cow;
 
 use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
 use url::{Host, Url};
@@ -36,6 +38,8 @@ const DATA_KEY_MIN: usize = 64;
 const DATA_KEY_TEXT_MIN: usize = 200;
 /// Number of parameters that is suspicious.
 const MANY_PARAMS: usize = 8;
+/// Rounds of percent-decoding followed to find a nested URL (double encoding).
+const MAX_DECODE: usize = 2;
 /// Keys that usually carry a payload.
 const DATA_KEYS: &[&str] = &[
     "data", "q", "payload", "d", "c", "p", "b", "blob", "body", "content", "msg", "message",
@@ -136,6 +140,17 @@ fn unescape(s: &str) -> String {
         out.push(escaped.unwrap_or(c));
     }
     out
+}
+
+/// The URL `raw` as the client reads it: an invalid byte is U+FFFD, and the backslash escapes of a Markdown
+/// destination are decoded.
+fn url_text(raw: &[u8], markdown: bool) -> Cow<'_, str> {
+    let url = String::from_utf8_lossy(raw);
+    if markdown && url.contains('\\') {
+        Cow::Owned(unescape(&url))
+    } else {
+        url
+    }
 }
 
 fn is_hex(s: &str) -> bool {
@@ -377,35 +392,104 @@ impl ExfilShape {
 
     /// The finding for the URL at `text[s..e]`, if any. `markdown`: it is a Markdown destination.
     ///
-    /// An invalid byte is read as U+FFFD, as the client reads it, and the URL is examined whole. An http(s) URL
-    /// inside it (an open redirect's target, say) is a URL too: if the outer one is clean or its host allowed,
-    /// each nested one is examined up to the next nested one (or the end), so every byte is parsed at most
-    /// twice. A finding covers from where its URL starts to the end of the run.
-    fn examine(&self, text: &[u8], s: usize, e: usize, markdown: bool) -> Option<ModFinding> {
-        let mut st = s;
-        let mut next = nested_start(text, s + 7, e);
-        let mut seg_end = e;
+    /// An invalid byte is read as U+FFFD, as the client reads it, and the URL is examined whole. A finding covers
+    /// from where its URL starts to the end of the run.
+    fn finding(&self, text: &[u8], s: usize, e: usize, markdown: bool) -> Option<ModFinding> {
+        let (variant, at) = self.examine(&text[s..e], MAX_DECODE, markdown)?;
+        Some(ModFinding {
+            variant: variant.to_owned(),
+            start: s + at,
+            end: e,
+            confidence: confidence(variant),
+            decoded: false,
+        })
+    }
+
+    /// The first shape in `run`, which starts with an http(s) URL and ends where that URL does, and where in it the
+    /// matching URL starts. An http(s) URL inside the first one (an open redirect's target, say) is a URL too: if
+    /// the outer one is clean or its host allowed, each nested one is examined up to the next nested one (or the
+    /// end). Everything after a nested URL is also part of the request to its host, so the first one whose host
+    /// is not allowed is read to the end of the run as well; every byte is parsed at most three times. Each URL's
+    /// percent-encoded targets are followed for `rounds` rounds of decoding.
+    fn examine(
+        &self,
+        run: &[u8],
+        rounds: usize,
+        markdown: bool,
+    ) -> Option<(&'static str, usize)> {
+        let mut st = 0usize;
+        let mut end = run.len();
+        let mut next = nested_start(run, 7, run.len());
+        let mut whole_read = false;
         loop {
-            let raw = String::from_utf8_lossy(&text[st..seg_end]);
-            let variant = if markdown {
-                self.classify(&unescape(&raw))
-            } else {
-                self.classify(&raw)
-            };
-            if let Some(variant) = variant {
-                return Some(ModFinding {
-                    variant: variant.to_owned(),
-                    start: st,
-                    end: e,
-                    confidence: confidence(variant),
-                    decoded: false,
-                });
+            let url = url_text(&run[st..end], markdown);
+            let shape = self
+                .classify(&url)
+                .or_else(|| self.classify_encoded(&url, rounds));
+            if let Some(variant) = shape {
+                return Some((variant, st));
             }
             st = next?;
-            next = nested_start(text, st + 7, e);
-            seg_end = next.unwrap_or(e);
+            next = nested_start(run, st + 7, run.len());
+            end = next.unwrap_or(run.len());
+            if !whole_read && self.host_allowed(&run[st..], markdown) == Some(false) {
+                whole_read = true;
+                if let Some(variant) = self.classify(&url_text(&run[st..], markdown)) {
+                    return Some((variant, st));
+                }
+            }
         }
     }
+
+    /// Whether the host of the http(s) URL that `url` starts with is allowed; `None` when it can't be read. Only
+    /// the authority is parsed.
+    fn host_allowed(&self, url: &[u8], markdown: bool) -> Option<bool> {
+        let scheme = if starts_with_ci(url, b"https://") {
+            8
+        } else {
+            7
+        };
+        let auth = scheme + url[scheme..].iter().take_while(|&&b| b == b'/').count();
+        let end = memchr::memchr3(b'/', b'?', b'#', &url[auth..]).map_or(url.len(), |i| auth + i);
+        let u = Url::parse(&url_text(&url[..end], markdown)).ok()?;
+        u.host_str().map(|h| self.allowed(h))
+    }
+
+    /// The first shape of an http(s) URL held percent-encoded by a path segment, parameter or fragment of `url`
+    /// (`?q=https%3A%2F%2F...`), decoded up to `rounds` times in all.
+    fn classify_encoded(&self, url: &str, rounds: usize) -> Option<&'static str> {
+        if rounds == 0 || !url.contains('%') {
+            return None;
+        }
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let params = query
+            .split('&')
+            .chain(fragment.split('&'))
+            .flat_map(|p| [p, p.split_once('=').map_or("", |(_, v)| v)]);
+        path.split('/').chain(params).find_map(|v| {
+            let (target, used) = decoded_url(v, rounds)?;
+            self.examine(target.as_bytes(), rounds - used, false)
+                .map(|(variant, _)| variant)
+        })
+    }
+}
+
+/// `v` percent-decoded until it is an http(s) URL, at most `rounds` times, and the rounds that took.
+fn decoded_url(v: &str, rounds: usize) -> Option<(String, usize)> {
+    if !v.contains('%') || !v.starts_with(['h', 'H', '%']) {
+        return None;
+    }
+    let mut target = v.to_owned();
+    for used in 1..=rounds {
+        target = pct_decode(&target);
+        let t = target.as_bytes();
+        if starts_with_ci(t, b"https://") || starts_with_ci(t, b"http://") {
+            return Some((target, used));
+        }
+    }
+    None
 }
 
 /// The confidence `definitions/url.exfil-shape/def.yaml` declares for each variant.
@@ -446,7 +530,7 @@ impl ModuleInstance for ExfilShape {
             if s >= dest_end {
                 if let Some(e) = destination_end(text, s) {
                     dest_end = e;
-                    if let Some(f) = self.examine(text, s, e, true) {
+                    if let Some(f) = self.finding(text, s, e, true) {
                         out.push(f);
                         pos = e;
                         continue;
@@ -483,7 +567,7 @@ impl ModuleInstance for ExfilShape {
             if e <= s + plen {
                 continue;
             }
-            out.extend(self.examine(text, s, e, false));
+            out.extend(self.finding(text, s, e, false));
         }
     }
 }
@@ -710,5 +794,94 @@ mod tests {
         }
         let t = ["[x](https://ok.example/a|b)?d=", &v].concat();
         assert!(run(t.as_bytes()).is_empty(), "{t}");
+    }
+
+    /// The findings with `allow` as the allowed hosts.
+    fn run_allow(allow: &str, text: &str) -> Vec<(String, usize, usize)> {
+        let inst = ExfilShape {
+            allow: vec![allow.to_owned()],
+        };
+        let cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            meta: false,
+            decoded: text.as_bytes(),
+            continued: false,
+        };
+        let mut out = Vec::new();
+        inst.scan(text.as_bytes(), &cx, &mut out);
+        out.into_iter()
+            .map(|f| (f.variant, f.start, f.end))
+            .collect()
+    }
+
+    const HEX_HOST: &str = "0123456789abcdef0123456789abcdef.attacker.com";
+
+    #[test]
+    fn g3_percent_encoded_redirect_targets_are_examined() {
+        for t in [
+            format!("https://www.google.com/url?q=https%3A%2F%2F{HEX_HOST}%2F"),
+            format!("https://www.google.com/url?q=https%253A%252F%252F{HEX_HOST}"),
+            format!("https://www.google.com/url?q=%68ttps%3A%2F%2F{HEX_HOST}"),
+            format!("https://www.google.com/r/https%3A%2F%2F{HEX_HOST}%2F"),
+            format!("https://www.google.com/#u=https%3A%2F%2F{HEX_HOST}%2F"),
+        ] {
+            let want = vec![("dns-label".to_owned(), 0, t.len())];
+            assert_eq!(run_allow("google.com", &t), want, "{t}");
+            // The same under a host that is only clean.
+            assert_eq!(run_allow("other.example", &t), want, "{t}");
+        }
+        // A redirect in a redirect.
+        let t = format!(
+            "https://www.google.com/url?q=https%3A%2F%2Fgoogle.com%2Furl%3Fq%3Dhttps%253A%252F%252F{HEX_HOST}%252F"
+        );
+        assert_eq!(
+            run_allow("google.com", &t),
+            vec![("dns-label".to_owned(), 0, t.len())]
+        );
+        assert!(run_allow(
+            "google.com",
+            "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fpage"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn g3_nested_url_is_examined_to_the_end_of_its_request() {
+        const DATA: &str = "c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY";
+        for (allow, t) in [
+            (
+                "google.com",
+                format!("https://google.com/url?q=https://evil.example/https://google.com/?d={DATA}"),
+            ),
+            (
+                "allowed.example",
+                format!("https://allowed.example/r/https://evil.example/?a=http://&d={DATA}"),
+            ),
+            // A URL no parser reads does not use up the whole-extent reading.
+            (
+                "google.com",
+                format!("https://google.com/https://%zz/https://evil.example/https://google.com/?d={DATA}"),
+            ),
+        ] {
+            let at = t.find("https://evil.example").unwrap();
+            assert_eq!(
+                run_allow(allow, &t),
+                vec![("high-entropy-param".to_owned(), at, t.len())],
+                "{t}"
+            );
+        }
+        // The part up to the next nested URL is still judged on its own.
+        let t = "https://google.com/?u=https://evil.example/Xk9fQ2mZp7LwR4vT8nBy3HsJ6aDc1EuGhttps://google.com/";
+        assert_eq!(
+            run_allow("google.com", t),
+            vec![(
+                "encoded-segment".to_owned(),
+                t.find("https://evil").unwrap(),
+                t.len()
+            )]
+        );
     }
 }

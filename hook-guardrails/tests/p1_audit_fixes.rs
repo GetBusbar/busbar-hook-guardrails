@@ -625,10 +625,18 @@ fn text_base64_decodes_urlsafe_unpadded_and_fails_closed_on_malformed() {
         br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
     )
     .expect("open");
-    // URL-safe unpadded base64 of "card 4111-1111-1111-1111?": contains '-'/'_' or omits '=' padding.
+    // URL-safe unpadded base64 of a 26-byte text: `???` encodes to `Pz8_`, and the last group lacks its `=`.
     use base64::Engine as _;
     let unpadded =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"pay 4111 1111 1111 1111 now");
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"??? 4111 1111 1111 1111 ok");
+    // The fixture must need both fallbacks: a URL-safe character, and a length only valid without padding.
+    assert!(
+        unpadded.contains(['-', '_']) && !unpadded.len().is_multiple_of(4),
+        "{unpadded}"
+    );
+    assert!(base64::engine::general_purpose::STANDARD
+        .decode(&unpadded)
+        .is_err());
     let ok_body = format!(
         r#"{{"contents":[{{"role":"user","parts":[{{"inlineData":{{"mimeType":"text/plain","data":"{unpadded}"}}}}]}}]}}"#
     );
@@ -2519,4 +2527,38 @@ fn mcp_output_results_and_tool_schemas_are_not_misread_as_model_tool_calls() {
         ),
         "real tool_calls[] invocation must still block under content.tool-args-schema: {v_schema_real:?}"
     );
+}
+
+/// A JSON document continued past `PRIOR_TAIL` is scanned as raw text, so logprobs and opaque parts in it go
+/// unseen: a gate told to refuse them fails closed.
+#[test]
+fn continued_json_document_fails_closed_under_refuse_logprobs_and_opaque_reject() {
+    let tail = vec![b'a'; 16 * 1024];
+    let logprobs = br#"x"},"logprobs":{"content":[{"token":"x","logprob":-0.1}]}}]}"#.as_slice();
+    let audio = br#"x","audio":{"id":"a1","data":"AAAA"}}}]}"#.as_slice();
+    let continued = |g: &Guardrails, bytes: &[u8], wire: &str, ct: &str| {
+        g.screen(
+            &Input {
+                prior_tail: &tail,
+                tail_at_start: false,
+                ..ro(bytes, Direction::Output, Role::Gate, wire, ct)
+            },
+            &mut Scratch::default(),
+        )
+    };
+    let refuse = common::open(r#"{"refuse_logprobs":true}"#);
+    let reject =
+        common::open(r#"{"opaque":"reject","rules":{"pii.payment-card":{"mode":"enforce"}}}"#);
+    let neither = common::open(common::ENFORCE_CARD);
+    for (g, window) in [(&refuse, logprobs), (&reject, audio)] {
+        let v = continued(g, window, "openai_chat", JSON);
+        assert_eq!(v.decision, Decision::Fail(FailReason::Malformed), "{v:?}");
+        assert!(has(&v, Metric::Unscreened(Unscreened::Degraded)), "{v:?}");
+        // Without either setting the same window is only counted as degraded.
+        let v = continued(&neither, window, "openai_chat", JSON);
+        assert_eq!(v.decision, Decision::Abstain, "{v:?}");
+        // Plain text loses nothing when it is continued.
+        let v = continued(g, window, "text", "text/plain");
+        assert_eq!(v.decision, Decision::Abstain, "{v:?}");
+    }
 }

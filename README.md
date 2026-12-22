@@ -123,26 +123,28 @@ open as `R_CONFIG`, never on traffic.
 | `rules.<key>.action` | `off` \| `log` \| `alert` \| `block` | definition default | `mask` / `strip` are refused in 1.6.0. |
 | `rules.<key>.action_by_kind` | map of span kind → action | `{}` | Kinds: `system`, `user`, `assistant`, `reasoning`, `tool_call`, `tool_args`, `tool_result`, `tool_description`, `agent_message`, `transcript`, `url`. Beats `action` on the same key; an earlier (more specific) key that sets either still wins. A kind the definition does not list stays off unless an operator key opts it in here. |
 | `rules.<key>.threshold` | number | definition's | Must be in `0..=1`. |
-| `opaque` | `pass` \| `reject` | `pass` | Parts no detector can read (images, PDFs, audio): pass and count as `binary`, or a gate refuses. |
+| `opaque` | `pass` \| `reject` | `pass` | Parts no detector can read (images, PDFs, audio): pass and count as `binary`, or a gate refuses. With `reject`, a gate also fails closed on a JSON document continued from an earlier window, which includes any continued past the 16 KiB `PRIOR_TAIL`. |
 | `signed_finding` | `log` \| `block` | `log` | An enforcing finding inside a signed span. `log`: no special handling (a `block` action still blocks). `block`: a gate refuses it as a signed-span finding (unless `block_scope: new` already logged it as send history). |
 | `split_finding` | `count` \| `block` | `count` | An enforcing finding that straddles already-released bytes. `count`: count `split_unmasked` (a `block` action still blocks). `block`: a gate refuses it as split (unless `block_scope: new` already logged it as send history). |
 | `block_scope` | `new` \| `all` | `new` | `new`: on send, `block` findings in history spans are logged instead of blocking; output is unaffected. `all`: history blocks too. |
 | `count` | `new` | `new` | Accepted only with its one implemented value; history findings exempted by `block_scope: new` are still counted. |
 | `default_region` | array of strings | `[]` | ISO 3166-1 alpha-2 regions whose national phone formats are recognised. |
-| `refuse_logprobs` | boolean | `false` | At a gate: refuse send requests that ask for logprobs, and output that carries logprobs or tap-only streams. |
+| `refuse_logprobs` | boolean | `false` | At a gate: refuse send requests that ask for logprobs, and output that carries logprobs or tap-only streams. When `true`, a gate also fails closed on a JSON document continued from an earlier window, which includes any continued past the 16 KiB `PRIOR_TAIL`. |
 | `params` | map of guardrail id → JSON value | `{}` | Module parameters (lists, schemas, canaries, limits, pins). A key naming no guardrail, or a guardrail without a module, is refused. Values are validated by the module only when one of its variants is compiled (named by a key or the pack); otherwise they are accepted unchecked. Does not enable the guardrail. |
 
 Unknown top-level keys are refused (`unknown key`). `mask_style`, `allowlist_ref`, `lists_ref`, `schemas_ref`
 and `custom` are documented in the design but refused as `not supported yet`.
 
 **Resolution.** Matching keys are tried operator layer first, then the pack's, then the definition default;
-inside a layer, variant > glob > family > guardrail > prefix (longer globs and prefixes first). The first key
-that sets a value wins; per span kind, a key's `action_by_kind` entry beats its own `action`. A `protected`
-variant (for example `secrets.private-key/header`) limits broader keys: a broader `mode: monitor` is skipped,
-so the next key that sets a mode applies (an exact operator or pack key, or a broader `mode: enforce`), else
-`default_mode`, which may itself be `monitor`. The first broader key that sets an action wins only if it is
-`off` or at least as strong as the definition default; a weaker one falls back to the definition default, not
-to a later pack key. So a broad `action: off` still disables a protected variant.
+inside a layer, variant > glob > family in one guardrail (`<id>/@family`) > family (`@family`) > guardrail >
+prefix (longer globs and prefixes first). The first key that sets a value wins; per span kind, a key's
+`action_by_kind` entry beats its own `action`. A `protected` variant (for example
+`secrets.private-key/header`) limits broader keys: a broader `mode: monitor` is skipped, so the next key that
+sets a mode applies (an exact operator or pack key, or a broader `mode: enforce`), else `default_mode`, which
+may itself be `monitor`. A broader key's `threshold` above the definition's is skipped too. The first broader
+key that sets an action wins only if it is `off` or at least as strong as the definition default; a weaker one
+falls back to the definition default, not to a later pack key. So a broad `action: off` still disables a
+protected variant.
 
 ## Behavior
 

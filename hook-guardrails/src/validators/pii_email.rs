@@ -34,11 +34,11 @@ const FILE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic", "css",
     "scss", "js", "mjs", "cjs", "jsx", "tsx", "json", "html", "htm", "xml", "yml", "yaml", "toml",
     "txt", "log", "pdf", "woff", "woff2", "ttf", "eot", "otf", "map", "mp3", "mp4", "wav", "webm",
-    "gz", "tgz", "tar", "rpm", "deb", "lock",
+    "gz", "tgz", "tar", "rpm", "deb", "lock", "psd", "sketch", "eps", "apng", "jxl", "icns",
 ];
 
 /// A syntactically plausible address: sane lengths, label shape, a letters-only TLD that isn't reserved or a
-/// file extension, and not an `@2x` asset name or a dotted version string.
+/// file extension, and not a dotted version string.
 pub fn email_shape(b: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(b) else {
         return false;
@@ -89,13 +89,6 @@ pub fn email_shape(b: &[u8]) -> bool {
     if RESERVED_TLDS.contains(&tld_lower.as_str()) || FILE_EXTENSIONS.contains(&tld_lower.as_str())
     {
         return false;
-    }
-    let first = labels[0];
-    // `@2x` / `@3x` asset suffixes.
-    if let Some(n) = first.strip_suffix(['x', 'X']) {
-        if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
     }
     // Dotted version strings such as `pkg@1.2.final`.
     let numeric = |l: &str| l.bytes().all(|c| c.is_ascii_digit());
@@ -168,5 +161,24 @@ mod tests {
         assert!(ok(&cjk));
         let too_long = format!("user@{}.com", "д".repeat(64));
         assert!(!ok(&too_long));
+    }
+
+    #[test]
+    fn g3_digits_and_x_as_a_first_label_are_not_an_asset_name() {
+        assert!(ok("bob@10x.ai"));
+        assert!(ok("alice@1x.tech"));
+        assert!(ok("carol@10x.company.com"));
+        for name in [
+            "image@2x.png",
+            "hero@3x.jpg",
+            "icon@2x.psd",
+            "icon@2x.sketch",
+            "icon@2x.eps",
+            "icon@2x.apng",
+            "icon@2x.jxl",
+            "icon@2x.icns",
+        ] {
+            assert!(!ok(name), "{name}");
+        }
     }
 }

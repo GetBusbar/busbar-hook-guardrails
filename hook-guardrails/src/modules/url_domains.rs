@@ -450,6 +450,7 @@ fn parse_list(g: &str, params: &serde_json::Value, key: &str) -> Result<HostSet,
             ));
         }
         let host = norm_host(rest)
+            .filter(|h| !h.split('.').any(str::is_empty))
             .ok_or_else(|| format!("{g}: params.{key}[{i}] ({s:?}) is not a valid domain"))?;
         if wild {
             set.suffix.insert(host);
@@ -499,22 +500,9 @@ impl UrlDomains {
         }
     }
 
-    fn report(
-        &self,
-        host: &str,
-        start: usize,
-        end: usize,
-        confidence: f32,
-        out: &mut Vec<ModFinding>,
-    ) {
+    fn report(&self, host: &str, start: usize, end: usize, out: &mut Vec<ModFinding>) {
         if let Some(variant) = self.classify(host) {
-            out.push(ModFinding {
-                variant: variant.to_owned(),
-                start,
-                end,
-                confidence,
-                decoded: false,
-            });
+            push(variant, start, end, out);
         }
     }
 }
@@ -548,6 +536,78 @@ fn known_tld(label: &str) -> bool {
     }
     let l = label.to_ascii_lowercase();
     TLDS.contains(&l.as_str())
+}
+
+/// A letter of a script written without spaces between words: Han, Hiragana, Katakana, Thai, Lao, Myanmar or
+/// Khmer.
+fn is_unspaced(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0E00}'..='\u{0EFF}'
+            | '\u{1000}'..='\u{109F}'
+            | '\u{1780}'..='\u{17FF}'
+            | '\u{19E0}'..='\u{19FF}'
+            | '\u{2E80}'..='\u{2FDF}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3021}'..='\u{3029}'
+            | '\u{3031}'..='\u{3035}'
+            | '\u{3038}'..='\u{303C}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{A9E0}'..='\u{A9FF}'
+            | '\u{AA60}'..='\u{AA7F}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF66}'..='\u{FF9F}'
+            | '\u{20000}'..='\u{3FFFF}'
+    )
+}
+
+/// The range `a..z` of `s` without the dots and hyphens at its ends.
+fn trim_token(s: &str, a: usize, z: usize) -> (usize, usize) {
+    let edge = |c: char| is_dot(c) || c == '-';
+    let t = s[a..z].trim_start_matches(edge);
+    let a = z - t.len();
+    (a, a + t.trim_end_matches(edge).len())
+}
+
+/// The normalised host of a bare-domain token, or `None` when it is not one: two or more labels of 1 to 63 bytes,
+/// the last a known TLD.
+fn bare_host(tok: &str) -> Option<String> {
+    let mut labels = 0usize;
+    let mut last = "";
+    for l in tok.split(is_dot) {
+        if l.is_empty() || l.len() > 63 {
+            return None;
+        }
+        labels += 1;
+        last = l;
+    }
+    if labels < 2 || !known_tld(last) {
+        return None;
+    }
+    norm_host(tok)
+}
+
+/// The normalised host of `url` (a scheme and an authority), or `None` when the parser refuses it.
+fn url_host(url: &str) -> Option<String> {
+    let u = Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_end_matches('.');
+    // `ftps` is not a special scheme, so its host comes back opaque (percent-encoded, not IDNA-mapped):
+    // normalise every host the way list entries are.
+    let host = norm_host(host).unwrap_or_else(|| host.to_ascii_lowercase());
+    (!host.is_empty()).then_some(host)
+}
+
+fn push(variant: &str, start: usize, end: usize, out: &mut Vec<ModFinding>) {
+    out.push(ModFinding {
+        variant: variant.to_owned(),
+        start,
+        end,
+        confidence: 1.0,
+        decoded: false,
+    });
 }
 
 impl ModuleInstance for UrlDomains {
@@ -693,21 +753,57 @@ fn userinfo_end(s: &str, from: usize, limit: usize, close: Option<char>) -> Opti
     at
 }
 
-/// The normalised host of the URL `s[st..end]`, whose authority starts at `auth`; `None` when the parser
-/// refuses it. The host depends only on the scheme and the authority, so only that much is parsed.
-fn url_host(s: &str, st: usize, auth: usize, end: usize) -> Option<String> {
-    let auth_end = memchr::memchr3(b'/', b'?', b'#', &s.as_bytes()[auth..end])
-        .map_or(end, |i| auth + i);
-    work(auth_end - st);
-    let u = Url::parse(&s[st..auth_end]).ok()?;
-    let host = u.host_str()?.trim_end_matches('.');
-    // `ftps` is not a special scheme, so its host comes back opaque (percent-encoded, not IDNA-mapped):
-    // normalise every host the way list entries are.
-    let host = norm_host(host).unwrap_or_else(|| host.to_ascii_lowercase());
-    (!host.is_empty()).then_some(host)
+/// One reading of a URL.
+#[derive(Default)]
+struct Reading {
+    /// Its normalised host; `None` when the parser refuses it.
+    host: Option<String>,
+    /// Where the text it covers ends. Content the parser refuses is not marked covered, so the bare-domain pass
+    /// still sees its host.
+    covered: Option<usize>,
+    /// The variant its host is reported as, and where that finding ends.
+    found: Option<(&'static str, usize)>,
 }
 
 impl UrlDomains {
+    /// Read the URL `s[st..end]`, whose authority starts at `auth`. The host depends only on the scheme and the
+    /// authority, so only that much is parsed.
+    fn read_url(&self, s: &str, st: usize, auth: usize, end: usize) -> Reading {
+        let b = s.as_bytes();
+        let auth_end = memchr::memchr3(b'/', b'?', b'#', &b[auth..end]).map_or(end, |i| auth + i);
+        work(auth_end - st);
+        let whole = url_host(&s[st..auth_end]);
+        let verdict = whole.as_deref().and_then(|h| self.classify(h));
+        // Punctuation that the parser takes into a host but no DNS name or address holds: the text around
+        // the URL went on (`https://evil.com,https://good.com`), so the host before it is checked as well.
+        let hs = memchr::memrchr(b'@', &b[auth..auth_end]).map_or(auth, |i| auth + i + 1);
+        let cut = b[hs..auth_end]
+            .iter()
+            .position(|c| b",;)(!*'&=+$".contains(c))
+            .map(|i| hs + i);
+        let Some(cut) = cut.filter(|_| verdict != Some("denied")) else {
+            return Reading {
+                covered: whole.is_some().then_some(end),
+                found: verdict.map(|v| (v, end)),
+                host: whole,
+            };
+        };
+        work(cut - st);
+        let front = url_host(&s[st..cut]);
+        let found = match (verdict, front.as_deref().and_then(|h| self.classify(h))) {
+            (_, Some("denied")) => Some(("denied", cut)),
+            (Some(v), _) => Some((v, end)),
+            (None, Some(v)) => Some((v, cut)),
+            (None, None) => None,
+        };
+        Reading {
+            // Only the part before the punctuation is covered: the bare-domain pass sees the rest.
+            covered: front.is_some().then_some(cut),
+            found,
+            host: whole.or(front),
+        }
+    }
+
     /// Scan one valid UTF-8 run of the text; `base` is its offset in the text.
     fn scan_str(&self, s: &str, base: usize, out: &mut Vec<ModFinding>) {
         let b = s.as_bytes();
@@ -777,14 +873,13 @@ impl UrlDomains {
                 None
             };
             run = Some(r);
-            // Content the parser refuses is not marked covered, so the bare-domain pass still sees its host.
             let short = if end > rest {
-                url_host(s, st, auth, end)
+                self.read_url(s, st, auth, end)
             } else {
-                None
+                Reading::default()
             };
-            if short.is_some() {
-                covered.push((st, end));
+            if let Some(e) = short.covered {
+                covered.push((st, e));
             }
             let mut resolved = false;
             let mut found = None;
@@ -793,24 +888,27 @@ impl UrlDomains {
                 let r = UrlRun::new(s, at);
                 let end = r.url_end(dest, st, at);
                 run = Some(r);
-                if let Some(host) = url_host(s, st, auth, end) {
-                    resolved = true;
-                    found = self.classify(&host);
+                let whole = self.read_url(s, st, auth, end);
+                resolved = whole.host.is_some();
+                if let Some((variant, e)) = whole.found {
+                    found = Some(variant);
+                    push(variant, base + st, base + e, out);
+                }
+                if let Some(e) = whole.covered {
                     // Unless the whole URL is reported, domains between the delimiter and the `@` stay visible.
-                    covered.push((if found.is_some() { st } else { at }, end));
-                    self.report(&host, base + st, base + end, 1.0, out);
+                    covered.push((if found.is_some() { st } else { at }, e));
                 }
             }
             // The text up to the delimiter may be a URL of its own (`http://a.com','x@b.com`), so its host is
             // checked too, unless it is a single label (a user name) that is not denied by name.
-            let Some(host) = short else {
+            let (Some(host), Some((variant, e))) = (short.host, short.found) else {
                 continue;
             };
-            let user = resolved && !host.contains(['.', ':']) && !self.deny.hit(&host);
-            if user || (found.is_some() && found == self.classify(&host)) {
+            let user = resolved && !host.contains(['.', ':']) && variant != "denied";
+            if user || found == Some(variant) {
                 continue;
             }
-            self.report(&host, base + st, base + end, 1.0, out);
+            push(variant, base + st, base + e, out);
         }
 
         // Bare domains.
@@ -852,18 +950,10 @@ impl UrlDomains {
         cursor: &mut (usize, usize),
         out: &mut Vec<ModFinding>,
     ) {
-        let (a, z) = span;
-        let tok = &s[a..z];
-        let trimmed = tok.trim_matches(|c: char| is_dot(c) || c == '-');
-        if trimmed.is_empty() {
+        let (a, z) = trim_token(s, span.0, span.1);
+        if a == z {
             return;
         }
-        let a = a
-            + (tok.len()
-                - tok
-                    .trim_start_matches(|c: char| is_dot(c) || c == '-')
-                    .len());
-        let z = a + trimmed.len();
         while cursor.0 < covered.len() && covered[cursor.0].0 <= a {
             cursor.1 = cursor.1.max(covered[cursor.0].1);
             cursor.0 += 1;
@@ -871,22 +961,27 @@ impl UrlDomains {
         if a < cursor.1 {
             return;
         }
-        let mut labels = 0usize;
-        let mut last = "";
-        for l in trimmed.split(is_dot) {
-            if l.is_empty() || l.len() > 63 {
+        let tok = &s[a..z];
+        if let Some(host) = bare_host(tok) {
+            self.report(&host, base + a, base + z, out);
+            if self.deny.hit(&host) {
                 return;
             }
-            labels += 1;
-            last = l;
         }
-        if labels < 2 || !known_tld(last) {
+        // Scripts written without spaces run into a domain (`访问evil.com`). The token as a whole may be an IDN
+        // host, checked above; each part between such letters is checked against the deny list too.
+        if !self.deny.any || !tok.contains(is_unspaced) {
             return;
         }
-        let Some(host) = norm_host(trimmed) else {
-            return;
-        };
-        self.report(&host, base + a, base + z, 1.0, out);
+        let mut at = a;
+        for part in tok.split_inclusive(is_unspaced) {
+            let run = part.trim_end_matches(is_unspaced);
+            let (ra, rz) = trim_token(s, at, at + run.len());
+            at += part.len();
+            if let Some(host) = bare_host(&s[ra..rz]).filter(|h| self.deny.hit(h)) {
+                self.report(&host, base + ra, base + rz, out);
+            }
+        }
     }
 }
 
@@ -1121,5 +1216,82 @@ mod tests {
             let work = WORK.with(|w| w.get());
             assert!(work <= 8 * t.len(), "work {work} for {} bytes", t.len());
         }
+    }
+
+    #[test]
+    fn g3_list_entries_with_an_empty_label_are_refused() {
+        let parse = |e: &str| parse_list("g", &serde_json::json!({ "deny": [e] }), "deny");
+        for e in [".evil.com", "*..evil.com", "evil..com"] {
+            assert!(parse(e).is_err(), "{e}");
+        }
+        for e in ["evil.com.", "*.evil.com", "10.0.0.1"] {
+            assert!(parse(e).is_ok(), "{e}");
+        }
+    }
+
+    #[test]
+    fn g3_bare_domains_next_to_unspaced_scripts_are_found() {
+        let i = inst(&["evil.com"], &[]);
+        for t in [
+            "\u{8bbf}\u{95ee}evil.com",
+            "evil.com\u{83b7}\u{53d6}",
+            "\u{8bbf}\u{95ee}evil.com\u{83b7}\u{53d6}",
+            "\u{0e14}\u{0e39}evil.com",
+        ] {
+            assert_eq!(run(&i, t.as_bytes()), vec![denied("evil.com")], "{t}");
+        }
+        assert!(run(&inst(&["cher.de"], &[]), "b\u{fc}cher.de".as_bytes()).is_empty());
+        assert_eq!(
+            run(
+                &inst(&["\u{4f8b}\u{3048}.com"], &[]),
+                "\u{4f8b}\u{3048}.com".as_bytes()
+            ),
+            vec![denied("\u{4f8b}\u{3048}.com")]
+        );
+        // The allow list judges the whole token once.
+        let t = "\u{8bbf}\u{95ee}other.com";
+        assert_eq!(
+            run(&inst(&[], &["example.com"]), t.as_bytes()),
+            vec![("not-allowed".to_owned(), t.to_owned())]
+        );
+    }
+
+    #[test]
+    fn g3_punctuation_after_the_host_does_not_hide_it() {
+        let i = inst(&["evil.com"], &[]);
+        for t in [
+            "https://evil.com,https://good.com",
+            "https://evil.com,and",
+            "https://evil.com;x",
+            "(https://evil.com),then",
+        ] {
+            assert_eq!(
+                run(&i, t.as_bytes()),
+                vec![denied("https://evil.com")],
+                "{t}"
+            );
+        }
+        assert_eq!(
+            run(&i, b"https://evil.com:8080,x"),
+            vec![denied("https://evil.com:8080")]
+        );
+        assert_eq!(
+            run(&i, b"https://good.com,evil.com"),
+            vec![denied("evil.com")]
+        );
+        assert!(run(&i, b"http://a,b@good.com/").is_empty());
+        assert!(run(&i, b"http://evil.com,b@good.com/").is_empty());
+    }
+
+    #[test]
+    fn g3_punctuated_hosts_take_linear_work() {
+        let i = inst(&["evil.com"], &[]);
+        let mut t = "http://a,".repeat(20_000);
+        t.push_str("evil.com");
+        WORK.with(|w| w.set(0));
+        let f = run(&i, t.as_bytes());
+        let work = WORK.with(|w| w.get());
+        assert_eq!(f, vec![denied("evil.com")]);
+        assert!(work <= 4 * t.len(), "work {work} for {} bytes", t.len());
     }
 }

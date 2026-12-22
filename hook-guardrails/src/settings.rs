@@ -4,10 +4,11 @@
 //! Instance settings and the one resolution chain for `mode` and `action` (GUARDRAILS §3).
 //!
 //! Layers, most specific first: operator keys, then the pack's keys, then the definition default. Inside each
-//! layer: variant (`id/variant`) > glob (`id/prefix*`) > family (`@family`) > guardrail (`id`) > prefix
-//! (`category.*`). The first layer that sets a field wins, and inside a layer the most specific key that sets
-//! a field wins. On the same key, `action_by_kind[kind]` beats `action`. A `protected` variant can only be
-//! strengthened (or set `off`) by keys broader than its exact key.
+//! layer: variant (`id/variant`) > glob (`id/prefix*`) > family in one guardrail (`id/@family`) > family
+//! (`@family`) > guardrail (`id`) > prefix (`category.*`). The first layer that sets a field wins, and inside a
+//! layer the most specific key that sets a field wins. On the same key, `action_by_kind[kind]` beats `action`.
+//! A `protected` variant can only be strengthened (or set `off`) by keys broader than its exact key: a broader
+//! key's threshold above the definition's is skipped.
 
 use std::collections::BTreeMap;
 
@@ -297,12 +298,13 @@ fn key_matches(key: &str, def: &Definition, v: &VariantDef) -> Option<(Specifici
             return None;
         }
         // `secrets.gitleaks/@cloud`: a family inside one guardrail (GUARDRAILS §3, Gitleaks addressing).
+        // It outranks the same family named across guardrails.
         if let Some(fam) = vpart.strip_prefix('@') {
             return v
                 .families
                 .iter()
                 .any(|f| f == fam)
-                .then_some((Specificity::Family, 0));
+                .then_some((Specificity::Family, 1));
         }
         if let Some(prefix) = vpart.strip_suffix('*') {
             return v
@@ -332,7 +334,7 @@ fn layer_keys<'a>(
         .iter()
         .filter_map(|(k, r)| key_matches(k, def, v).map(|(s, len)| (s, std::cmp::Reverse(len), r)))
         .collect();
-    // Longer globs and prefixes are more specific inside their class.
+    // Longer globs and prefixes, and guardrail-scoped families, are more specific inside their class.
     hits.sort_by_key(|h| (h.0, h.1));
     hits.into_iter().map(|(s, _, r)| (s, r)).collect()
 }
@@ -364,7 +366,7 @@ pub fn operator_targets(
 }
 
 /// The variant's confidence threshold: the first key in the chain (operator, then pack; most specific first)
-/// that sets one, else the definition's.
+/// that sets one, else the definition's. A `protected` variant's threshold is only raised by its exact key.
 pub fn threshold(
     op: &BTreeMap<String, RuleSettings>,
     pack: Option<&PackDef>,
@@ -378,7 +380,11 @@ pub fn threshold(
     op_keys
         .iter()
         .chain(pack_keys.iter())
-        .find_map(|(_, r)| r.threshold.map(|t| t as f32))
+        .find_map(|(spec, r)| {
+            r.threshold
+                .map(|t| t as f32)
+                .filter(|t| !v.protected || *spec == Specificity::Variant || *t <= def.threshold)
+        })
         .unwrap_or(def.threshold)
 }
 
@@ -723,5 +729,77 @@ mod tests {
             allowed,
         );
         assert_eq!(r2.per_kind[SpanKind::ToolArgs.idx()].1, Action::Off);
+    }
+
+    /// A variant of the shipped catalogue and its definition.
+    fn variant(gid: &str, vid: &str) -> (&'static Definition, &'static VariantDef) {
+        let cat = registry::catalogue().expect("catalogue");
+        let def = cat.definitions.iter().find(|d| d.id == gid).expect(gid);
+        let v = def.variants.iter().find(|v| v.id == vid).expect(vid);
+        (def, v)
+    }
+
+    #[test]
+    fn guardrail_scoped_family_key_outranks_the_global_family_key() {
+        let (def, v) = variant("secrets.gitleaks", "aws-access-token");
+        let user = |json: &str| {
+            resolve(&rules(json), None, None, def, v, Direction::Send, u16::MAX).per_kind
+                [SpanKind::User.idx()]
+        };
+        assert_eq!(
+            user(
+                r#"{"@cloud": {"action": "log"}, "secrets.gitleaks/@cloud": {"action": "block"}}"#
+            )
+            .1,
+            Action::Block
+        );
+        assert_eq!(
+            user(
+                r#"{"@cloud": {"mode": "monitor"}, "secrets.gitleaks/@cloud": {"mode": "enforce"}}"#
+            )
+            .0,
+            Mode::Enforce
+        );
+        // A field only the global key sets still applies.
+        assert_eq!(
+            user(
+                r#"{"@cloud": {"action": "log"}, "secrets.gitleaks/@cloud": {"mode": "enforce"}}"#
+            ),
+            (Mode::Enforce, Action::Log)
+        );
+        let t = threshold(
+            &rules(
+                r#"{"@cloud": {"threshold": 0.1}, "secrets.gitleaks/@cloud": {"threshold": 0.9}}"#,
+            ),
+            None,
+            def,
+            v,
+        );
+        assert!((t - 0.9).abs() < 1e-6, "{t}");
+    }
+
+    #[test]
+    fn broad_threshold_cannot_weaken_the_protected_header() {
+        let (def, v) = variant("secrets.private-key", "header");
+        assert!(v.protected);
+        for (json, want) in [
+            (r#"{"secrets.*": {"threshold": 1.0}}"#, def.threshold),
+            (
+                r#"{"secrets.private-key": {"threshold": 1.0}}"#,
+                def.threshold,
+            ),
+            // A lower threshold only strengthens detection.
+            (r#"{"secrets.*": {"threshold": 0.5}}"#, 0.5),
+            // The exact key may weaken it.
+            (r#"{"secrets.private-key/header": {"threshold": 1.0}}"#, 1.0),
+            // A refused threshold does not hide a broader key that strengthens.
+            (
+                r#"{"secrets.private-key": {"threshold": 1.0}, "secrets.*": {"threshold": 0.5}}"#,
+                0.5,
+            ),
+        ] {
+            let t = threshold(&rules(json), None, def, v);
+            assert!((t - want).abs() < 1e-6, "{json}: {t}, want {want}");
+        }
     }
 }

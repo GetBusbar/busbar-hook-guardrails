@@ -260,7 +260,8 @@ pub struct Unframeable;
 /// Apply `edits` (sorted, non-overlapping, absolute offsets into `buf`, all at or after `from`) to the
 /// event-stream frames of `buf[from..]`, rebuilding each edited frame's total length and both CRCs.
 /// Bytes before the first whole frame (the rest of a frame already released) are copied unchanged and may
-/// not be edited. An edit outside a whole frame, or one that touches a frame's prelude or CRCs, is refused.
+/// not be edited. An edit outside a whole frame, one that touches a frame's prelude or CRCs, or one in a frame
+/// whose message CRC does not match its bytes is refused. Unedited frames are copied byte for byte, corrupt or not.
 pub fn rebuild_event_stream(
     buf: &[u8],
     from: usize,
@@ -292,6 +293,11 @@ pub fn rebuild_event_stream(
             out.extend_from_slice(&buf[s..e]);
             pos = e;
             continue;
+        }
+        // Rebuilding writes a fresh message CRC, which would vouch for a payload that arrived corrupt.
+        let message_crc = u32::from_be_bytes(buf[body_end..e].try_into().map_err(|_| Unframeable)?);
+        if crc32(&buf[s..body_end]) != message_crc {
+            return Err(Unframeable);
         }
         if mine
             .iter()
@@ -496,6 +502,31 @@ mod tests {
         assert_eq!(
             Framing::detect("text/event-stream", p, b"\"x\"}", b""),
             Framing::Sse
+        );
+    }
+
+    #[test]
+    fn a_corrupt_frame_is_copied_unchanged_but_never_edited() {
+        let payload = br#"{"t":"abc"}"#;
+        let mut corrupt = frame(payload);
+        // One payload byte outside the edited range changes; the message CRC is left as it was.
+        corrupt[12 + 2] ^= 1;
+        let s = 12 + br#"{"t":""#.len();
+        assert_eq!(
+            rebuild_event_stream(&corrupt, 0, &[edit(s, s + 3, b"x")]),
+            Err(Unframeable)
+        );
+        assert_eq!(
+            rebuild_event_stream(&corrupt, 0, &[]),
+            Ok(corrupt.clone()),
+            "an unedited frame is copied byte for byte"
+        );
+        // An intact frame before the corrupt one is still editable.
+        let buf = [frame(payload), corrupt.clone()].concat();
+        let want = [frame(br#"{"t":"x"}"#), corrupt].concat();
+        assert_eq!(
+            rebuild_event_stream(&buf, 0, &[edit(s, s + 3, b"x")]),
+            Ok(want)
         );
     }
 }

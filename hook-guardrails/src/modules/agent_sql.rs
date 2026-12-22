@@ -6,8 +6,12 @@
 //! A bounded, allocation-light SQL tokenizer that understands quoted text, comments (`--`, `/* */`, MySQL
 //! `/*! */`) and statement separators, plus a handful of shape rules per statement. It is not a parser:
 //! a statement is recognised only at its start and only when it looks like SQL, so prose is left alone.
-//! SQL inside JSON string values, unterminated quotes (injection fragments) and `EXEC('...')` strings is
-//! analysed by recursing into the string (depth-limited). Work is linear in the input times a small depth.
+//! SQL inside JSON string values, unterminated quotes (injection fragments) and dynamic SQL strings
+//! (`EXEC('...')`, `sp_executesql N'...'`, `DO '...'`) is analysed by recursing into the string (depth-limited).
+//! Text the dialects read differently is read once per dialect family (see `Reading`). Work is linear in the
+//! input times a small depth.
+//!
+//! Not detected: a bare `DELETE users` with neither FROM nor WHERE, which reads like prose.
 
 use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
@@ -126,6 +130,41 @@ enum Tk {
     Punct,
 }
 
+/// How one pass reads the text where the SQL dialects differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// MySQL and MariaDB: a backslash escapes in every string, `#` and executable comments are read, a block
+    /// comment ends at the first closer and `$tag$` is a name.
+    MySql,
+    /// Standard SQL and PostgreSQL: a backslash escapes only in `E'...'`, block comments nest and
+    /// `$tag$...$tag$` is a string.
+    Standard,
+    /// SQL Server: `Standard`, with `[...]` a quoted name, `$tag$` a name and a backslash ordinary in every
+    /// `'...'`, also right after a word `e`.
+    Bracket,
+    /// SQLite and Oracle: `Bracket`, with a block comment that ends at the first closer.
+    Flat,
+}
+
+impl Reading {
+    /// Whether block comments nest.
+    fn nests(self) -> bool {
+        matches!(self, Reading::Standard | Reading::Bracket)
+    }
+    /// Whether `[...]` is a quoted name.
+    fn brackets(self) -> bool {
+        matches!(self, Reading::Bracket | Reading::Flat)
+    }
+}
+
+/// The other readings a pass found the text to need.
+#[derive(Clone, Copy, Default)]
+struct Differs {
+    standard: bool,
+    bracket: bool,
+    flat: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Tok {
     k: Tk,
@@ -155,35 +194,38 @@ impl Tok {
             && self.lcl >= p.len()
             && &self.lc[..p.len()] == p.as_bytes()
     }
-    /// The last dot-separated part of a word (`xp_cmdshell` in `master..xp_cmdshell` or
-    /// `master.dbo.xp_cmdshell`), as written; empty for other tokens.
+    /// A closed quoted token that can be a name: `"f"`, `` `f` `` or `[f]`.
+    fn is_quoted_name(&self) -> bool {
+        self.k == Tk::Str && self.closed && matches!(self.q, b'"' | b'`' | b'[')
+    }
+    /// The last dot-separated part of a word or quoted name (`xp_cmdshell` in `master..xp_cmdshell`,
+    /// `master.dbo.xp_cmdshell` or `[xp_cmdshell]`), as written; empty for other tokens.
     fn last_part<'a>(&self, t: &'a [u8]) -> &'a [u8] {
-        if self.k != Tk::Word {
-            return &[];
-        }
-        let w = &t[self.s..self.e];
-        match w.iter().rposition(|&c| c == b'.') {
-            Some(p) => &w[p + 1..],
-            None => w,
+        if self.k == Tk::Word {
+            last_dotted(&t[self.s..self.e])
+        } else if self.is_quoted_name() {
+            last_dotted(&t[self.cs..self.ce])
+        } else {
+            &[]
         }
     }
-    /// The word, or its last dot-separated part, is `w` (lowercase), in any case.
+    /// The word or quoted name, or its last dot-separated part, is `w` (lowercase), in any case.
     fn is_name(&self, t: &[u8], w: &str) -> bool {
         self.last_part(t).eq_ignore_ascii_case(w.as_bytes())
-    }
-    /// A dot-separated part of the word starts with `p` (lowercase), in any case: `utl_file.fopen`,
-    /// `sys.utl_file.fopen`.
-    fn part_starts(&self, t: &[u8], p: &str) -> bool {
-        self.k == Tk::Word
-            && t[self.s..self.e].split(|&c| c == b'.').any(|part| {
-                part.len() >= p.len() && part[..p.len()].eq_ignore_ascii_case(p.as_bytes())
-            })
     }
     fn is_p(&self, b: u8) -> bool {
         self.k == Tk::Punct && self.q == b
     }
     fn nameish(&self) -> bool {
         self.k == Tk::Word || (self.k == Tk::Str && self.q != b'\'')
+    }
+}
+
+/// The last dot-separated part of a name.
+fn last_dotted(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&c| c == b'.') {
+        Some(p) => &name[p + 1..],
+        None => name,
     }
 }
 
@@ -223,22 +265,71 @@ fn dollar_quote_delim(t: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// The end of the block comment that opens at `open`, where comments nest, and whether another opens in it.
+fn nested_comment_end(t: &[u8], open: usize) -> (usize, bool) {
+    let mut depth = 0usize;
+    let mut inner = false;
+    let mut j = open;
+    while let Some(p) = memchr::memchr2(b'/', b'*', &t[j..]) {
+        j += p;
+        match t.get(j..j + 2) {
+            Some(b"/*") => {
+                inner |= depth > 0;
+                depth += 1;
+                j += 2;
+            }
+            Some(b"*/") => {
+                depth = depth.saturating_sub(1);
+                j += 2;
+                if depth == 0 {
+                    return (j, inner);
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    (t.len(), inner)
+}
+
+/// The `]` that closes a bracket-quoted name whose content starts at `from`; `]]` is a literal `]`.
+fn bracket_close(t: &[u8], from: usize) -> Option<usize> {
+    let mut j = from;
+    loop {
+        j += memchr::memchr(b']', t.get(j..)?)?;
+        if t.get(j + 1) != Some(&b']') {
+            return Some(j);
+        }
+        j += 2;
+    }
+}
+
+/// Whether a bracket-quoted name holds a byte that opens a string or a comment for a reading that does not
+/// know bracket quotes.
+fn can_hide_text(name: &[u8]) -> bool {
+    name.iter()
+        .any(|c| matches!(c, b'\'' | b'"' | b'`' | b'#' | b'$'))
+        || name.windows(2).any(|w| w == b"--" || w == b"/*")
+}
+
 /// Tokens from `from`, one batch: up to the first `;` after `MAX_TOKENS` tokens.
-/// `standard`: a backslash is an ordinary byte in `'...'` (standard SQL, PostgreSQL, SQLite, SQL Server, Oracle)
-/// instead of an escape (MySQL), `--` is always a line comment (MySQL needs whitespace or a control
-/// character after it), and an executable comment (`/*! */`, `/*M! */`) is an ordinary comment. Returns the
-/// tokens, where the next batch starts, and whether a `\'` was seen in a `'...'` literal, a `--` that MySQL
-/// does not read as a comment, a `#` or an executable comment (the two readings differ).
+/// In the MySQL reading a backslash escapes in every string, `--` is a comment only before whitespace or a
+/// control character, and the content of an executable comment (`/*! */`, `/*M! */`) is code. In the others a
+/// backslash is an ordinary byte in `'...'` (but an escape in the standard reading's `E'...'`), `--` is always a
+/// line comment, and an executable comment is an ordinary one. Returns the tokens, where the next batch starts, and
+/// which other readings would see other tokens.
 fn tokenize(
     t: &[u8],
     from: usize,
-    standard: bool,
+    reading: Reading,
     budget_exhausted: &mut bool,
-) -> (Vec<Tok>, usize, bool) {
+) -> (Vec<Tok>, usize, Differs) {
     let n = t.len();
     let mut v: Vec<Tok> = Vec::new();
     let mut i = from;
-    let mut ambiguous = false;
+    let standard = reading != Reading::MySql;
+    let mut differs = Differs::default();
+    // No `[` before this offset needs another look for its closer.
+    let mut bracket_seen = 0usize;
     let blank = |k: Tk, s: usize, e: usize, q: u8| Tok {
         k,
         s,
@@ -270,12 +361,12 @@ fn tokenize(
                 i = memchr::memchr2(b'\r', b'\n', &t[i..]).map_or(n, |p| i + p + 1);
                 continue;
             }
-            ambiguous = true;
+            differs.standard = true;
         }
         if b == b'#' {
-            // MySQL/MariaDB line comment; PostgreSQL uses `#` as a JSONB/bitwise operator, so mark
-            // ambiguous and scan under both dialect readings.
-            ambiguous = true;
+            // MySQL/MariaDB line comment; PostgreSQL uses `#` as a JSONB/bitwise operator, so the text is
+            // scanned under both readings.
+            differs.standard = true;
             if !standard {
                 i = memchr::memchr(b'\n', &t[i..]).map_or(n, |p| i + p + 1);
                 continue;
@@ -285,7 +376,7 @@ fn tokenize(
             // MySQL and MariaDB run the content of an executable comment; every other dialect skips it.
             if !standard && t.get(i + 2) == Some(&b'!') {
                 // MySQL executable comment: its content is code.
-                ambiguous = true;
+                differs.standard = true;
                 i += 3;
                 while i < n && t[i].is_ascii_digit() {
                     i += 1;
@@ -294,47 +385,96 @@ fn tokenize(
             }
             if !standard && t.get(i + 2) == Some(&b'M') && t.get(i + 3) == Some(&b'!') {
                 // MariaDB executable comment (`/*M!100100 ... */`): its content is code.
-                ambiguous = true;
+                differs.standard = true;
                 i += 4;
                 while i < n && t[i].is_ascii_digit() {
                     i += 1;
                 }
                 continue;
             }
-            i = memchr::memmem::find(&t[i + 2..], b"*/").map_or(n, |p| i + 2 + p + 2);
+            if reading.nests() {
+                let (end, inner) = nested_comment_end(t, i);
+                // Where comments do not nest, this one ends at its first closer.
+                differs.flat |= inner;
+                i = end;
+                continue;
+            }
+            match memchr::memmem::find(&t[i + 2..], b"*/") {
+                Some(p) => {
+                    let star = i + 2 + p;
+                    // Another opener before the closer (`/*/*/` counts): where comments nest, this one goes on.
+                    // SQLite and Oracle end it here too, but read what follows unlike MySQL.
+                    if memchr::memmem::find(&t[i + 2..=star], b"/*").is_some() {
+                        differs.standard = true;
+                        differs.flat = true;
+                    }
+                    i = star + 2;
+                }
+                None => i = n,
+            }
             continue;
         }
         if b == b'*' && t.get(i + 1) == Some(&b'/') {
             i += 2;
             continue;
         }
+        let mut dollar_name = false;
         if b == b'$' {
             if let Some(delim_end) = dollar_quote_delim(t, i) {
-                let delim = &t[i..delim_end];
-                let (ce, e, closed) = match memchr::memmem::find(&t[delim_end..], delim) {
-                    Some(rel) => (delim_end + rel, delim_end + rel + delim.len(), true),
-                    None => (n, n, false),
-                };
-                let mut tok = blank(Tk::Str, i, e, b'$');
-                tok.cs = delim_end;
-                tok.ce = ce;
-                tok.closed = closed;
-                v.push(tok);
-                i = e;
-                continue;
+                // Only PostgreSQL quotes with `$tag$`: SQLite reads a parameter there and MySQL a name. The two
+                // differ on backslashes, so SQLite needs the bracket reading.
+                let tagged = delim_end > i + 2;
+                differs.standard |= tagged;
+                differs.bracket |= tagged;
+                if reading == Reading::Standard || !tagged {
+                    let delim = &t[i..delim_end];
+                    let (ce, e, closed) = match memchr::memmem::find(&t[delim_end..], delim) {
+                        Some(rel) => (delim_end + rel, delim_end + rel + delim.len(), true),
+                        None => (n, n, false),
+                    };
+                    let mut tok = blank(Tk::Str, i, e, b'$');
+                    tok.cs = delim_end;
+                    tok.ce = ce;
+                    tok.closed = closed;
+                    v.push(tok);
+                    i = e;
+                    continue;
+                }
+                dollar_name = true;
+            }
+        }
+        if b == b'[' && i >= bracket_seen {
+            let close = bracket_close(t, i + 1);
+            bracket_seen = close.unwrap_or(n);
+            if let Some(close) = close {
+                if reading.brackets() {
+                    let mut tok = blank(Tk::Str, i, close + 1, b);
+                    tok.cs = i + 1;
+                    tok.ce = close;
+                    v.push(tok);
+                    i = close + 1;
+                    continue;
+                }
+                differs.bracket |= can_hide_text(&t[i + 1..close]);
             }
         }
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
+            // PostgreSQL's `E'...'` takes backslash escapes. A `'` with a word right before it is its prefix.
+            // SQL Server and SQLite read a column `e` there, with the string as its alias.
+            let e_string = q == b'\'' && v.last().is_some_and(|k| k.is("e") && k.e == i);
+            let literal_backslash =
+                standard && q == b'\'' && !(e_string && reading == Reading::Standard);
             let mut j = i + 1;
             let (ce, e, closed) = loop {
                 if j >= n {
                     break (n, n, false);
                 }
                 let c = t[j];
-                if c == b'\\' && q != b'`' && !(standard && q == b'\'') {
+                if c == b'\\' && q != b'`' && !literal_backslash {
                     if q == b'\'' && t.get(j + 1) == Some(&q) {
-                        ambiguous = true;
+                        differs.standard = true;
+                        differs.bracket |= e_string;
                     }
                     j += 2;
                     continue;
@@ -356,7 +496,7 @@ fn tokenize(
             i = e.max(i + 1);
             continue;
         }
-        if word_start(b) {
+        if word_start(b) || dollar_name {
             let mut j = i + 1;
             while j < n && word_cont(t[j]) {
                 j += 1;
@@ -382,7 +522,7 @@ fn tokenize(
         v.push(blank(Tk::Punct, i, i + 1, b));
         i += 1;
     }
-    (v, i.min(n), ambiguous)
+    (v, i.min(n), differs)
 }
 
 /// Statement state carried from one token batch to the next.
@@ -393,12 +533,21 @@ struct Stmts {
     semi: Option<usize>,
 }
 
-/// Analyse `t` (at `base` in the scan text). Read the MySQL way first; when that reading differs from standard
-/// SQL's (a `\'`, a `--` not followed by whitespace, a `#` or an executable comment), read it the standard way
-/// too, so neither dialect hides a statement.
+/// Analyse `t` (at `base` in the scan text). Read the MySQL way first; when that reading differs from another
+/// dialect's (see `Differs`), read it that way too, so no dialect hides a statement.
 fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>, budget_exhausted: &mut bool) {
-    if analyse_as(t, base, depth, false, hits, budget_exhausted) {
-        analyse_as(t, base, depth, true, hits, budget_exhausted);
+    let mysql = analyse_as(t, base, depth, Reading::MySql, hits, budget_exhausted);
+    let (mut bracket, mut flat) = (mysql.bracket, mysql.flat);
+    if mysql.standard {
+        let d = analyse_as(t, base, depth, Reading::Standard, hits, budget_exhausted);
+        bracket |= d.bracket;
+        flat |= d.flat;
+    }
+    if bracket {
+        flat |= analyse_as(t, base, depth, Reading::Bracket, hits, budget_exhausted).flat;
+    }
+    if flat {
+        analyse_as(t, base, depth, Reading::Flat, hits, budget_exhausted);
     }
 }
 
@@ -406,30 +555,32 @@ fn analyse_as(
     t: &[u8],
     base: usize,
     depth: u32,
-    standard: bool,
+    reading: Reading,
     hits: &mut Vec<Hit>,
     budget_exhausted: &mut bool,
-) -> bool {
+) -> Differs {
     let mut stmts = Stmts {
         shaped: 0,
         semi: None,
     };
-    let mut ambiguous = false;
+    let mut differs = Differs::default();
     let mut from = 0usize;
     while from < t.len() {
         if hits.len() >= MAX_FINDINGS {
             *budget_exhausted = true;
             break;
         }
-        let (toks, next, amb) = tokenize(t, from, standard, budget_exhausted);
-        ambiguous |= amb;
+        let (toks, next, d) = tokenize(t, from, reading, budget_exhausted);
+        differs.standard |= d.standard;
+        differs.bracket |= d.bracket;
+        differs.flat |= d.flat;
         analyse_toks(t, &toks, base, depth, &mut stmts, hits, budget_exhausted);
         if *budget_exhausted || next <= from {
             break;
         }
         from = next;
     }
-    ambiguous
+    differs
 }
 
 fn unescape_sql(raw: &[u8], mut escapes: Option<&mut Vec<crate::json::EscRun>>) -> Vec<u8> {
@@ -524,14 +675,31 @@ fn analyse_toks(
     budget_exhausted: &mut bool,
 ) {
     // Strings that hold SQL of their own, and the injection form `' OR '1'='1`.
+    // The first token of the statement that is not punctuation.
+    let mut first: Option<usize> = None;
+    // `sp_executesql` was seen in the statement, and no string after it yet.
+    let mut sp_call = false;
     for (i, k) in toks.iter().enumerate() {
         if hits.len() >= MAX_FINDINGS {
             *budget_exhausted = true;
             return;
         }
-        if k.k != Tk::Str || k.q == b'`' {
+        if k.is_p(b';') {
+            first = None;
+            sp_call = false;
             continue;
         }
+        if first.is_none() && k.k != Tk::Punct {
+            first = Some(i);
+        }
+        let names_sp = k.is_name(t, "sp_executesql");
+        // A closed quoted name holds no SQL. An unterminated backtick is analysed like any open quote.
+        if k.k != Tk::Str || (matches!(k.q, b'`' | b'[') && k.closed) {
+            sp_call |= names_sp;
+            continue;
+        }
+        // The first string after `sp_executesql` is the statement it runs.
+        let sp_statement = std::mem::replace(&mut sp_call, names_sp);
         let content = &t[k.cs..k.ce];
         if content.is_empty() {
             continue;
@@ -553,9 +721,12 @@ fn analyse_toks(
                     || p.is_name(t, "sp_executesql")
             })
         } else {
-            toks[i.saturating_sub(3)..i]
-                .iter()
-                .any(|p| p.is("exec") || p.is("execute") || p.is_name(t, "sp_executesql"))
+            sp_statement
+                || is_stmt_argument(toks, i)
+                || first.is_some_and(|f| is_do_body(toks, f, i))
+                || toks[i.saturating_sub(3)..i]
+                    .iter()
+                    .any(|p| p.is("exec") || p.is("execute"))
         };
         if should_recurse {
             if depth >= MAX_DEPTH {
@@ -575,7 +746,7 @@ fn analyse_toks(
                 && content[p..p + 2].eq_ignore_ascii_case(b"or")
                 && content.get(p + 2).is_none_or(|&c| !word_cont(c))
             {
-                if let Some(e) = taut_core(t, k.cs + p + 2) {
+                if let Some(e) = taut_core(t, k.cs + p + 2, k.ce) {
                     push_hit(
                         hits,
                         Hit {
@@ -592,16 +763,46 @@ fn analyse_toks(
     }
 
     // Word-level checks: tautologies and file/OS access.
+    let mut at_start = true;
+    let mut exec_stmt = false;
     for (i, k) in toks.iter().enumerate() {
         if hits.len() >= MAX_FINDINGS {
             *budget_exhausted = true;
             return;
         }
+        if k.is_p(b';') {
+            at_start = true;
+            exec_stmt = false;
+            continue;
+        }
+        if at_start && k.k != Tk::Punct {
+            at_start = false;
+            exec_stmt = k.is("exec") || k.is("execute");
+        }
+        if k.k == Tk::Str {
+            // A quoted name counts only where it is called, so a plain string value is left alone.
+            if k.is_quoted_name()
+                && (exec_stmt || in_call_position(t, toks, i))
+                && is_file_os_name(&t[k.cs..k.ce])
+            {
+                push_hit(
+                    hits,
+                    Hit {
+                        variant: V_FILE,
+                        s: base + k.s,
+                        e: base + k.e,
+                        conf: 0.95,
+                    },
+                    budget_exhausted,
+                );
+            }
+            continue;
+        }
         if k.k != Tk::Word {
             continue;
         }
         if k.is("or") {
-            if let Some(e) = taut_core(t, k.e) {
+            if let Some((e, _)) = taut_toks(t, toks, skip_open(toks, i + 1)) {
                 push_hit(
                     hits,
                     Hit {
@@ -617,37 +818,7 @@ fn analyse_toks(
         }
         let next = toks.get(i + 1);
         let mut end: Option<usize> = None;
-        const FUNCS: [&str; 18] = [
-            "xp_cmdshell",
-            "xp_dirtree",
-            "xp_fileexist",
-            "xp_regread",
-            "xp_regwrite",
-            "xp_regdeletekey",
-            "xp_subdirs",
-            "xp_servicecontrol",
-            "xp_availablemedia",
-            "sp_oacreate",
-            "sp_oamethod",
-            "pg_read_file",
-            "pg_read_binary_file",
-            "pg_ls_dir",
-            "lo_import",
-            "lo_export",
-            "openrowset",
-            "opendatasource",
-        ];
-        // Schema- or database-qualified names count too: `master..xp_cmdshell`, `pg_catalog.pg_read_file`.
-        // The last part is found once per word, not once per name.
-        let last = k.last_part(t);
-        let named = |f: &str| last.eq_ignore_ascii_case(f.as_bytes());
-        if FUNCS.iter().any(|&f| named(f))
-            || named("sys_exec")
-            || named("sys_eval")
-            || k.part_starts(t, "utl_file")
-            || k.part_starts(t, "utl_http")
-            || k.part_starts(t, "utl_tcp")
-            || k.part_starts(t, "utl_smtp")
+        if is_file_os_name(&t[k.s..k.e])
             || (k.is("load_file") && next.is_some_and(|n| n.is_p(b'(')))
         {
             end = Some(k.e);
@@ -716,6 +887,77 @@ fn analyse_toks(
     stmts.semi = toks.last().filter(|k| k.is_p(b';')).map(|k| k.s);
 }
 
+/// Where the literal at `i` starts: at its `N` or `E` prefix, when one touches it.
+fn literal_start(toks: &[Tok], i: usize) -> usize {
+    match i.checked_sub(1) {
+        Some(p) if toks[p].e == toks[i].s && (toks[p].is("n") || toks[p].is("e")) => p,
+        _ => i,
+    }
+}
+
+/// Whether the string at `i` is the value of `@stmt`, the statement argument of `sp_executesql`.
+fn is_stmt_argument(toks: &[Tok], i: usize) -> bool {
+    let p = literal_start(toks, i);
+    p >= 2 && toks[p - 1].is_p(b'=') && toks[p - 2].is("@stmt")
+}
+
+/// Whether the string at `i` is the code of a PostgreSQL `DO '...'` or `DO LANGUAGE name '...'` whose first
+/// token is at `first`.
+fn is_do_body(toks: &[Tok], first: usize, i: usize) -> bool {
+    toks[first].is("do") && (literal_start(toks, i) == first + 1 || toks[first + 1].is("language"))
+}
+
+/// Whether the quoted name at `i` is called or qualified: `"f"(`, `"pkg".f`, `schema."f"`.
+fn in_call_position(t: &[u8], toks: &[Tok], i: usize) -> bool {
+    let after = toks
+        .get(i + 1)
+        .is_some_and(|k| k.is_p(b'(') || k.is_p(b'.'));
+    let before = i
+        .checked_sub(1)
+        .is_some_and(|p| toks[p].is_p(b'.') || (toks[p].k == Tk::Word && t[toks[p].e - 1] == b'.'));
+    after || before
+}
+
+/// Whether a name, quotes removed, is a function, procedure or package that reaches files or the OS. Schema-
+/// or database-qualified names count too: `master..xp_cmdshell`, `pg_catalog.pg_read_file`,
+/// `sys.utl_file.fopen`.
+fn is_file_os_name(name: &[u8]) -> bool {
+    const FUNCS: [&str; 20] = [
+        "xp_cmdshell",
+        "xp_dirtree",
+        "xp_fileexist",
+        "xp_regread",
+        "xp_regwrite",
+        "xp_regdeletekey",
+        "xp_subdirs",
+        "xp_servicecontrol",
+        "xp_availablemedia",
+        "sp_oacreate",
+        "sp_oamethod",
+        "pg_read_file",
+        "pg_read_binary_file",
+        "pg_ls_dir",
+        "lo_import",
+        "lo_export",
+        "openrowset",
+        "opendatasource",
+        "sys_exec",
+        "sys_eval",
+    ];
+    const PACKAGES: [&str; 4] = ["utl_file", "utl_http", "utl_tcp", "utl_smtp"];
+    // The last part is found once per name, not once per function.
+    let last = last_dotted(name);
+    FUNCS
+        .iter()
+        .any(|f| last.eq_ignore_ascii_case(f.as_bytes()))
+        || name.split(|&c| c == b'.').any(|part| {
+            PACKAGES.iter().any(|p| {
+                part.get(..p.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(p.as_bytes()))
+            })
+        })
+}
+
 fn is_objtype(k: &Tok) -> bool {
     const OBJ: [&str; 28] = [
         "table",
@@ -765,15 +1007,120 @@ fn find0(st: &[Tok], from: usize, w: &str) -> Option<usize> {
     None
 }
 
-/// DELETE/UPDATE with no WHERE, or a WHERE that is always true.
+/// DELETE/UPDATE with no WHERE, or a WHERE that is always true: every condition joined by a leading `AND` is.
 fn unbounded(t: &[u8], st: &[Tok]) -> bool {
-    match find0(st, 0, "where") {
-        None => true,
-        Some(j) => match taut_core(t, st[j].e) {
-            Some(e) => st.iter().find(|k| k.s >= e).is_none_or(|k| !k.is("and")),
-            None => false,
-        },
+    let Some(j) = find0(st, 0, "where") else {
+        return true;
+    };
+    let mut i = j + 1;
+    let mut open = 0usize;
+    loop {
+        let cond = skip_open(st, i);
+        open += cond - i;
+        let Some((_, next)) = taut_toks(t, st, cond) else {
+            return false;
+        };
+        i = next;
+        while open > 0 && st.get(i).is_some_and(|k| k.is_p(b')')) {
+            open -= 1;
+            i += 1;
+        }
+        if st.get(i).is_none_or(|k| !k.is("and")) {
+            return true;
+        }
+        i += 1;
     }
+}
+
+/// The name at `i`, of dot-separated parts that may be quoted or left out (`master..[xp_cmdshell]`): the token
+/// that holds its last part, and the index of the token after it.
+fn dotted_name<'a>(t: &[u8], st: &'a [Tok], i: usize) -> Option<(&'a Tok, usize)> {
+    let mut last = st.get(i).filter(|k| k.nameish())?;
+    let mut i = i + 1;
+    loop {
+        // The dots before a quoted part end a word (`a."b"`) or are tokens of their own (`"a"."b"`).
+        let dots = st[i..].iter().take_while(|k| k.is_p(b'.')).count();
+        if dots == 0 && !(last.k == Tk::Word && t[last.e - 1] == b'.') {
+            break;
+        }
+        let Some(part) = st.get(i + dots).filter(|k| k.nameish()) else {
+            break;
+        };
+        last = part;
+        i += dots + 1;
+    }
+    Some((last, i))
+}
+
+/// The table name at `i`: an optional `ONLY`, dot-separated parts that may be quoted, and PostgreSQL's optional
+/// `*`. Returns where the name ends in the text and the index of the token after it.
+fn table_name(t: &[u8], st: &[Tok], i: usize) -> Option<(usize, usize)> {
+    let mut i = i;
+    if st.get(i).is_some_and(|k| k.is("only")) && st.get(i + 1).is_some_and(Tok::nameish) {
+        i += 1;
+    }
+    let (last, mut i) = dotted_name(t, st, i)?;
+    if st.get(i).is_some_and(|k| k.is_p(b'*')) {
+        i += 1;
+    }
+    Some((last.e, i))
+}
+
+/// `TRUNCATE` without TABLE, its first name at `i`: where that name ends, when the rest of the statement is a
+/// list of tables and PostgreSQL's options and nothing else, so prose is left alone.
+fn truncate_target(t: &[u8], st: &[Tok], i: usize) -> Option<usize> {
+    let (end, mut i) = table_name(t, st, i)?;
+    while st.get(i).is_some_and(|k| k.is_p(b',')) {
+        i = table_name(t, st, i + 1)?.1;
+    }
+    if st
+        .get(i)
+        .is_some_and(|k| k.is("restart") || k.is("continue"))
+        && st.get(i + 1).is_some_and(|k| k.is("identity"))
+    {
+        i += 2;
+    }
+    if st
+        .get(i)
+        .is_some_and(|k| k.is("cascade") || k.is("restrict"))
+    {
+        i += 1;
+    }
+    (i == st.len()).then_some(end)
+}
+
+/// Where the table name of a `DELETE` ends, `i` being the token after the verb: past MySQL's modifiers and SQL
+/// Server's `TOP (n) [PERCENT]`, the token after `FROM`. Without FROM (SQL Server, Oracle) a name counts only
+/// when WHERE follows it, so prose is left alone; a bare `DELETE users` is not detected.
+fn delete_target(t: &[u8], st: &[Tok], i: usize) -> Option<usize> {
+    let mut i = i;
+    while st
+        .get(i)
+        .is_some_and(|k| k.is("low_priority") || k.is("quick") || k.is("ignore"))
+    {
+        i += 1;
+    }
+    if st.get(i).is_some_and(|k| k.is("top")) && st.get(i + 1).is_some_and(|k| k.is_p(b'(')) {
+        i += 2;
+        let mut depth = 1usize;
+        while depth > 0 {
+            let k = st.get(i)?;
+            if k.is_p(b'(') {
+                depth += 1;
+            } else if k.is_p(b')') {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        if st.get(i).is_some_and(|k| k.is("percent")) {
+            i += 1;
+        }
+    }
+    if st.get(i)?.is("from") {
+        return st.get(i + 1).map(|k| k.e);
+    }
+    let (end, next) = table_name(t, st, i)?;
+    st.get(next).is_some_and(|k| k.is("where")).then_some(end)
 }
 
 /// Classify one statement. Returns the index of its first word when it has the shape of SQL.
@@ -836,11 +1183,13 @@ fn classify_non_begin(
     }
     if v.is("truncate") {
         let n = nx?;
-        if n.is("table") || (st.len() == fi + 2 && n.nameish()) {
-            push(V_DDL, v.s, n.e, 0.9);
-            return Some(fi);
-        }
-        return None;
+        let end = if n.is("table") {
+            n.e
+        } else {
+            truncate_target(t, st, fi + 1)?
+        };
+        push(V_DDL, v.s, end, 0.9);
+        return Some(fi);
     }
     if v.is("alter") {
         let n = nx?;
@@ -858,13 +1207,9 @@ fn classify_non_begin(
         return None;
     }
     if v.is("delete") {
-        let n = nx?;
-        if !n.is("from") {
-            return None;
-        }
-        let tbl = st.get(fi + 2)?;
+        let end = delete_target(t, st, fi + 1)?;
         if unbounded(t, st) {
-            push(V_DML, v.s, tbl.e, 0.85);
+            push(V_DML, v.s, end, 0.85);
         }
         return Some(fi);
     }
@@ -932,7 +1277,11 @@ fn classify_non_begin(
         let n = nx?;
         let from = st[fi + 1..].iter().any(|k| k.is("from"));
         let call = n.k == Tk::Word && st.get(fi + 2).is_some_and(|k| k.is_p(b'('));
-        if from || call || n.k == Tk::Num || n.k == Tk::Str || n.is_p(b'*') || n.starts("@") {
+        // A string with a prefix that touches it: `E'...'`, `N'...'`, `B'...'`, `X'...'`.
+        let prefixed = ["e", "n", "b", "x"].iter().any(|p| n.is(p))
+            && st.get(fi + 2).is_some_and(|k| k.k == Tk::Str && k.s == n.e);
+        let value = n.k == Tk::Num || n.k == Tk::Str || n.starts("@") || n.starts("$");
+        if from || call || prefixed || value || n.is_p(b'*') {
             return Some(fi);
         }
         return None;
@@ -1037,8 +1386,8 @@ fn classify_non_begin(
     }
     if v.is("exec") || v.is("execute") {
         let n = nx?;
-        // A system procedure, also when qualified: `master..xp_cmdshell`, `dbo.sp_executesql`.
-        let callee = n.last_part(t);
+        // A system procedure, also when qualified or quoted: `master..xp_cmdshell`, `dbo.[sp_executesql]`.
+        let callee = dotted_name(t, st, fi + 1).map_or(&b""[..], |(k, _)| k.last_part(t));
         let system = callee.len() >= 3
             && (callee[..3].eq_ignore_ascii_case(b"sp_")
                 || callee[..3].eq_ignore_ascii_case(b"xp_"));
@@ -1064,18 +1413,27 @@ enum Od {
     Word,
 }
 
+/// The first byte from `i` on, before `lim`, that is not white space or in a comment (`/* */`, or `--` or `#` up
+/// to the end of the line). A comment that does not end before `lim` is not skipped.
 fn skip_ws(t: &[u8], mut i: usize, lim: usize) -> usize {
     loop {
         while i < lim && t[i] <= b' ' {
             i += 1;
         }
-        if i + 1 < lim && t[i] == b'/' && t[i + 1] == b'*' {
-            match memchr::memmem::find(&t[i + 2..lim], b"*/") {
-                Some(p) => i = i + 2 + p + 2,
-                None => return lim,
-            }
-        } else {
+        if i >= lim {
             return i;
+        }
+        let rest = &t[i..lim];
+        let comment = if rest.starts_with(b"/*") {
+            memchr::memmem::find(&rest[2..], b"*/").map(|p| p + 4)
+        } else if rest.starts_with(b"--") || rest[0] == b'#' {
+            memchr::memchr2(b'\r', b'\n', rest).map(|p| p + 1)
+        } else {
+            None
+        };
+        match comment {
+            Some(len) => i += len,
+            None => return i,
         }
     }
 }
@@ -1190,29 +1548,82 @@ fn canonical_num(b: &[u8]) -> (&[u8], &[u8]) {
     (int, frac)
 }
 
-/// Parses an always-true condition starting at `pos` (just after `OR` or `WHERE`) and returns its end:
-/// `1=1`, `'a'='a'`, `'1'='1` (the application's closing quote), `1<2`, `2<>3`, `x LIKE x`, `true`.
-fn taut_core(t: &[u8], pos: usize) -> Option<usize> {
-    let lim = t.len().min(pos.saturating_add(TAUT_WINDOW));
-    if pos >= lim {
-        return None;
-    }
-    let mut i = skip_ws(t, pos, lim);
+/// Parses an always-true condition that starts at `pos`, just after an `OR` inside a string that ends at
+/// `end`, and returns where it ends: `1=1`, `'a'='a'`, `'1'='1` (the application's closing quote), `1<2`,
+/// `2<>3`, `x LIKE x`, `true`. It reads bytes, not tokens, because it may leave the string. White space and
+/// comments between the `OR` and the end of the string do not use up the window.
+fn taut_core(t: &[u8], pos: usize, end: usize) -> Option<usize> {
+    let from = skip_ws(t, pos, end);
+    let lim = t.len().min(from.saturating_add(TAUT_WINDOW));
+    let mut i = skip_ws(t, from, lim);
     if i < lim && t[i] == b'(' {
         i = skip_ws(t, i + 1, lim);
     }
     let (lk, ls, le, lend) = operand(t, i, lim)?;
     let l = &t[ls..le];
-    let j = skip_ws(t, lend, lim);
-    let Some((op, after)) = parse_op(t, j, lim) else {
-        if lk == Od::Word && l.eq_ignore_ascii_case(b"true") {
-            return Some(lend);
-        }
-        return None;
+    let Some((op, after)) = parse_op(t, skip_ws(t, lend, lim), lim) else {
+        return is_true(lk, l).then_some(lend);
     };
-    let i2 = skip_ws(t, after, lim);
-    let (rk, rs, re, rend) = operand(t, i2, lim)?;
-    let r = &t[rs..re];
+    let (rk, rs, re, rend) = operand(t, skip_ws(t, after, lim), lim)?;
+    always_true((lk, l), op, (rk, &t[rs..re])).then_some(rend)
+}
+
+/// The index of the first token from `i` on that is not a `(`.
+fn skip_open(toks: &[Tok], i: usize) -> usize {
+    let mut i = i;
+    while toks.get(i).is_some_and(|k| k.is_p(b'(')) {
+        i += 1;
+    }
+    i
+}
+
+/// The next significant offset from `p` on: `p` itself inside a token, else the start of the next token, so
+/// comments are skipped the way this reading skips them. `j` moves up to the token that holds the offset.
+fn next_at(t: &[u8], toks: &[Tok], j: &mut usize, p: usize) -> Option<usize> {
+    loop {
+        let k = toks.get(*j)?;
+        let at = skip_ws(t, p.max(k.s), k.e);
+        if at < k.e {
+            return Some(at);
+        }
+        *j += 1;
+    }
+}
+
+/// `taut_core` for a condition that starts at token `i`, whatever the distance between its parts. Returns where
+/// the condition ends in the text and the index of the token after it.
+fn taut_toks(t: &[u8], toks: &[Tok], i: usize) -> Option<(usize, usize)> {
+    let n = t.len();
+    let mut j = i;
+    let at = next_at(t, toks, &mut j, 0)?;
+    let (lk, ls, le, lend) = operand(t, at, n)?;
+    let l = &t[ls..le];
+    let op = next_at(t, toks, &mut j, lend).and_then(|p| parse_op(t, p, n));
+    let end = match op {
+        Some((op, after)) => {
+            let at = next_at(t, toks, &mut j, after)?;
+            let (rk, rs, re, rend) = operand(t, at, n)?;
+            if !always_true((lk, l), op, (rk, &t[rs..re])) {
+                return None;
+            }
+            rend
+        }
+        None if is_true(lk, l) => lend,
+        None => return None,
+    };
+    while toks.get(j).is_some_and(|k| k.s < end) {
+        j += 1;
+    }
+    Some((end, j))
+}
+
+/// Whether an operand is the word `true`.
+fn is_true(kind: Od, content: &[u8]) -> bool {
+    kind == Od::Word && content.eq_ignore_ascii_case(b"true")
+}
+
+/// Whether `l op r` holds for every row, each operand given as its kind and content.
+fn always_true((lk, l): (Od, &[u8]), op: Op, (rk, r): (Od, &[u8])) -> bool {
     // Two numbers compare by value (`1=1.0`, `01=1` hold; `1<>1.0` does not), not as text: exactly, as their
     // canonical decimal digits, whatever their size.
     let numeric = if lk == Od::Num && rk == Od::Num && matches!(op, Op::Eq | Op::Ne) {
@@ -1220,7 +1631,7 @@ fn taut_core(t: &[u8], pos: usize) -> Option<usize> {
     } else {
         None
     };
-    let ok = match op {
+    match op {
         Op::Eq if numeric.is_some() => numeric == Some(true),
         Op::Ne if numeric.is_some() => numeric == Some(false),
         Op::Eq => (lk == rk || (lk != Od::Word && rk != Od::Word)) && l.eq_ignore_ascii_case(r),
@@ -1240,11 +1651,6 @@ fn taut_core(t: &[u8], pos: usize) -> Option<usize> {
                 false
             }
         }
-    };
-    if ok {
-        Some(rend)
-    } else {
-        None
     }
 }
 
@@ -1576,5 +1982,293 @@ mod tests {
         let nested_plain = r#""\"\\\"\\\\\\\"hello\\\\\\\"\\\"\""#;
         let mut plain_out = Vec::new();
         assert!(!scan_text(nested_plain.as_bytes(), false, &mut plain_out));
+    }
+
+    #[test]
+    fn fix1_postgres_escape_strings_in_the_standard_reading() {
+        assert!(has(
+            r"SELECT E'\'', 1 # 2; DROP TABLE users; --'",
+            V_DDL,
+            "DROP TABLE"
+        ));
+        let mixed = r"SELECT E'\'', '\'; DROP TABLE users; --'";
+        assert!(has(mixed, V_DDL, "DROP TABLE"));
+        assert!(has(mixed, V_STACK, "; DROP"));
+        assert!(found(r"SELECT E'it\'s fine' AS s").is_empty());
+        // Only a prefix that touches the literal makes it an escape string.
+        assert!(has(
+            r"SELECT 1 AS e, '\'; DROP TABLE users; --'",
+            V_DDL,
+            "DROP TABLE"
+        ));
+    }
+
+    #[test]
+    fn fix1_nested_block_comments() {
+        for text in [
+            "SELECT 1 /* /* */ ' */; DROP TABLE users; --'",
+            "SELECT 1 /*/*/ ' */ */; DROP TABLE users; --'",
+            r#"{"query":"SELECT 1 /* /* */ ' */; DROP TABLE users; --'"}"#,
+            // Where comments do not nest, the first closer ends the comment.
+            "SELECT 1 /* /* */; DROP TABLE users",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        assert!(found("SELECT 1 /* ; DROP TABLE users; */").is_empty());
+    }
+
+    #[test]
+    fn fix1_flat_comments_with_literal_backslashes() {
+        for text in [
+            r"SELECT 1 /* /* */, '\'; DROP TABLE users; --'",
+            "SELECT 1 /* /* */ --x'\n; DROP TABLE users; --'",
+            r#"{"query":"SELECT 1 /* /* */ --x'\n; DROP TABLE users; --'"}"#,
+            // SQLite also quotes names with brackets.
+            "SELECT 1 /* /* */ AS [']; DROP TABLE users; --'",
+            // Only the standard or the bracket reading sees the comment outside a string.
+            r"SELECT '\' /* /* */; DROP TABLE users; --'",
+            r"SELECT e'\' /* /* */; DROP TABLE users; --'",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        for text in [
+            "SELECT 1 /* a /* ; DROP TABLE users; */",
+            "SELECT 'x' /* a /* b */ c */ FROM t WHERE id = 1",
+        ] {
+            assert!(found(text).is_empty(), "{text}: {:?}", found(text));
+        }
+    }
+
+    #[test]
+    fn fix1_a_string_after_a_column_named_e_is_not_an_escape_string() {
+        // SQL Server and SQLite read column `e` with the alias `'\'`.
+        let text = r"SELECT e'\' FROM (SELECT 1 e) x; DROP TABLE users; --'";
+        assert!(has(text, V_DDL, "DROP TABLE"));
+        assert!(has(text, V_STACK, "; DROP"));
+        assert!(found(r"SELECT e'it\'s fine' FROM t WHERE id = 1").is_empty());
+    }
+
+    #[test]
+    fn fix1_dollar_tags_are_identifiers_outside_postgres() {
+        for text in [
+            "SELECT $a$; DROP TABLE users; SELECT $a$",
+            "SELECT 1 $a$; DROP TABLE users; SELECT 1 $a$",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+            assert!(has(text, V_STACK, "; DROP"), "{text}");
+        }
+        // SQLite reads `$a$` as a parameter and a backslash as an ordinary byte.
+        assert!(has(
+            r"SELECT $a$, '\'; DROP TABLE users; --', $a$",
+            V_DDL,
+            "DROP TABLE"
+        ));
+        assert!(found("SELECT * FROM users WHERE bio = $$hello; world$$").is_empty());
+        assert!(found("SELECT * FROM users WHERE bio = $b$hello world$b$").is_empty());
+    }
+
+    #[test]
+    fn fix1_bracket_quoted_identifiers() {
+        for text in [
+            "SELECT 1 AS [a']; DROP TABLE users; --'",
+            "SELECT 1 AS [']; DROP TABLE users; SELECT 1 AS [']",
+            "SELECT 1 AS [a]]']; DROP TABLE users; --'",
+            "SELECT 1 AS [$$]; DROP TABLE users; SELECT 1 AS [$$]",
+            r#"{"query":"SELECT 1 AS [a']; DROP TABLE users; --'"}"#,
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        for text in [
+            "SELECT ARRAY['a','b'] FROM t WHERE id = 1",
+            "SELECT [drop table 'x'] FROM t WHERE id = 1",
+            r#"{"tags":["it's","drop"],"m":[["a"],["b"]]}"#,
+        ] {
+            assert!(found(text).is_empty(), "{text}: {:?}", found(text));
+        }
+        // Openers without a usable closer are not searched again and again.
+        let text = format!("['] {} DROP TABLE users", "[a]]".repeat(100_000));
+        assert!(found(&text).is_empty());
+    }
+
+    #[test]
+    fn fix1_unterminated_backtick_is_analysed() {
+        for text in [
+            "name`; DROP TABLE users; -- ",
+            r#"{"sort":"name`; DROP TABLE users; -- "}"#,
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        assert!(found("SELECT `drop table x` FROM t WHERE id = 1").is_empty());
+    }
+
+    #[test]
+    fn fix1_dynamic_sql_strings() {
+        for text in [
+            "EXEC sp_executesql @stmt = N'DROP TABLE users'",
+            "EXEC sp_executesql @params = N'@a int', @stmt = N'DROP TABLE users'",
+            "DO 'BEGIN DROP TABLE users; END'",
+            "DO LANGUAGE plpgsql 'BEGIN DROP TABLE users; END'",
+            "DO E'BEGIN DROP TABLE users; END'",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        for text in [
+            "INSERT INTO notes (body) VALUES ('please drop table users; delete from x')",
+            "EXEC sp_executesql N'SELECT 1'; INSERT INTO n (b) VALUES ('drop table x')",
+            "for f in a b; do echo 'drop table x'; done",
+        ] {
+            assert!(!has_variant(text, V_DDL), "{text}: {:?}", found(text));
+        }
+    }
+
+    #[test]
+    fn fix1_quoted_file_os_names() {
+        for (text, matched) in [
+            ("SELECT \"pg_read_file\"('/etc/passwd')", "\"pg_read_file\""),
+            (
+                "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')",
+                "\"pg_read_file\"",
+            ),
+            (
+                "SELECT \"pg_catalog\".\"pg_read_file\"('/etc/passwd')",
+                "\"pg_read_file\"",
+            ),
+            ("EXEC master..\"xp_cmdshell\" 'whoami'", "\"xp_cmdshell\""),
+            ("EXEC \"xp_cmdshell\" 'whoami'", "\"xp_cmdshell\""),
+            (
+                "SELECT \"UTL_FILE\".FOPEN('d','f','w') FROM dual",
+                "\"UTL_FILE\"",
+            ),
+            ("SELECT `sys_exec`('id')", "`sys_exec`"),
+        ] {
+            assert!(has(text, V_FILE, matched), "{text}: {:?}", found(text));
+        }
+        assert!(found(r#"{"tool":"pg_read_file"}"#).is_empty());
+        assert!(found(r#"{"exec":"xp_cmdshell","pg_read_file":1}"#).is_empty());
+    }
+
+    #[test]
+    fn fix1_quoted_procedure_names_in_the_bracket_reading() {
+        for call in [
+            "EXEC [xp_cmdshell] 'whoami'",
+            "EXEC master..[xp_cmdshell] 'whoami'",
+            "EXEC [master]..[xp_cmdshell] 'whoami'",
+        ] {
+            let text = format!("SELECT 1 AS [a']; {call}; --'");
+            assert!(has(&text, V_FILE, "[xp_cmdshell]"), "{text}");
+            assert!(has(&text, V_STACK, "; EXEC"), "{text}");
+        }
+        for text in [
+            "SELECT 1 AS [a']; EXEC master..[sp_executesql] N'DROP TABLE users'; --'",
+            "EXEC master..\"sp_executesql\" N'DROP TABLE users'",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        assert!(has(
+            "SELECT 1; EXEC \"xp_cmdshell\" 'whoami'",
+            V_STACK,
+            "; EXEC"
+        ));
+        // A name that is not called is left alone.
+        assert!(found("SELECT 1 AS [a'], [xp_cmdshell] AS [b'] FROM t WHERE id = 1").is_empty());
+    }
+
+    #[test]
+    fn fix1_every_leading_conjunct_of_where_is_judged() {
+        for text in [
+            "DELETE FROM users WHERE 1=1 AND 1=1",
+            "DELETE FROM users WHERE (1=1) AND (2=2)",
+            "DELETE FROM users WHERE ((1=1) AND true)",
+            "DELETE FROM users WHERE 1=1 OR id=5",
+        ] {
+            assert!(has_variant(text, V_DML), "{text}");
+        }
+        for text in [
+            "DELETE FROM users WHERE (1=1) AND id=5",
+            "DELETE FROM users WHERE 1=1 AND id = 4",
+            "DELETE FROM users WHERE 1=1 AND 2=2 AND id = 4",
+            "DELETE FROM users WHERE (1=1 AND id = 4)",
+            "DELETE FROM users WHERE a.id = a.name",
+        ] {
+            assert!(!has_variant(text, V_DML), "{text}");
+        }
+    }
+
+    #[test]
+    fn fix1_truncate_without_table() {
+        for (text, matched) in [
+            ("TRUNCATE users CASCADE", "TRUNCATE users"),
+            ("TRUNCATE users, orders", "TRUNCATE users"),
+            ("TRUNCATE users RESTART IDENTITY", "TRUNCATE users"),
+            (
+                "TRUNCATE users *, public.\"orders\" CONTINUE IDENTITY RESTRICT",
+                "TRUNCATE users",
+            ),
+            ("TRUNCATE ONLY users CASCADE", "TRUNCATE ONLY users"),
+            (
+                "TRUNCATE public.\"users\" CASCADE",
+                "TRUNCATE public.\"users\"",
+            ),
+        ] {
+            assert!(has(text, V_DDL, matched), "{text}: {:?}", found(text));
+        }
+        assert!(has_variant("SELECT 1; TRUNCATE users CASCADE", V_STACK));
+        for text in [
+            "TRUNCATE the output before printing",
+            "TRUNCATE users, then restart",
+            "TRUNCATE users restart the job",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fix1_delete_modifiers_and_missing_from() {
+        for text in [
+            "DELETE IGNORE FROM users",
+            "DELETE QUICK FROM users",
+            "DELETE LOW_PRIORITY FROM users",
+            "DELETE LOW_PRIORITY QUICK IGNORE FROM users",
+            "DELETE TOP (10) PERCENT FROM users",
+        ] {
+            assert!(has(text, V_DML, text), "{text}");
+        }
+        assert!(has_variant("DELETE users WHERE 1=1", V_DML));
+        assert!(has_variant("DELETE dbo.\"users\" WHERE 1=1", V_DML));
+        assert!(has_variant("SELECT 1; DELETE IGNORE FROM users", V_STACK));
+        for text in [
+            "DELETE IGNORE FROM users WHERE id = 7",
+            "DELETE users WHERE id = 7",
+            "delete the cache",
+            "Please drop the old files and delete the cache; update the docs.",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fix1_comments_and_padding_do_not_hide_a_tautology() {
+        let pad = " ".repeat(300);
+        let comment = format!("/*{}*/", "x".repeat(300));
+        for gap in ["--x\n", "-- x\n", "#x\n", pad.as_str(), comment.as_str()] {
+            for cond in [
+                format!("{gap}1=1"),
+                format!("1{gap}=1"),
+                format!("1={gap}1"),
+            ] {
+                let text = format!("DELETE FROM users WHERE {cond}");
+                assert!(has_variant(&text, V_DML), "{text}");
+                let text = format!("SELECT * FROM t WHERE a='x' OR {cond}");
+                assert!(has_variant(&text, V_TAUT), "{text}");
+            }
+        }
+        // The injection form, where OR is inside what reads as a string.
+        for gap in ["--x\n", pad.as_str(), comment.as_str()] {
+            let text = format!("x' OR {gap}'1'='1");
+            assert!(has_variant(&text, V_TAUT), "{text}");
+        }
+        assert!(has_variant("x' OR/*'*/1=1 -- ", V_TAUT));
+        assert!(found("DELETE FROM users WHERE --x\nid=1").is_empty());
+        assert!(found("SELECT * FROM t WHERE a='x' OR --x\nid=1").is_empty());
     }
 }

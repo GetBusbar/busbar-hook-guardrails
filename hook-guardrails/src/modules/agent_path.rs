@@ -5,6 +5,8 @@
 //! tool-call text. Literal paths only: each whitespace/quote-delimited token is URL-decoded (up to three
 //! rounds), backslashes become slashes, and `.`/`..` are resolved before the checks run.
 
+use std::net::Ipv4Addr;
+
 use super::{ModFinding, ModuleInstance, ModuleOutcome, OpenCx, ScanCx, Sha256Fn};
 
 /// The module name.
@@ -13,11 +15,24 @@ pub const NAME: &str = "agent_path";
 const MAX_ROOTS: usize = 256;
 const MAX_ROOT_BYTES: usize = 4096;
 const MAX_FINDINGS: usize = 4096;
+/// Longest URL scheme read back from its `:`.
+const MAX_SCHEME: usize = 32;
+
+/// The home directory a path starts from.
+#[derive(PartialEq)]
+enum Home {
+    /// Not a `~` path.
+    None,
+    /// `~`: the agent's own.
+    Own,
+    /// `~name`: another user's.
+    User(Vec<u8>),
+}
 
 /// A resolved allowed root.
 struct Root {
     drive: Option<u8>,
-    home: bool,
+    home: Home,
     segs: Vec<Vec<u8>>,
 }
 
@@ -28,7 +43,7 @@ struct AgentPath {
 /// A path after decoding and normalisation (`/` separators; lowercased unless resolved with `keep_case`).
 struct Resolved {
     drive: Option<u8>,
-    home: bool,
+    home: Home,
     absolute: bool,
     segs: Vec<Vec<u8>>,
     escapes: bool,
@@ -69,7 +84,7 @@ pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
                             ));
                         }
                         let r = resolve_with(s.as_bytes(), true);
-                        if !(r.absolute || r.home) {
+                        if !r.absolute && r.home == Home::None {
                             return Err(format!(
                                 "params.{}.roots: {s:?} is not an absolute path",
                                 cx.guardrail
@@ -297,8 +312,8 @@ fn decode(tok: &[u8], buf: &mut Vec<u8>, tmp: &mut Vec<u8>) {
 }
 
 /// Normalise a decoded path: lowercase, `\` to `/`, drop `.` and empty segments, resolve `..` (clamped at the
-/// root of absolute paths; kept and flagged as an escape past the start of a relative path or past `~`, whose
-/// parent is outside the home directory).
+/// root of absolute paths; kept and flagged as an escape past the start of a relative path or past `~` or
+/// `~name`, whose parent is outside the home directory).
 fn resolve(raw: &[u8]) -> Resolved {
     resolve_with(raw, false)
 }
@@ -320,7 +335,7 @@ fn resolve_with(raw: &[u8], keep_case: bool) -> Resolved {
     let had_sep = b.contains(&b'/');
     let mut pos = 0;
     let mut drive = None;
-    let mut home = false;
+    let mut home = Home::None;
     let mut absolute = false;
     if drive_path {
         drive = Some(b[0]);
@@ -328,9 +343,17 @@ fn resolve_with(raw: &[u8], keep_case: bool) -> Resolved {
         pos = 2;
     } else if b.first() == Some(&b'/') {
         absolute = true;
-    } else if b.first() == Some(&b'~') && (b.len() == 1 || b[1] == b'/') {
-        home = true;
-        pos = 1;
+    } else if b.first() == Some(&b'~') {
+        let end = b.iter().position(|&c| c == b'/').unwrap_or(b.len());
+        let name = &b[1..end];
+        if name.is_empty() {
+            home = Home::Own;
+            pos = 1;
+        } else if end < b.len() && is_user_name(name) {
+            // The slash is required, so prose such as `~approx` is not a path.
+            home = Home::User(name.to_vec());
+            pos = end;
+        }
     }
     let mut segs: Vec<Vec<u8>> = Vec::new();
     let mut escapes = false;
@@ -358,6 +381,54 @@ fn resolve_with(raw: &[u8], keep_case: bool) -> Resolved {
         escapes,
         had_sep,
     }
+}
+
+/// A login name, as a shell reads one after `~`.
+fn is_user_name(name: &[u8]) -> bool {
+    name.first()
+        .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+        && name
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+/// Whether `text` is JSON values one after another, the last one possibly cut by the window.
+fn reads_as_json(text: &[u8]) -> bool {
+    serde_json::Deserializer::from_slice(text)
+        .into_iter::<serde::de::IgnoredAny>()
+        .all(|v| match v {
+            Ok(_) => true,
+            Err(e) => e.is_eof(),
+        })
+}
+
+/// The local path of a `file:` URL. `url` is its decoded text after the `:` at `colon` of `text`, starting with
+/// `//`. `None` for another scheme, another machine's host, or no path.
+fn file_url_path<'a>(text: &[u8], colon: usize, json: bool, url: &'a [u8]) -> Option<&'a [u8]> {
+    let run = text[..colon]
+        .iter()
+        .rev()
+        .take(MAX_SCHEME)
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        .count();
+    let mut st = colon - run;
+    if json && st > 0 {
+        // The letters of a JSON escape before the scheme (`\nfile:`) are not part of it.
+        st += json_delim_len(text, st - 1).saturating_sub(1);
+    }
+    if !text.get(st..colon)?.eq_ignore_ascii_case(b"file") {
+        return None;
+    }
+    let rest = &url[2..];
+    let end = rest.iter().position(|&c| c == b'/' || c == b'\\')?;
+    let host = &rest[..end];
+    let local = host.is_empty()
+        || host.eq_ignore_ascii_case(b"localhost")
+        || std::str::from_utf8(host)
+            .ok()
+            .and_then(|h| h.parse::<Ipv4Addr>().ok())
+            .is_some_and(|a| a.is_loopback());
+    local.then_some(&rest[end..])
 }
 
 fn at_seg<'a>(s: &[&'a [u8]], i: usize) -> &'a [u8] {
@@ -438,7 +509,8 @@ impl ModuleInstance for AgentPath {
 
 impl AgentPath {
     /// `continued`: the text may start in the middle of the tool arguments (see `ScanCx::continued`), so it
-    /// may be JSON without opening with `{` or `[`; such text with a backslash is read both ways.
+    /// may be JSON without opening with `{` or `[`; such text with a backslash is read both ways. So is text
+    /// that opens like JSON and is not (`[IO.File]::ReadAllText('C:\...')`), whose backslashes are its own.
     /// Returns `true` when `MAX_FINDINGS` was reached before scanning the entire text.
     fn scan_text(&self, text: &[u8], continued: bool, out: &mut Vec<ModFinding>) -> bool {
         // Tool-call arguments as JSON: their string values carry JSON escapes.
@@ -446,7 +518,13 @@ impl AgentPath {
             .iter()
             .find(|b| !b.is_ascii_whitespace())
             .is_some_and(|&b| b == b'{' || b == b'[');
-        if continued && !json && memchr::memchr(b'\\', text).is_some() {
+        let both = memchr::memchr(b'\\', text).is_some()
+            && if json {
+                !reads_as_json(text)
+            } else {
+                continued
+            };
+        if both {
             let mut found: Vec<ModFinding> = Vec::new();
             let mut exhausted = self.scan_tokens(text, false, &mut found);
             if !exhausted {
@@ -505,12 +583,16 @@ impl AgentPath {
                     && text[start - 1] == b':'
                     && buf.starts_with(b"//")
                     && buf.get(2) != Some(&b'/');
-                // Roots are compared with letter case kept (see `resolve_with`).
-                let rc = resolve_with(&buf, true);
-                let cut_c = memchr::memchr(0, &buf).map(|p| resolve_with(&buf[..p], true));
+                let path = if url {
+                    file_url_path(text, start - 1, json, &buf)
+                } else {
+                    Some(&buf[..])
+                };
+                // `//` alone opens a code comment, and a lone `\` is a shell escape or a line continuation.
+                let mark = buf.iter().all(|&c| c == b'\\')
+                    || (buf.len() > 1 && buf.iter().all(|&c| c == b'/') && !tok.contains(&b'%'));
                 let outside = |r: &Resolved| {
-                    (r.absolute || r.home)
-                        && !r.segs.is_empty()
+                    (r.absolute || r.home != Home::None)
                         && !roots.iter().any(|root| {
                             !r.escapes
                                 && root.drive == r.drive
@@ -518,8 +600,13 @@ impl AgentPath {
                                 && r.segs.starts_with(&root.segs)
                         })
                 };
-                if !url && (outside(&rc) || cut_c.as_ref().is_some_and(outside)) {
-                    push("outside-root", 0.9);
+                if let Some(p) = path.filter(|_| !mark) {
+                    // Roots are compared with letter case kept (see `resolve_with`).
+                    let rc = resolve_with(p, true);
+                    let cut_c = memchr::memchr(0, p).map(|i| resolve_with(&p[..i], true));
+                    if outside(&rc) || cut_c.as_ref().is_some_and(outside) {
+                        push("outside-root", 0.9);
+                    }
                 }
             }
             !exhausted
@@ -712,5 +799,113 @@ mod tests {
         // A plain continued window keeps its plain reading.
         let tok = r"C:\Windows\System32\config\SAM";
         assert!(scan(&format!("type {tok}"), true).contains(&pair("sensitive", tok)));
+    }
+
+    #[test]
+    fn g3_another_users_home_is_rooted() {
+        let m = module(Some(&["/workspace"]));
+        assert_eq!(
+            found(&m, "cat ~root/notes.txt"),
+            vec![pair("outside-root", "~root/notes.txt")]
+        );
+        assert_eq!(
+            found(&module(None), "cat ~root/../x"),
+            vec![pair("traversal", "~root/../x")]
+        );
+        // `~` as a root is the agent's own home, and `~name` a root of its own.
+        assert_eq!(
+            found(&module(Some(&["~"])), "cat ~root/a"),
+            vec![pair("outside-root", "~root/a")]
+        );
+        assert!(found(&m, "about ~approx 5").is_empty());
+        assert!(found(&module(None), "cat ~root/a/../b").is_empty());
+    }
+
+    #[test]
+    fn g3_another_users_home_can_be_a_root() {
+        let scope =
+            crate::settings::Scope::resolve(&crate::settings::ScopeSettings::default(), None);
+        let params = serde_json::json!({"roots": ["~deploy/app"]});
+        let m = open(&OpenCx {
+            guardrail: "agent.path",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let count = |text: &str| {
+            let cx = ScanCx {
+                kind: crate::types::SpanKind::ToolArgs,
+                direction: crate::types::Direction::Send,
+                path: "/",
+                history: false,
+                meta: false,
+                decoded: text.as_bytes(),
+                continued: false,
+            };
+            let mut out = Vec::new();
+            m.scan(text.as_bytes(), &cx, &mut out);
+            out.len()
+        };
+        assert_eq!(count("cat ~deploy/app/log"), 0);
+        assert_eq!(count("cat ~deploy/other"), 1);
+        assert_eq!(count("cat ~/app/log"), 1);
+        assert_eq!(count("cat /app/log"), 1);
+    }
+
+    #[test]
+    fn g3_text_that_only_starts_like_json_is_read_plain_too() {
+        let m = module(None);
+        let tok = r"C:\Windows\System32\config\SAM";
+        assert!(
+            found(&m, &format!("[IO.File]::ReadAllText('{tok}')")).contains(&pair("sensitive", tok))
+        );
+        let tok = r"..\..\Users\bob\file.txt";
+        assert!(found(&m, &format!("{{ type {tok} }}")).contains(&pair("traversal", tok)));
+        // JSON, JSON Lines and JSON cut by the window keep the JSON reading alone.
+        let m = module(Some(&["/workspace"]));
+        let line = r#"{"cmd":"a;\n/workspace/run.sh"}"#;
+        assert!(found(&m, line).is_empty());
+        assert!(found(&m, &format!("{line}\n{line}")).is_empty());
+        assert!(found(&m, r#"{"cmd":"a;\n/workspace/run.sh"#).is_empty());
+    }
+
+    #[test]
+    fn g3_local_file_urls_are_checked_against_the_roots() {
+        let m = module(Some(&["/workspace"]));
+        assert_eq!(
+            found(&m, "curl file://localhost/home/other/secret"),
+            vec![pair("outside-root", "//localhost/home/other/secret")]
+        );
+        assert_eq!(
+            found(&m, "curl FILE://127.0.0.1/home/other/secret"),
+            vec![pair("outside-root", "//127.0.0.1/home/other/secret")]
+        );
+        assert_eq!(
+            found(&m, r#"{"c":"see\nfile://localhost/home/other/secret"}"#),
+            vec![pair("outside-root", "//localhost/home/other/secret")]
+        );
+        assert!(found(&m, "curl file://localhost/workspace/a").is_empty());
+        assert!(found(&m, "GET https://example.com/a/b").is_empty());
+        assert!(found(&m, "GET http://localhost/a/b").is_empty());
+        assert!(found(&m, "open file://server/share/a").is_empty());
+    }
+
+    #[test]
+    fn g3_the_root_drive_and_home_themselves_are_outside() {
+        let m = module(Some(&["/workspace"]));
+        for (text, tok) in [
+            ("grep -r token /", "/"),
+            ("tar c /workspace/..", "/workspace/.."),
+            ("rm -rf /workspace/..", "/workspace/.."),
+            (r"ls C:\", r"C:\"),
+            ("cp -r ~ /workspace/x", "~"),
+        ] {
+            assert_eq!(found(&m, text), vec![pair("outside-root", tok)], "{text}");
+        }
+        assert!(found(&module(Some(&["/"])), "ls /").is_empty());
+        assert!(found(&module(Some(&["~"])), "ls ~").is_empty());
+        assert!(found(&m, "// comment").is_empty());
+        // A lone backslash is a shell escape or a line continuation.
+        assert!(found(&m, "find . -exec ls {} \\; \\\n -print").is_empty());
     }
 }

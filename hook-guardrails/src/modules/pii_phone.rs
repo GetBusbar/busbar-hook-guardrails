@@ -6,8 +6,9 @@
 //! Busbar's own matcher with compact embedded numbering rules (no libphonenumber dependency).
 //!
 //! * `e164`: a `+` followed by a valid country calling code and 8 to 15 digits in total. Separators (space,
-//!   dash, dot, one pair of parentheses, a `(0)` trunk marker) are allowed. For the countries with an embedded
-//!   rule (US/CA, GB, DE, FR, ES, IT, NL, IN, AU, SG, JP, BR, MX) the national part must also fit that rule.
+//!   dash, dot, one pair of parentheses, brackets around the country code, a `(0)` trunk marker) are allowed. For
+//!   the countries with an embedded rule (US/CA, GB, DE, FR, ES, IT, NL, IN, AU, SG, JP, BR, MX) the national
+//!   part must also fit that rule.
 //! * `national`: numbers without `+`, only for the regions in the scope's `default_region` list. The number
 //!   must fit the region's rule (trunk prefix, length, leading digits). A number with no separators at all
 //!   needs a context word (phone, tel, call, mobile...) nearby.
@@ -280,6 +281,8 @@ impl Phone {
         let mut ends = [(0usize, 0usize, false); 16];
         let mut ne = 0usize;
         let (mut opens, mut closes) = (0u8, 0u8);
+        // Whether the bracket around the country code (`(+44)`) was closed.
+        let mut cc_closed = false;
         let mut prev_sep = false;
         let mut j = if plus { i + 1 } else { i };
         let limit = (i + 48).min(n);
@@ -315,6 +318,13 @@ impl Phone {
                 j += 1;
             } else if c == b')' {
                 if closes >= opens {
+                    // `(+44) 20 ...`: a bracket opened before the `+` closes right after the country code.
+                    if plus && !cc_closed && i > 0 && t[i - 1] == b'(' && (1..=3).contains(&nd) {
+                        cc_closed = true;
+                        prev_sep = false;
+                        j += 1;
+                        continue;
+                    }
                     break;
                 }
                 closes += 1;
@@ -332,7 +342,15 @@ impl Phone {
             if nx.is_ascii_alphanumeric() || nx == b'_' {
                 continue;
             }
-            if is_sep(nx) && e + 1 < n && t[e + 1].is_ascii_digit() {
+            // A short digit group after a national number may be the rest of a longer one (a card's
+            // `3782 822463 10005`), unless a separator the number itself does not use sets it apart
+            // (`415-555-2671 24/7`). An international number ends where its country's rule says.
+            if !plus
+                && is_sep(nx)
+                && t[i..e].contains(&nx)
+                && e + 1 < n
+                && t[e + 1].is_ascii_digit()
+            {
                 let run = t[e + 1..]
                     .iter()
                     .take(8)
@@ -632,5 +650,40 @@ mod tests {
             scope: &scope,
         })
         .is_err());
+    }
+
+    #[test]
+    fn country_code_in_parentheses() {
+        assert_eq!(
+            run(&[], "call (+44) 20 7946 0958 now"),
+            one("e164", "+44) 20 7946 0958")
+        );
+        assert_eq!(
+            run(&[], "call (+1) (415) 555-2671 now"),
+            one("e164", "+1) (415) 555-2671")
+        );
+        // Only one bracket around the country code is closed.
+        assert!(run(&[], "call (+44)) 20 7946 0958 now").is_empty());
+        assert!(run(&[], "f(+44) 20 7946 0958").is_empty());
+    }
+
+    #[test]
+    fn short_digit_group_after_a_number_does_not_hide_it() {
+        assert_eq!(
+            run(&[], "+44 20 7946 0958 24 hours"),
+            one("e164", "+44 20 7946 0958")
+        );
+        assert_eq!(run(&[], "+14155552671 2"), one("e164", "+14155552671"));
+        assert_eq!(
+            run(&["US"], "call 415-555-2671 24/7"),
+            one("national", "415-555-2671")
+        );
+        let mut both = one("national", "415-555-2671");
+        both.extend(one("national", "415-555-2672"));
+        assert_eq!(run(&["US"], "415-555-2671 415-555-2672"), both);
+        // The same separator before the next group: the groups may be one longer number.
+        assert!(run(&["US"], "card 3782 822463 10005").is_empty());
+        assert!(run(&["US"], "card 3782-822463-10005").is_empty());
+        assert!(run(&["US"], "id 1234 4155552671").is_empty());
     }
 }

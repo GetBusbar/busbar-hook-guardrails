@@ -2,14 +2,18 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! OpenAI Chat Completions (and the many OpenAI-compatible APIs): request, response and SSE stream.
+//!
+//! New spans are the messages after the last answered turn: assistant messages that end the request are a
+//! prefill, and leave the user turn before them new.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    ensure_sse_events, is_schema_desc, is_top_key, key, last_role, push_json, push_single, role_of,
-    set_index, sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner,
-    ParseError, Parsed,
+    anthropic::{last_answered, note_roleless},
+    ensure_sse_events, is_schema_desc, is_top_key, key, push_json, push_single, role_of, set_index,
+    sse_events, tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError,
+    Parsed,
 };
 use crate::json::{index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -84,15 +88,25 @@ impl<'a> Visitor<'a> for Req<'a> {
         }
     }
 
+    fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if is_obj && path_is(p, &["messages", "*"]) {
+            if let Some(i) = index_at(p, 1) {
+                note_roleless(&mut self.roles, i);
+            }
+        }
+    }
+
     fn string(&mut self, p: &[PathSeg<'a>], s: JStr) {
         self.known |= is_top_key(p, REQ_KEYS);
-        // A tool's description, the legacy `functions[]` one, and every `description` inside its parameter
-        // schema: the model reads all of them as instructions.
+        // A tool's description, the legacy `functions[]` one, a structured output's, and every `description`
+        // inside their schemas: the model reads all of them as instructions.
         if path_is(p, &["tools", "*", "function", "description"])
             || path_is(p, &["tools", "*", "custom", "description"])
             || path_is(p, &["functions", "*", "description"])
             || is_schema_desc(p, &["tools", "*", "function", "parameters"])
             || is_schema_desc(p, &["functions", "*", "parameters"])
+            || path_is(p, &["response_format", "json_schema", "description"])
+            || is_schema_desc(p, &["response_format", "json_schema", "schema"])
         {
             self.tool_desc.push(s);
             return;
@@ -159,7 +173,8 @@ impl<'a> Visitor<'a> for Req<'a> {
 
     fn scalar(&mut self, p: &[PathSeg<'a>], raw: &'a [u8]) {
         self.known |= is_top_key(p, REQ_KEYS);
-        if (path_is(p, &["logprobs"]) && raw == b"true")
+        // Legacy Completions `logprobs` is a count, and 0 still returns the sampled tokens' logprobs.
+        if (path_is(p, &["logprobs"]) && raw != b"false" && raw != b"null")
             || (path_is(p, &["top_logprobs"]) && raw != b"null" && raw != b"0")
         {
             self.logprobs = true;
@@ -221,7 +236,7 @@ fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), 
     } else if !v.known {
         return Err(ParseError::Malformed("openai_chat: unknown request"));
     }
-    let last_assistant = last_role(&v.roles, |r| r == b"assistant");
+    let last_assistant = last_answered(&v.roles, |r| r == b"assistant");
     for &(i, which, s) in &v.pending {
         let role = role_kind(role_of(&v.roles, i));
         let kind = match which {
@@ -549,7 +564,12 @@ struct Ev<'j> {
     in_delta_content_arr: bool,
     /// Part indices that already carried a `text` member inside `delta.content[*]`.
     seen_delta_part_text: HashSet<u32>,
-    /// A choice carried repeated `delta.content` (or part `text`) members within one SSE event.
+    /// Whether this SSE event already carried a `choices` array.
+    seen_choices: bool,
+    /// Whether the current choice already carried a legacy `text` member.
+    seen_text: bool,
+    /// The event repeated `choices`, or a choice its `delta.content`, part `text` or legacy `text`: a client keeps
+    /// one copy, so joining them would screen text nobody reads.
     duplicate_content: bool,
     /// The current choice's strings: `(family, tool, string)`.
     pending: Vec<(u32, u32, JStr)>,
@@ -614,10 +634,14 @@ impl<'a> Visitor<'a> for Ev<'_> {
         {
             self.out.has_logprobs = true;
         }
+        if !is_obj && path_is(p, &["choices"]) {
+            self.duplicate_content |= std::mem::replace(&mut self.seen_choices, true);
+        }
         if is_obj && path_is(p, &["choices", "*"]) {
             self.choice = index_at(p, 1).unwrap_or(0);
             self.tool = 0;
             self.finish = false;
+            self.seen_text = false;
             self.seen_delta_content = false;
             self.in_delta_content_arr = false;
             if self.seen_delta_part_text.capacity() > SMALL_SET {
@@ -675,7 +699,8 @@ impl<'a> Visitor<'a> for Ev<'_> {
             return;
         }
         if path_is(p, &["choices", "*", "finish_reason"]) {
-            self.finish = true;
+            // Some servers send `""` on every chunk of a choice that is still going.
+            self.finish = s.raw_end > s.raw_start;
             return;
         }
         if path_is(p, &["choices", "*", "index"])
@@ -687,6 +712,7 @@ impl<'a> Visitor<'a> for Ev<'_> {
         }
         if path_is(p, &["choices", "*", "text"]) {
             // Legacy Completions: the choice's text delta.
+            self.duplicate_content |= std::mem::replace(&mut self.seen_text, true);
             self.pending.push((K_CONTENT, 0, s));
             return;
         }
@@ -752,6 +778,8 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
             seen_delta_content: false,
             in_delta_content_arr: false,
             seen_delta_part_text: HashSet::new(),
+            seen_choices: false,
+            seen_text: false,
             duplicate_content: false,
             pending: Vec::new(),
             tool_pending: Vec::new(),
@@ -781,4 +809,138 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         "openai_chat sse: non-empty body produced no events",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::anthropic::{test_gate, test_span};
+    use super::*;
+    use crate::{Decision, FailReason, RejectReason};
+
+    const JSON: &str = "application/json";
+    const SSE: &str = "text/event-stream";
+    const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+
+    fn send(body: &str) -> Parsed {
+        super::super::test_parse(
+            &ADAPTER,
+            body.as_bytes(),
+            Direction::Send,
+            "/v1/chat/completions",
+            JSON,
+        )
+    }
+
+    #[test]
+    fn assistant_prefill_keeps_the_live_user_turn_new() {
+        let out = send(
+            r#"{"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"a"},{"role":"user","content":"PAYLOAD"},{"role":"assistant","content":"Sure,"}]}"#,
+        );
+        assert!(!test_span(&out, "old").new);
+        assert!(!test_span(&out, "a").new);
+        assert!(test_span(&out, "PAYLOAD").new);
+        assert!(test_span(&out, "Sure,").new);
+
+        // A last turn without a `role` is a user turn, so the assistant turn before it is an answer.
+        let out = send(
+            r#"{"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"a"},{"content":"PAYLOAD"}]}"#,
+        );
+        assert!(!test_span(&out, "old").new);
+        assert!(test_span(&out, "PAYLOAD").new);
+
+        let d = test_gate(
+            ENFORCE_CARD,
+            "openai_chat",
+            Direction::Send,
+            JSON,
+            br#"{"messages":[{"role":"user","content":"card 4111111111111111"},{"role":"assistant","content":"Sure,"}]}"#,
+        );
+        assert!(
+            matches!(d, Decision::Reject(RejectReason::Blocked(_))),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn response_format_descriptions_are_tool_descriptions() {
+        let out = send(
+            r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"r","description":"poison one","schema":{"type":"object","properties":{"a":{"type":"string","description":"poison two"}}}}}}"#,
+        );
+        for text in ["poison one", "poison two"] {
+            let s = test_span(&out, text);
+            assert_eq!((s.kind, s.new), (SpanKind::ToolDescription, true));
+        }
+        assert_eq!(out.streams.len(), 3);
+    }
+
+    #[test]
+    fn legacy_integer_logprobs_are_a_logprobs_request() {
+        for (value, asks) in [
+            ("5", true),
+            ("0", true),
+            ("true", true),
+            ("false", false),
+            ("null", false),
+        ] {
+            let body = format!(r#"{{"prompt":"hi","logprobs":{value}}}"#);
+            assert_eq!(send(&body).wants_logprobs, asks, "{value}");
+            let d = test_gate(
+                r#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+                "openai_chat",
+                Direction::Send,
+                JSON,
+                body.as_bytes(),
+            );
+            let want = if asks {
+                Decision::Reject(RejectReason::Logprobs)
+            } else {
+                Decision::Abstain
+            };
+            assert_eq!(d, want, "{value}");
+        }
+    }
+
+    #[test]
+    fn duplicate_choices_or_text_in_one_event_fail() {
+        let gate = |body: &str| {
+            test_gate(
+                ENFORCE_CARD,
+                "openai_chat",
+                Direction::Output,
+                SSE,
+                body.as_bytes(),
+            )
+        };
+        for event in [
+            r#"{"choices":[{"index":0,"delta":{"content":"junk"}}],"choices":[{"index":0,"delta":{"content":"sec"}}]}"#,
+            r#"{"choices":[{"index":0,"text":"a","text":"b"}]}"#,
+        ] {
+            let d = gate(&format!("data: {event}\n\n"));
+            assert_eq!(d, Decision::Fail(FailReason::Malformed), "{event}");
+        }
+        // One text per choice and one `choices` per event are fine.
+        let d = gate(concat!(
+            "data: {\"choices\":[{\"index\":0,\"text\":\"a\"},{\"index\":1,\"text\":\"b\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"text\":\"c\"}]}\n\n",
+        ));
+        assert_eq!(d, Decision::Abstain);
+    }
+
+    #[test]
+    fn empty_finish_reason_does_not_close_the_choice() {
+        let cx = Cx {
+            is_final: false,
+            ..super::super::test_cx(Direction::Output, "/v1/chat/completions", SSE)
+        };
+        for (reason, open) in [("", true), ("stop", false)] {
+            let body = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"abc\"}},\"finish_reason\":\"{reason}\"}}]}}\n\n"
+            );
+            let mut out = Parsed::default();
+            ADAPTER
+                .parse(body.as_bytes(), &cx, &mut out)
+                .expect("parse");
+            assert_eq!(out.streams[0].open, open, "{reason:?}");
+        }
+    }
 }

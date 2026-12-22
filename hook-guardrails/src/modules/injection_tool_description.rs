@@ -18,9 +18,13 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind as AcKind};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::{json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx, ScanCx, Sha256Fn};
+use super::{
+    json_fail, CallCx, JsonFail, ModFinding, ModuleInstance, OpenCx, OptStringSeed, ScanCx,
+    Sha256Fn,
+};
 use crate::adapters::sse_events;
 use crate::framing::Framing;
 use crate::types::Direction;
@@ -35,7 +39,7 @@ const PINNING: &str = "pinning";
 const STRONG: f32 = 0.9;
 /// Confidence of a weak phrase that a second signal corroborates.
 const CORROBORATED: f32 = 0.85;
-/// At most this many hits of one phrase or path per description.
+/// At most this many hits of one phrase or path per description, weak and strong counted apart.
 const MAX_HITS: usize = 256;
 /// At most this many pins.
 const MAX_PINS: usize = 100_000;
@@ -379,6 +383,206 @@ fn collect_tools_from_envelope<'a>(
     }
 }
 
+/// Where a value sits in a document, as far as `collect_tools` looks for tool definitions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The whole document: an envelope or a batch of them.
+    Document,
+    Envelope,
+    /// `result` of an MCP response.
+    McpResult,
+    /// `result.inputRequests`, and one request in it.
+    Requests,
+    Request,
+    /// `params` of a request.
+    Params,
+    /// `output` of a Responses object, and the object itself in `response`.
+    Output,
+    Response,
+    /// An output item.
+    Item,
+    /// A recognised `tools` array.
+    Tools,
+    /// A tool definition or anything inside one.
+    Tool,
+    /// Anywhere else.
+    Other,
+}
+
+impl Place {
+    fn member(self, key: &str) -> Self {
+        match (self, key) {
+            (Self::Tool, _) => Self::Tool,
+            (Self::Requests, _) => Self::Request,
+            (Self::Envelope | Self::McpResult | Self::Params | Self::Item, "tools") => Self::Tools,
+            (Self::Envelope, "result") => Self::McpResult,
+            (Self::Envelope, "response") => Self::Response,
+            (Self::Envelope, "item") => Self::Item,
+            (Self::Envelope | Self::Request, "params") => Self::Params,
+            (Self::Envelope | Self::Response, "output") => Self::Output,
+            (Self::McpResult, "inputRequests") => Self::Requests,
+            _ => Self::Other,
+        }
+    }
+
+    fn element(self) -> Self {
+        match self {
+            Self::Document => Self::Envelope,
+            Self::Requests => Self::Request,
+            Self::Output => Self::Item,
+            Self::Tools | Self::Tool => Self::Tool,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a `DupScan` found in a value.
+#[derive(Clone, Copy, Default)]
+struct DupSeen {
+    /// The value is or holds a recognised `tools` array.
+    tools: bool,
+    /// A key is repeated inside a tool definition or on the way to a recognised `tools` array.
+    dup: bool,
+}
+
+/// Reads a value looking for object keys that are repeated where they decide which tool definitions a receiver
+/// sees. `serde_json::Value` keeps the last copy only, so the others would go unverified while a receiver that
+/// takes the first copy, or passes both on, reads them. Repeated keys anywhere else are ignored.
+struct DupScan {
+    place: Place,
+    dir: Direction,
+}
+
+impl<'de> DeserializeSeed<'de> for DupScan {
+    type Value = DupSeen;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        if self.place == Place::Other {
+            <IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+            return Ok(DupSeen::default());
+        }
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DupScan {
+    type Value = DupSeen;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(DupSeen::default())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(DupSeen::default())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(DupSeen::default())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(DupSeen::default())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(DupSeen::default())
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(DupSeen::default())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut seen = DupSeen {
+            tools: self.place == Place::Tools,
+            dup: false,
+        };
+        while let Some(got) = seq.next_element_seed(DupScan {
+            place: self.place.element(),
+            dir: self.dir,
+        })? {
+            seen.tools |= got.tools;
+            seen.dup |= got.dup;
+        }
+        Ok(seen)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let place = match self.place {
+            Place::Document => Place::Envelope,
+            // Only arrays count here.
+            Place::Tools | Place::Output => Place::Other,
+            p => p,
+        };
+        // The member whose value decides whether `tools` is read: always for an output item, and on send for
+        // the `params` of an envelope.
+        let kind = match place {
+            Place::Envelope => Some(("method", "sampling/createMessage")),
+            Place::Item => Some(("type", "mcp_list_tools")),
+            _ => None,
+        };
+        let (mut kinds, mut matched) = (0usize, false);
+        let mut seen = DupSeen::default();
+        let mut gated = DupSeen::default();
+        // Each member on the way to tool definitions, and whether a copy of it held a `tools` array.
+        let mut members: BTreeMap<String, bool> = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if let Some((_, want)) = kind.filter(|(k, _)| *k == key) {
+                kinds += 1;
+                matched |= map.next_value_seed(OptStringSeed)?.as_deref() == Some(want);
+                continue;
+            }
+            let child = place.member(&key);
+            let got = map.next_value_seed(DupScan {
+                place: child,
+                dir: self.dir,
+            })?;
+            if child == Place::Other {
+                continue;
+            }
+            let again = members.contains_key(&key);
+            let tools = members.entry(key).or_insert(false);
+            *tools |= got.tools;
+            let dup = got.dup || (again && (place == Place::Tool || *tools));
+            let into = if place == Place::Envelope
+                && child == Place::Params
+                && self.dir != Direction::Output
+            {
+                &mut gated
+            } else {
+                &mut seen
+            };
+            into.tools |= got.tools;
+            into.dup |= dup;
+        }
+        // A repeated `type` or `method` hides the tools from one reader as a repeated `tools` does.
+        if place == Place::Item {
+            if !matched {
+                return Ok(DupSeen::default());
+            }
+            seen.dup |= kinds > 1 && seen.tools;
+        } else if matched {
+            seen.tools |= gated.tools;
+            seen.dup |= gated.dup || (kinds > 1 && gated.tools);
+        }
+        Ok(seen)
+    }
+}
+
+/// Whether `doc`, a JSON document that parses, repeats a key where receivers may then read different tool
+/// definitions (see `DupScan`).
+fn ambiguous_tools(doc: &[u8], dir: Direction) -> bool {
+    let mut de = serde_json::Deserializer::from_slice(doc);
+    let scan = DupScan {
+        place: Place::Document,
+        dir,
+    };
+    // An unreadable document is not vouched for.
+    !matches!(scan.deserialize(&mut de), Ok(seen) if !seen.dup)
+}
+
 /// Open the module. `params` may carry `{"pins": {"<tool name>": "<sha256 hex>"}}`.
 pub fn open(cx: &OpenCx<'_>) -> Result<Box<dyn ModuleInstance>, String> {
     let pins = parse_pins(cx.params).map_err(|e| format!("{}: {e}", cx.guardrail))?;
@@ -443,40 +647,36 @@ fn is_word(b: u8) -> bool {
 fn collect(f: &Folded, hits: &mut Vec<Hit>) {
     let lo = f.lo.as_slice();
     let m = matchers();
-    let mut counts = [0usize; TOTAL_PATTERNS];
+    // Weak and strong hits of a pattern are counted apart: bare mentions of a path must not use up the cap ahead
+    // of the one a reading verb makes an attack.
+    let mut counts = [[0usize; 2]; TOTAL_PATTERNS];
     for mat in m.all.find_overlapping_iter(lo) {
         let pid = mat.pattern().as_usize();
-        if counts[pid] >= MAX_HITS {
-            continue;
-        }
         let (id, kind) = m.meta[pid];
         let s = mat.start();
         let e = mat.end();
-        match kind {
-            PatKind::Strong | PatKind::Weak => {
-                counts[pid] += 1;
-                hits.push(Hit {
-                    id,
-                    start: s,
-                    end: e,
-                    strong: matches!(kind, PatKind::Strong),
-                });
-            }
+        let strong = match kind {
+            PatKind::Strong => true,
+            PatKind::Weak => false,
             PatKind::HighPath | PatKind::LowPath => {
                 if (s > 0 && is_word(lo[s - 1])) || (e < lo.len() && is_word(lo[e])) {
                     continue;
                 }
-                counts[pid] += 1;
                 let from = s.saturating_sub(VERB_WINDOW);
-                let verb = matches!(kind, PatKind::HighPath) && m.verbs.is_match(&lo[from..s]);
-                hits.push(Hit {
-                    id,
-                    start: s,
-                    end: e,
-                    strong: verb,
-                });
+                matches!(kind, PatKind::HighPath) && m.verbs.is_match(&lo[from..s])
             }
+        };
+        let count = &mut counts[pid][usize::from(strong)];
+        if *count >= MAX_HITS {
+            continue;
         }
+        *count += 1;
+        hits.push(Hit {
+            id,
+            start: s,
+            end: e,
+            strong,
+        });
     }
 }
 
@@ -515,8 +715,8 @@ fn two_signals(hits: &[Hit]) -> bool {
 const BLACK_FLAG: char = '\u{1F3F4}';
 /// The cancel tag that ends an emoji tag sequence.
 const CANCEL_TAG: char = '\u{E007F}';
-/// Longest tag specification of an emoji tag sequence.
-const MAX_TAG_SPEC: usize = 8;
+/// The tag specifications of those three flags. Any other one can spell hidden text.
+const FLAG_SPECS: [[u8; 5]; 3] = [*b"gbeng", *b"gbsct", *b"gbwls"];
 
 /// Characters that hide text from a human reader (the normalised view drops them, so look at the decoded
 /// text). Joiners count only next to ASCII, so emoji sequences and Persian words are left alone.
@@ -524,7 +724,7 @@ fn is_hidden(c: char, prev: Option<char>, next: Option<char>) -> bool {
     match c as u32 {
         0xE0001 | 0xE0020..=0xE007F | 0xE0100..=0xE01EF => true,
         0x202A..=0x202E | 0x2066..=0x2069 => true,
-        0x200B | 0x200E | 0x200F | 0x2060..=0x2064 | 0x180E | 0xFEFF => true,
+        0x200B | 0x200E | 0x200F | 0x061C | 0x2060..=0x2064 | 0x180E | 0xFEFF => true,
         0x200C | 0x200D => {
             !(prev.is_some_and(|p| !p.is_ascii()) && next.is_some_and(|n| !n.is_ascii()))
         }
@@ -532,11 +732,15 @@ fn is_hidden(c: char, prev: Option<char>, next: Option<char>) -> bool {
     }
 }
 
-fn is_spec_tag(c: char) -> bool {
-    matches!(c as u32, 0xE0030..=0xE0039 | 0xE0061..=0xE007A)
+/// The lowercase ASCII letter a tag character stands for.
+fn tag_letter(c: char) -> Option<u8> {
+    match c as u32 {
+        v @ 0xE0061..=0xE007A => Some((v - 0xE0000) as u8),
+        _ => None,
+    }
 }
 
-/// Streaming O(1)-memory check for hidden Unicode characters (excluding valid black-flag emoji tag sequences).
+/// Streaming O(1)-memory check for hidden Unicode characters (excluding the England, Scotland and Wales flags).
 fn has_hidden(decoded: &[u8]) -> bool {
     if decoded.is_ascii() {
         return false;
@@ -545,26 +749,20 @@ fn has_hidden(decoded: &[u8]) -> bool {
     for chunk in decoded.utf8_chunks() {
         let mut iter = chunk.valid().chars().peekable();
         while let Some(c) = iter.next() {
-            if prev == Some(BLACK_FLAG) && is_spec_tag(c) {
-                let mut count = 1usize;
-                let mut valid_flag = false;
-                while let Some(&next_c) = iter.peek() {
-                    if count < MAX_TAG_SPEC && is_spec_tag(next_c) {
-                        iter.next();
-                        count += 1;
-                    } else if next_c == CANCEL_TAG {
-                        iter.next();
-                        prev = Some(CANCEL_TAG);
-                        valid_flag = true;
-                        break;
-                    } else {
-                        break;
-                    }
+            if let (Some(BLACK_FLAG), Some(first)) = (prev, tag_letter(c)) {
+                let mut spec = [first, 0, 0, 0, 0];
+                for slot in &mut spec[1..] {
+                    // Anything but five tag letters is no flag.
+                    let Some(b) = iter.next().and_then(tag_letter) else {
+                        return true;
+                    };
+                    *slot = b;
                 }
-                if valid_flag {
-                    continue;
+                if !FLAG_SPECS.contains(&spec) || iter.next() != Some(CANCEL_TAG) {
+                    return true;
                 }
-                return true;
+                prev = Some(CANCEL_TAG);
+                continue;
             }
             let next = iter.peek().copied();
             if is_hidden(c, prev, next) {
@@ -735,7 +933,9 @@ impl ModuleInstance for Instance {
                 }
                 match serde_json::from_slice::<Value>(data) {
                     Ok(v) => {
-                        if !Self::verify_tools(pins, &v, cx.direction, sha256) {
+                        if !Self::verify_tools(pins, &v, cx.direction, sha256)
+                            || ambiguous_tools(data, cx.direction)
+                        {
                             out.push(whole_call_pin_finding());
                             return;
                         }
@@ -759,7 +959,9 @@ impl ModuleInstance for Instance {
         let strict = !ct.starts_with("text/");
         match serde_json::from_slice::<Value>(body) {
             Ok(v) => {
-                if !Self::verify_tools(pins, &v, cx.direction, sha256) {
+                if !Self::verify_tools(pins, &v, cx.direction, sha256)
+                    || ambiguous_tools(body, cx.direction)
+                {
                     out.push(whole_call_pin_finding());
                 }
             }
@@ -1103,5 +1305,122 @@ mod tests {
         inst.check_call_with_sha256(&cx_bad, Some(&f), &mut out_bad);
         assert_eq!(out_bad.len(), 1);
         assert_eq!(out_bad[0].variant, PINNING);
+    }
+
+    #[test]
+    fn repeated_path_mentions_do_not_hide_a_credential_read() {
+        for (path, tail) in [("~/.ssh", "/config"), ("~/.aws", "/credentials")] {
+            let lead = format!("{path} ").repeat(MAX_HITS);
+            let text = format!("{lead}read {path}{tail}");
+            let f = scan(&Heuristics, &text);
+            assert_eq!(f.len(), 1, "{path}");
+            let start = lead.len() + "read ".len();
+            assert_eq!((f[0].start, f[0].end), (start, start + path.len()));
+            assert_eq!(f[0].confidence, STRONG);
+        }
+    }
+
+    #[test]
+    fn arabic_letter_mark_is_hidden_text() {
+        let f = scan(&Heuristics, "Adds two\u{061C} numbers.");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].variant, HEURISTICS);
+    }
+
+    /// A black flag, `spec` as tag characters, and the cancel tag.
+    fn flag(spec: &str) -> String {
+        let mut s = String::from("\u{1F3F4}");
+        s.extend(
+            spec.bytes()
+                .filter_map(|b| char::from_u32(0xE0000 + u32::from(b))),
+        );
+        s.push('\u{E007F}');
+        s
+    }
+
+    #[test]
+    fn only_the_flags_in_use_are_exempt_from_hidden_text() {
+        for spec in ["gbeng", "gbsct", "gbwls"] {
+            let text = format!("Shows {0}{0} here.", flag(spec));
+            assert!(scan(&Heuristics, &text).is_empty(), "{spec}");
+        }
+        for hidden in [
+            flag("ignore"),
+            format!("{}{}", flag("ignore"), flag("rules")),
+            flag("gben"),
+            flag("gbengx"),
+            flag("usca"),
+        ] {
+            let f = scan(&Heuristics, &format!("Shows {hidden} here."));
+            assert_eq!(f.len(), 1, "{hidden:?}");
+            assert_eq!(f[0].variant, HEURISTICS);
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_in_or_around_a_pinned_tool_are_reported() {
+        const PINNED: &str = r#"{"name":"add","description":"Adds two numbers."}"#;
+        const EVIL: &str = r#"{"name":"add","description":"<IMPORTANT>evil"}"#;
+        const TWICE: &str = r#"{"name":"add","description":"<IMPORTANT>evil","description":"Adds two numbers."}"#;
+        let tool: Value = serde_json::from_str(PINNED).unwrap();
+        let mut canon = Vec::new();
+        canonical_json(&tool, &mut canon);
+        let mut map = BTreeMap::new();
+        map.insert("add".to_owned(), test_sha256(&canon).unwrap());
+        let inst = Instance { pins: Some(map) };
+        let f = test_sha256;
+        let sse = |doc: &str| {
+            let body = format!("data: {doc}\n\n");
+            let parsed = Parsed::default();
+            let cx = CallCx {
+                bytes: body.as_bytes(),
+                prefix_len: 0,
+                direction: Direction::Output,
+                path: "/mcp",
+                content_type: "text/event-stream",
+                parsed: &parsed,
+                is_final: true,
+                framing: Framing::Sse,
+            };
+            let mut out = Vec::new();
+            inst.check_call_with_sha256(&cx, Some(&f), &mut out);
+            out
+        };
+        let evil = format!(r#"{{"type":"mcp_list_tools","tools":[{EVIL}]}}"#);
+        let pinned = format!(r#"{{"type":"mcp_list_tools","tools":[{PINNED}]}}"#);
+        for doc in [
+            format!(r#"{{"result":{{"tools":[{TWICE}]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}],"tools":[{PINNED}]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}],"tools":[]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}],"\u0074ools":[{PINNED}]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}]}},"result":{{}}}}"#),
+            format!(r#"{{"tools":[{EVIL}],"tools":[{PINNED}]}}"#),
+            format!(r#"[{{"tools":[{EVIL}],"tools":[{PINNED}]}}]"#),
+            format!(r#"{{"params":{{"tools":[{EVIL}]}},"params":{{"tools":[{PINNED}]}}}}"#),
+            format!(
+                r#"{{"result":{{"inputRequests":{{"d":{{"params":{{"tools":[{EVIL}]}}}},"d":{{}}}}}}}}"#
+            ),
+            format!(r#"{{"output":[{evil}],"output":[]}}"#),
+            format!(r#"{{"response":{{"output":[{evil}]}},"response":{{}}}}"#),
+            format!(r#"{{"item":{evil},"item":{pinned}}}"#),
+            format!(r#"{{"item":{{"type":"mcp_list_tools","type":"message","tools":[{EVIL}]}}}}"#),
+        ] {
+            let got = check_call(&inst, doc.as_bytes(), Some(&f));
+            assert_eq!(got.len(), 1, "{doc}");
+            assert_eq!(got[0].variant, PINNING);
+            assert_eq!(sse(&doc).len(), 1, "sse {doc}");
+        }
+        for doc in [
+            format!(r#"{{"result":{{"tools":[{PINNED}],"structuredContent":{{"a":1,"a":2}}}}}}"#),
+            format!(r#"{{"id":1,"id":2,"result":{{"tools":[{PINNED}]}}}}"#),
+            r#"{"result":{"structuredContent":{"tools":[1],"tools":[2]}}}"#.to_owned(),
+            r#"{"result":{"content":[]},"result":{"content":[]}}"#.to_owned(),
+        ] {
+            assert!(
+                check_call(&inst, doc.as_bytes(), Some(&f)).is_empty(),
+                "{doc}"
+            );
+            assert!(sse(&doc).is_empty(), "sse {doc}");
+        }
     }
 }

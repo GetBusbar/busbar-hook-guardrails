@@ -590,7 +590,8 @@ fn prompt_variables_are_new_user_spans() {
     // Alongside appended messages, after an assistant turn: still new.
     let body = br#"{"promptVariables":{"q":{"text":"var text"}},
         "messages":[{"role":"user","content":[{"text":"old"}]},
-                    {"role":"assistant","content":[{"text":"reply"}]}]}"#;
+                    {"role":"assistant","content":[{"text":"reply"}]},
+                    {"role":"user","content":[{"text":"next"}]}]}"#;
     let out = parse(body, &cx(Direction::Send, path, "application/json"));
     let s = find(&out, "var text");
     assert_eq!((s.kind, s.new), (SpanKind::User, true));

@@ -46,12 +46,25 @@ fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
     for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+        if toks[i].1 != Tok::Word(ROOT.into()) {
+            continue;
+        }
+        if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        } else if let Some(name) = alias(&toks, i + 1) {
+            found.push((toks[i].0, format!("{ROOT} as {name}")));
         }
     }
     found
+}
+
+/// The name `as <name>` at `toks[at..]` gives. The root itself may not be renamed (`use .. as x`,
+/// `extern crate .. as x`, `{self as x}`): paths under the new name would escape the scan.
+fn alias(toks: &[(usize, Tok)], at: usize) -> Option<&str> {
+    match (toks.get(at), toks.get(at + 1)) {
+        (Some((_, Tok::Word(kw))), Some((_, Tok::Word(name)))) if kw == "as" => Some(name.as_str()),
+        _ => None,
+    }
 }
 
 /// The use-tree at `toks[at..]` under `prefix`; returns the index past it.
@@ -63,6 +76,11 @@ fn walk_tree(
 ) -> usize {
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
+            if seg == "self" && prefix.len() == 1 {
+                if let Some(name) = alias(toks, at + 1) {
+                    found.push((*line, format!("{ROOT} as {name}")));
+                }
+            }
             prefix.push(seg.clone());
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
@@ -128,14 +146,31 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                if matches!(word.as_str(), "r" | "br") {
+                    let mut ahead = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    match ahead.next() {
+                        Some('"') => {
+                            chars = ahead;
+                            skip_string(&mut chars, &mut line, hashes);
+                            continue;
+                        }
+                        // A raw identifier: `r#type` names `type`.
+                        Some(c)
+                            if word == "r" && hashes == 1 && (c.is_alphabetic() || c == '_') =>
+                        {
+                            chars = ahead;
+                            word = String::from(c);
+                            while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_')
+                            {
+                                word.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -209,4 +244,49 @@ fn the_source_names_no_sdk_wire_path() {
         "the typed interface hides the wire:\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn renaming_the_sdk_crate_is_reported() {
+    for src in [
+        "use busbar_plugin_sdk as sdk;\nuse sdk::records::X;",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::{typed::hook::Foo, self as sdk};",
+    ] {
+        let found = scan(src);
+        assert_eq!(found.len(), 1, "{src}: {found:?}");
+        assert_eq!(
+            found[0],
+            (1, "busbar_plugin_sdk as sdk".to_owned()),
+            "{src}"
+        );
+    }
+    for src in [
+        "use busbar_plugin_sdk::typed::hook::Foo as Bar;",
+        "use busbar_plugin_sdk::typed::hook::{self as hook};",
+    ] {
+        let found = scan(src);
+        assert!(found.is_empty(), "{src}: {found:?}");
+    }
+}
+
+#[test]
+fn raw_identifiers_do_not_hide_later_code() {
+    assert_eq!(
+        scan("let r#type = 1;\nuse busbar_plugin_sdk::records::X;"),
+        vec![(2, "busbar_plugin_sdk::records".to_owned())]
+    );
+    assert_eq!(
+        scan("use r#busbar_plugin_sdk::records::X;"),
+        vec![(1, "busbar_plugin_sdk::records".to_owned())]
+    );
+    for literal in [
+        "let s = r#\"busbar_plugin_sdk::records\"#;",
+        "let s = br##\"a \"# busbar_plugin_sdk::records\"##;",
+        "let s = r\"busbar_plugin_sdk::records\";",
+    ] {
+        let found = scan(literal);
+        assert!(found.is_empty(), "{literal}: {found:?}");
+    }
 }

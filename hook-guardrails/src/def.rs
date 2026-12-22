@@ -360,12 +360,21 @@ pub fn validate(d: &Definition) -> Result<(), String> {
                 d.id, v.id
             ));
         }
+        if v.entropy.is_some_and(|e| !(0.0..=MAX_ENTROPY).contains(&e)) {
+            return Err(format!(
+                "definition {}/{}: entropy must be in 0..={MAX_ENTROPY}",
+                d.id, v.id
+            ));
+        }
     }
     Ok(())
 }
 
 /// The largest context window a definition may set, in bytes.
 const MAX_CONTEXT_WINDOW: usize = 4096;
+
+/// The most Shannon entropy a byte can carry, in bits: a higher minimum would reject every secret.
+const MAX_ENTROPY: f32 = 8.0;
 
 /// Whether `x` is a number in `0..=1` (NaN is not).
 fn unit(x: f32) -> bool {
@@ -433,6 +442,16 @@ mask:
             window: usize::MAX,
         });
         assert!(validate(&d).is_err());
+        for entropy in [35.0, -1.0, f32::INFINITY, f32::NAN] {
+            let mut d = ok.clone();
+            d.variants[0].entropy = Some(entropy);
+            assert!(validate(&d).is_err(), "entropy {entropy}");
+        }
+        for entropy in [0.0, 3.5, 8.0] {
+            let mut d = ok.clone();
+            d.variants[0].entropy = Some(entropy);
+            assert!(validate(&d).is_ok(), "entropy {entropy}");
+        }
         let mut d = ok;
         d.variants[0].context = Some(ContextDef {
             words: vec!["card".to_owned()],

@@ -143,6 +143,11 @@ fn v6_blocked(a: &Ipv6Addr) -> bool {
     if let Some(v4) = a.to_ipv4_mapped() {
         return v4_blocked(v4);
     }
+    // NAT64 64:ff9b:1::/48 (RFC 8215, local use only): where the IPv4 address sits depends on the operator's
+    // prefix length, so the whole range is internal.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+        return true;
+    }
     // NAT64 64:ff9b::/96.
     if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
         return v4_blocked(v4_from(s[6], s[7]));
@@ -288,6 +293,11 @@ impl Ssrf {
             Some(i) => &auth[i + 1..],
             None => auth,
         };
+        // `]` is never valid in a host outside brackets: it closes the text around the URL (`[http://127.0.0.1]`).
+        let hp = match hp.find(']') {
+            Some(i) if !hp.starts_with('[') => &hp[..i],
+            _ => hp,
+        };
         // A host longer than `MAX_HOST` skips the prefilter: it is reported unread below (URL) or left alone
         // (bare token), whatever it holds.
         if hp.is_empty() || (hp.len() <= MAX_HOST && !may_be_internal(hp)) {
@@ -395,6 +405,56 @@ impl Ssrf {
             he += 1;
         }
         self.flagged(&s[hs..he], false, false)
+    }
+
+    /// The WHATWG reading of a userinfo that goes on past `w_end`, a character that ends a URL in text but that a
+    /// client percent-encodes (`<`, `>`, a backtick, a space, an escaped `"`), so `http://x<@2130706433/` connects
+    /// to 127.0.0.1. `st` is where the URL starts. The end of that host when it is an internal target. The walk
+    /// stops at the first `/`, before any later URL's authority, so the work stays linear.
+    fn flagged_past_delim(&self, s: &str, st: usize, w_end: usize, decoded: bool) -> Option<usize> {
+        let b = s.as_bytes();
+        // The delimiter that opened the URL closes it.
+        let opener = st.checked_sub(1).map(|i| b[i]);
+        let quoted = matches!(opener, Some(b'"' | b'\'' | b'`'));
+        let closer = match opener {
+            Some(b'<') => Some(b'>'),
+            _ if quoted => opener,
+            _ => None,
+        };
+        let escaped_opener = !decoded && opener == Some(b'"') && st >= 2 && b[st - 2] == b'\\';
+        // A space is part of the URL only when the URL is a whole value.
+        let spaces = quoted || st == 0;
+        let mut end = w_end;
+        while let Some(&c) = b.get(end) {
+            let next = b.get(end + 1).copied();
+            if !decoded && c == b'\\' && next == Some(b'"') && !escaped_opener {
+                end += 2;
+                continue;
+            }
+            // In decoded text the quote that closes a JSON string is never followed by one of these.
+            if decoded && c == b'"' && next.is_some_and(|n| n == b'@' || n.is_ascii_alphanumeric()) {
+                end += 1;
+                continue;
+            }
+            if c < b' '
+                || matches!(c, 0x7f | b'/' | b'?' | b'#' | b'\\' | b'"')
+                || Some(c) == closer
+                || (c == b' ' && !spaces)
+            {
+                break;
+            }
+            end += 1;
+        }
+        let hs = w_end + memchr::memrchr(b'@', &b[w_end..end])? + 1;
+        let mut he = hs;
+        while he < end && !ends_auth(b[he]) {
+            he += 1;
+        }
+        // No client takes a host with a space in it, so words after one that follows a space make it prose.
+        if b[w_end..hs].contains(&b' ') && b[he..end].iter().any(|&c| c != b' ') {
+            return None;
+        }
+        self.flagged(&s[hs..he], false, false).then_some(he)
     }
 }
 
@@ -692,9 +752,17 @@ impl Ssrf {
                 a_end += 1;
             }
             let bad_scheme = scheme_in(BAD_SCHEMES, &s[st..at]);
-            let hit = bad_scheme
+            let mut hit = bad_scheme
                 || self.flagged(&s[h_start..a_end], false, false)
                 || self.flagged_netloc(s, a_start, h_start);
+            // With line breaks removed, the next line is read as userinfo only when the URL opens the text or a JSON
+            // string.
+            if !hit && (breaks.is_empty() || st == 0 || b[st - 1] == b'"') {
+                if let Some(he) = self.flagged_past_delim(s, st, w_end, decoded) {
+                    a_end = he;
+                    hit = true;
+                }
+            }
             if !hit || !joins_scheme(b, breaks, st, at, a_start) {
                 continue;
             }
@@ -742,30 +810,51 @@ impl Ssrf {
             if self.scheme_forms(s, ts, te, !decoded, breaks, out) || !breaks.is_empty() {
                 continue;
             }
-            if memchr::memmem::find(tok.as_bytes(), b"://").is_some() {
-                // A token holding a clean URL: only a bare host at its start (`10.0.0.5:6379/?u=http://a`); the
-                // values in its query are the URL's.
-                self.bare(s, ts, tok, out);
+            // A bare host at the start of the token (`10.0.0.5:6379/?u=http://a`).
+            if self.bare(s, ts, tok, true, out) {
                 continue;
             }
-            // `key=value`: a host before the `=` (`10.0.0.5:6379/?a=b`), else the value.
-            match tok.find('=') {
-                Some(p) => {
-                    if !self.bare(s, ts, tok, out) {
-                        self.bare(s, ts + p + 1, &tok[p + 1..], out);
-                    }
-                }
-                None => {
-                    self.bare(s, ts, tok, out);
-                }
-            }
+            // Else the values of its `key=value` pairs. Those in the query of a clean URL are the URL's, so only
+            // the pairs before the first URL count (`target=10.0.0.5&cb=https://a`).
+            let head = match memchr::memmem::find(tok.as_bytes(), b"://") {
+                Some(p) => scheme_start(b, ts, ts + p, !decoded),
+                None => i,
+            };
+            self.pairs(s, ts, &s[ts..head], base + MAX_FINDINGS, out);
         }
         out.len() - base >= MAX_FINDINGS
     }
 
+    /// The values of the `key=value` pairs of `part` (at `ps` in `s`), split at `&` and `;`: each internal one is
+    /// reported, up to `cap` findings in `out`.
+    fn pairs(&self, s: &str, ps: usize, part: &str, cap: usize, out: &mut Vec<ModFinding>) {
+        let single = !part.contains(['&', ';']);
+        let mut at = ps;
+        for (k, pair) in part.split(['&', ';']).enumerate() {
+            if out.len() >= cap {
+                return;
+            }
+            if let Some(p) = pair.find('=') {
+                let v = &pair[p + 1..];
+                // A host that its own path, query or fragment follows is a target even among other pairs
+                // (`host=metadata?a=1&b=2`). Past the first pair a `\` is more likely a JSON escape after a word.
+                let lone = single || v.contains(['/', '?', '#']) || (k == 0 && v.contains('\\'));
+                self.bare(s, at + p + 1, v, lone, out);
+            }
+            at += pair.len() + 1;
+        }
+    }
+
     /// A bare `host[:port]` at the start of `cand` (at `cs` in `s`), after an optional `//`: reported, and
-    /// true, when it is an internal target.
-    fn bare(&self, s: &str, cs: usize, cand: &str, out: &mut Vec<ModFinding>) -> bool {
+    /// true, when it is an internal target. `lone`: a value after `=` may be a single-label metadata alias.
+    fn bare(
+        &self,
+        s: &str,
+        cs: usize,
+        cand: &str,
+        lone: bool,
+        out: &mut Vec<ModFinding>,
+    ) -> bool {
         let (mut cs, mut cand) = (cs, cand);
         if let Some(rest) = cand.strip_prefix("//") {
             cs += 2;
@@ -787,8 +876,9 @@ impl Ssrf {
                 .iter()
                 .find(|&&b| !b.is_ascii_whitespace())
                 .is_none_or(|&b| b != b':');
-        let standalone =
-            (cs == 0 && tok_end == sb.len()) || json_value || (cs > 0 && sb[cs - 1] == b'=');
+        let standalone = (cs == 0 && tok_end == sb.len())
+            || json_value
+            || (lone && cs > 0 && sb[cs - 1] == b'=');
         if auth_len == 0 || !self.flagged(&c[..auth_len], true, has_slash_path || standalone) {
             return false;
         }
@@ -1223,5 +1313,106 @@ mod tests {
         }
         // Public IPv6 outside 2001::/32 stays clean.
         assert!(scan(b"http://[2001:4860:4860::8888]/").is_empty());
+    }
+
+    #[test]
+    fn g3_nat64_local_use_prefix_is_blocked() {
+        let url = "http://[64:ff9b:1::a9fe:a9fe]/";
+        let got = scan(url.as_bytes());
+        assert!(has(&got, "url", url), "{got:?}");
+        assert!(scan(b"http://[64:ff9b::808:808]/").is_empty());
+    }
+
+    #[test]
+    fn g3_userinfo_characters_that_end_text_do_not_hide_the_host() {
+        for t in [
+            "http://x<@2130706433/admin",
+            "http://x>@2130706433/admin",
+            "http://x`@2852039166/",
+            "http://x @2130706433/",
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(has(&got, "url", t), "{t}: {got:?}");
+        }
+        for t in [
+            r#"{"url":"http://x @2130706433/"}"#,
+            r#"{"url":"http://x\"@2130706433/"}"#,
+            r#"{"url":"http:\/\/x\"@2130706433\/"}"#,
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(got.iter().any(|(v, _)| v == "url"), "{t}: {got:?}");
+        }
+        for t in [
+            "<http://example.com> 2130706433",
+            "<http://example.com> @2130706433/",
+            "http://a<@example.org/",
+            "`http://example.com`@2130706433/",
+            "see http://example.com today @3",
+            r#"{"c":"<a href=\"http://example.com\">@3</a>"}"#,
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(got.is_empty(), "{t}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn g3_bracketed_url_is_checked() {
+        assert_eq!(
+            scan(b"[http://127.0.0.1]"),
+            vec![("url".to_owned(), "http://127.0.0.1".to_owned())]
+        );
+        let got = scan(b"urls: [http://169.254.169.254]");
+        assert!(has(&got, "url", "http://169.254.169.254"), "{got:?}");
+        assert!(scan(b"[http://example.com]").is_empty());
+        assert!(has(
+            &scan(b"http://[::1]:9000/"),
+            "url",
+            "http://[::1]:9000/"
+        ));
+    }
+
+    #[test]
+    fn g3_each_value_of_a_query_string_is_checked() {
+        for t in [
+            "target=169.254.169.254&cb=https://example.com",
+            "target=169.254.169.254&x=1",
+            "x=1;target=169.254.169.254",
+        ] {
+            let got = scan(t.as_bytes());
+            assert_eq!(
+                got,
+                vec![("host".to_owned(), "169.254.169.254".to_owned())],
+                "{t}"
+            );
+        }
+        // The query of a clean URL stays the URL's, and a metadata alias needs the whole value.
+        assert!(scan(b"https://example.com/?q=localhost&r=127.0.0.1").is_empty());
+        assert!(scan(b"part=snippet&fields=metadata").is_empty());
+        // One token of many pairs stays under the finding cap.
+        assert!(scan("a=10.0.0.1&".repeat(1000).as_bytes()).len() <= MAX_FINDINGS);
+    }
+
+    #[test]
+    fn g3_metadata_alias_with_its_own_query_is_reported() {
+        for (t, m) in [
+            ("host=metadata?a=1&b=2", "metadata?a=1"),
+            ("host=metadata#a&b=2", "metadata#a"),
+            ("host=metadata/&b=2", "metadata/"),
+            ("b=2&host=metadata?a=1", "metadata?a=1"),
+        ] {
+            let got = scan(t.as_bytes());
+            assert_eq!(got, vec![("host".to_owned(), m.to_owned())], "{t}");
+        }
+        // A plain word among other pairs stays clean, also next to an escaped quote or line break.
+        for t in [
+            "part=snippet&fields=metadata",
+            "fields=metadata&part=snippet",
+            "/list?part=snippet&fields=metadata",
+            r#"{"q":"{\"u\":\"part=snippet&fields=metadata\"}"}"#,
+            r#"{"q":"part=snippet&fields=metadata\nnext"}"#,
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(got.is_empty(), "{t}: {got:?}");
+        }
     }
 }
