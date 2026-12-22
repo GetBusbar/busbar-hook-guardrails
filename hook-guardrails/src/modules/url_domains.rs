@@ -891,4 +891,68 @@ mod tests {
         let conf: Vec<f32> = out.iter().map(|f| f.confidence).collect();
         assert_eq!(conf, vec![1.0_f32, 1.0]);
     }
+
+    #[test]
+    fn r5_punctuation_in_userinfo_does_not_end_the_authority() {
+        let deny = inst(&["203.0.113.7"], &[]);
+        let prefix_only = inst(&[], &["good.com"]);
+        let real_host = inst(&[], &["203.0.113.7"]);
+        for p in ["'", "`", "|", "^", "{", "}"] {
+            for userinfo in [
+                format!("good.com{p}x"),
+                format!("good.com:80{p}x"),
+                format!("{p}x"),
+            ] {
+                let url = format!("http://{userinfo}@203.0.113.7/a");
+                let text = format!("see {url} now");
+                assert_eq!(run(&deny, text.as_bytes()), vec![denied(&url)], "{text}");
+                assert_eq!(
+                    run(&prefix_only, text.as_bytes()),
+                    vec![("not-allowed".to_owned(), url.clone())],
+                    "{text}"
+                );
+            }
+            let text = format!("see http://user{p}x@203.0.113.7/a now");
+            assert!(run(&real_host, text.as_bytes()).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn r5_markdown_destination_ends_at_its_closing_parenthesis() {
+        let i = inst(&["203.0.113.7", "198.51.100.9"], &[]);
+        for (text, want) in [
+            ("[x](http://203.0.113.7)then", vec!["http://203.0.113.7"]),
+            (
+                "[x](http://203.0.113.7)[y](http://good.com)",
+                vec!["http://203.0.113.7"],
+            ),
+            ("[x]( http://203.0.113.7)then", vec!["http://203.0.113.7"]),
+            (
+                "[x](http://a'b@203.0.113.7)then",
+                vec!["http://a'b@203.0.113.7"],
+            ),
+            (
+                "[x](http://good.com/?u=http://203.0.113.7)then",
+                vec!["http://203.0.113.7"],
+            ),
+            // Balanced parentheses belong to the path.
+            (
+                "[x](http://203.0.113.7/a_(b)c)then",
+                vec!["http://203.0.113.7/a_(b)c"],
+            ),
+            (
+                "[x](http://203.0.113.7/a_(b))then",
+                vec!["http://203.0.113.7/a_(b)"],
+            ),
+            // Adjacent destinations are classified on their own.
+            (
+                "[x](http://203.0.113.7/a)[y](http://198.51.100.9)",
+                vec!["http://203.0.113.7/a", "http://198.51.100.9"],
+            ),
+        ] {
+            let want: Vec<_> = want.into_iter().map(denied).collect();
+            assert_eq!(run(&i, text.as_bytes()), want, "{text}");
+        }
+    }
+
 }

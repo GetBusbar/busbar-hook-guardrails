@@ -232,6 +232,58 @@ fn request_card_is_masked_end_to_end() {
     assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
 }
 
+/// Message part arrays holding two distinct objects at the same index: one with text and no discriminator, one
+/// with only a `file` discriminator.
+const SAME_INDEX_PARTS: [&str; 6] = [
+    r#""parts":[{"text":"card 4111 1111 1111 1111"}],"content":[{"kind":"file"}]"#,
+    r#""content":[{"text":"card 4111 1111 1111 1111"}],"parts":[{"kind":"file"}]"#,
+    r#""parts":[{"text":"card 4111 1111 1111 1111"}],"parts":[{"type":"file"}]"#,
+    r#""content":[{"text":"card 4111 1111 1111 1111"}],"content":[{"type":"file"}]"#,
+    r#""parts":[{"kind":"file"}],"content":[{"text":"card 4111 1111 1111 1111"}]"#,
+    r#""parts":[{"kind":"file"}],"parts":[{"text":"card 4111 1111 1111 1111"}]"#,
+];
+
+#[test]
+fn a2a_same_index_parts_keep_their_own_discriminator() {
+    for layout in SAME_INDEX_PARTS {
+        for (direction, role, kind) in [
+            (Direction::Send, "ROLE_USER", SpanKind::User),
+            (Direction::Output, "ROLE_AGENT", SpanKind::AgentMessage),
+        ] {
+            let body = format!(r#"{{"message":{{"role":"{role}",{layout}}}}}"#);
+            let p = parse(body.as_bytes(), direction, common::JSON);
+            assert_eq!(
+                spans(&p),
+                vec![s(kind, "card 4111 1111 1111 1111")],
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a2a_same_index_parts_card_is_blocked() {
+    let g = common::open(common::ENFORCE_CARD);
+    for layout in SAME_INDEX_PARTS {
+        for (direction, role) in [
+            (Direction::Send, "ROLE_USER"),
+            (Direction::Output, "ROLE_AGENT"),
+        ] {
+            let body = format!(r#"{{"message":{{"role":"{role}",{layout}}}}}"#);
+            let input = Input {
+                path: "/a2a",
+                ..common::input(body.as_bytes(), direction, Role::Gate, "a2a", common::JSON)
+            };
+            let v = g.screen(&input, &mut Scratch::default());
+            assert!(
+                matches!(&v.decision, Decision::Reject(RejectReason::Blocked(id)) if id.as_ref() == "pii.payment-card"),
+                "{body}: {:?}",
+                v.decision
+            );
+        }
+    }
+}
+
 #[test]
 fn f216_a2a_malformed_stream_event_fails() {
     let body = concat!(

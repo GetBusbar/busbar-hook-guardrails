@@ -293,4 +293,49 @@ mod tests {
             }
         }
     }
+
+    fn flag(id: &str) -> String {
+        let mut s = String::from(BLACK_FLAG);
+        s.extend(
+            id.bytes()
+                .filter_map(|b| char::from_u32(0xE0000 + u32::from(b))),
+        );
+        s.push(CANCEL_TAG);
+        s
+    }
+
+    fn scan(text: &str) -> Vec<(String, usize, usize, bool)> {
+        let cx = ScanCx {
+            kind: crate::types::SpanKind::User,
+            direction: crate::types::Direction::Send,
+            path: "/",
+            history: false,
+            meta: false,
+            decoded: text.as_bytes(),
+            continued: false,
+        };
+        let mut out = Vec::new();
+        HiddenText.scan(text.as_bytes(), &cx, &mut out);
+        out.into_iter()
+            .map(|f| (f.variant, f.start, f.end, f.decoded))
+            .collect()
+    }
+
+    #[test]
+    fn unrecognized_flag_identifiers_are_each_reported_at_their_decoded_offsets() {
+        let base = BLACK_FLAG.len_utf8();
+        let (first, second) = (flag("ignore"), flag("rules"));
+        let tag_chars = |start: usize, end: usize| ("tag-chars".to_owned(), start, end, true);
+
+        let one = 1 + first.len();
+        assert_eq!(scan(&format!("a{first}b")), [tag_chars(1 + base, one)]);
+        assert_eq!(
+            scan(&format!("a{first}{second}b")),
+            [
+                tag_chars(1 + base, one),
+                tag_chars(one + base, one + second.len()),
+            ]
+        );
+    }
+
 }

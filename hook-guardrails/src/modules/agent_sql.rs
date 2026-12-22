@@ -1345,6 +1345,32 @@ mod tests {
     }
 
     #[test]
+    fn double_dash_comment_ends_at_cr_or_lf() {
+        for (text, matched) in [
+            ("SELECT 1; -- note\rSELECT 2", "; -- note\rSELECT"),
+            ("SELECT 1; --note\rSELECT 2", "; --note\rSELECT"),
+            ("SELECT 1; -- note\nSELECT 2", "; -- note\nSELECT"),
+            ("SELECT 1; -- note\r\nSELECT 2", "; -- note\r\nSELECT"),
+            (
+                r#"{"query":"SELECT 1; -- note\rSELECT 2"}"#,
+                r"; -- note\rSELECT",
+            ),
+            (
+                r#"{"query":"SELECT 1; -- note\u000dSELECT 2"}"#,
+                r"; -- note\u000dSELECT",
+            ),
+        ] {
+            assert_eq!(
+                found(text),
+                vec![(V_STACK.to_owned(), matched.to_owned())],
+                "{text:?}"
+            );
+        }
+        // With no line ending the comment runs to the end of the input.
+        assert!(found("SELECT 1; -- note SELECT 2").is_empty());
+    }
+
+    #[test]
     fn backslash_is_literal_in_standard_sql() {
         let text = r"SELECT '\'; DROP TABLE users; --'";
         assert!(has(text, V_DDL, "DROP TABLE"));

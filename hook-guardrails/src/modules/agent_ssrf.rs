@@ -1037,6 +1037,38 @@ mod tests {
         // Escapes that decode to a public URL stay clean.
         let public = format!(r#"{{"url":"http://{u}0065xample.com/"}}"#);
         assert!(scan(public.as_bytes()).is_empty());
+        // A WHATWG client removes tabs, line feeds and carriage returns before it parses, so a URL holding one
+        // (literal or escaped) reads as the uninterrupted URL, over the whole of its original text.
+        let tab = format!("{u}0009");
+        for brk in ["\t", "\n", "\r", r"\t", r"\n", r"\r", tab.as_str()] {
+            for (variant, head, tail) in [
+                ("url", "http://loc", "alhost/admin"),
+                ("scheme", "fi", "le:///etc/passwd"),
+                ("scheme", "gopher", "://example.com/_x"),
+            ] {
+                let whole = format!("{head}{tail}");
+                let got = scan(whole.as_bytes());
+                assert_eq!(got, [(variant.to_owned(), whole)]);
+                let m = format!("{head}{brk}{tail}");
+                let args = format!(r#"{{"a":"x\ny","url":"{m}"}}"#);
+                for t in [&m, &args] {
+                    let got = scan(t.as_bytes());
+                    assert_eq!(got, [(variant.to_owned(), m.clone())], "{t:?}");
+                }
+            }
+            // A public host stays clean, and so does a line break after a word that ends in a colon.
+            for t in [
+                format!("http://exam{brk}ple.com/"),
+                format!(r#"{{"url":"http://exam{brk}ple.com/"}}"#),
+                format!("steps for http:{brk}1. open the page"),
+            ] {
+                let got = scan(t.as_bytes());
+                assert!(got.is_empty(), "{t:?}: {got:?}");
+            }
+        }
+        assert!(scan(b"edit this file:\n/src/main.rs").is_empty());
+        // Clients keep spaces: words separated by them are not joined.
+        assert!(scan(b"http://loc alhost/ and fi le:///etc/passwd").is_empty());
         let raw = format!(r"a{u}0031\/\\b{u}d83d{u}de00{u}d800");
         let d = unescape(&raw).expect("escapes");
         assert_eq!(d, "a1/\\b\u{1F600}\u{FFFD}");

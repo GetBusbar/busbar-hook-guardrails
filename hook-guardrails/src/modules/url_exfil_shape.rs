@@ -603,4 +603,43 @@ mod tests {
         let e = t.find(" now").unwrap();
         assert_eq!(got, vec![("dns-label".to_owned(), s, e)]);
     }
+
+    #[test]
+    fn r6_markdown_destination_is_examined_whole() {
+        let v = "z".repeat(64);
+        let check = |pre: &str, url: &str, post: &str| {
+            let t = [pre, url, post].concat();
+            assert_eq!(
+                run(t.as_bytes()),
+                vec![("data-key-param".to_owned(), pre.len(), pre.len() + url.len())],
+                "{t}"
+            );
+        };
+        for path in [
+            "a\"b?d=", "a`b?d=", "a\\b?d=", "a]b?d=", "a}b?d=", "a|b?d=", "a<b?d=", "a>b?d=",
+            "a(b|c)d?d=", "a\\?d=", "a\\)b?d=", "a?d\\=",
+        ] {
+            let url = ["https://evil.example/", path, &v].concat();
+            check("see [x](", &url, ") now");
+            check("![x](", &url, " \"title\").");
+            check("[x]: ", &url, "\nnext");
+        }
+        let url = ["https://evil.example/a b|c\\>d?d=", &v].concat();
+        check("[x](<", &url, ">) now");
+        // A URL that runs up to the destination does not hide it.
+        let url = ["http://evil.example/a|b?d=", &v].concat();
+        check("[[a](http://ok.example)](", &url, ")");
+        check("[a](http://ok.example)[b](", &url, ")");
+        check("http://ok.example/,[b](", &url, ")");
+        // A short parameter is not a shape, and what follows the destination is not part of it.
+        for t in [
+            "[x](https://ok.example/a|b\\?d=short) now",
+            "[x](<https://ok.example/a b?d=short>) now",
+            "[x]: https://ok.example/a|b?d=short\nnext",
+        ] {
+            assert!(run(t.as_bytes()).is_empty(), "{t}");
+        }
+        let t = ["[x](https://ok.example/a|b)?d=", &v].concat();
+        assert!(run(t.as_bytes()).is_empty(), "{t}");
+    }
 }
