@@ -42,10 +42,10 @@ cases:
     text: "iban DE89370400440532013001"
     expect: []
   - name: iban wrong length for country
-    text: "iban DE8937040044053201300"
+    text: "iban DE5137040044053201300"
     expect: []
   - name: iban unknown country
-    text: "iban ZZ89370400440532013000"
+    text: "iban ZZ22370400440532013000"
     expect: []
   - name: iban embedded in a longer token
     text: "token XDE89370400440532013000X"
@@ -72,7 +72,7 @@ cases:
     text: "routing number 021000022"
     expect: []
   - name: aba invalid federal reserve prefix
-    text: "routing number 991234560"
+    text: "routing number 991234561"
     expect: []
   - name: aba in a longer number
     text: "routing number 0210000211"

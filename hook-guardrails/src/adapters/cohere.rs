@@ -9,8 +9,9 @@
 //! `tool_calls[].function.arguments` and `citations[].text`. Top-level `documents[]` (a string, or
 //! `{id?, data}` whose `data` is a string or an object of strings) are `tool_result`.
 //! `tools[].function.description` and every `description` in its `parameters` schema are `tool_description`;
-//! `logprobs: true` asks for logprobs. "New" is every message after the last assistant message, except the
-//! system prompt, which is always history (GUARDRAILS §11a O12).
+//! `logprobs: true` asks for logprobs. "New" is every message after the last answered turn (assistant messages
+//! that end the request are a prefill, not an answer), except the system prompt, which is always history
+//! (GUARDRAILS §11a O12).
 //!
 //! Response: `message.content[].text` (and `message.citations[].text`) is `assistant`, `message.content[].thinking`
 //! is `reasoning`, `message.tool_plan` is `assistant`, `message.tool_calls[].function.arguments` is `tool_call`.
@@ -24,12 +25,13 @@
 //!
 //! Chat v1 (`/v1/chat`): request `message` is new `user` text, `preamble` is `system`, `chat_history[]`
 //! `message` follows its `role` (`USER`, `CHATBOT`, `SYSTEM`, `TOOL`; new after the last `CHATBOT` turn), tool
-//! result `outputs` are `tool_result` and history tool call `parameters` are `tool_call`; `documents[]` fields
-//! are `tool_result`. Response `text`, `citations[].text` and `CHATBOT` history are `assistant`, other
-//! `chat_history[]` turns follow their role, `tool_calls[].parameters` are `tool_call`, and `tools[].description`
-//! / `tools[].parameter_definitions.*.description` are `tool_description`. Embed `texts[]`, v2 `inputs[].content[]`
-//! text (non-text parts and `images[]` are opaque) and Rerank `query` are new `user` text. A complete body or
-//! stream event with none of the top-level keys read here fails (it would otherwise pass with nothing screened).
+//! result `outputs` are `tool_result`, and the `parameters` of a tool result's `call` and of a history tool call
+//! are `tool_call`; `documents[]` fields are `tool_result`. Response `text`, `citations[].text` and `CHATBOT`
+//! history are `assistant`, other `chat_history[]` turns follow their role, `tool_calls[].parameters` are
+//! `tool_call`, and `tools[].description` / `tools[].parameter_definitions.*.description` are
+//! `tool_description`. Embed `texts[]`, v2 `inputs[].content[]` text (non-text parts and `images[]` are
+//! opaque) and Rerank `query` are new `user` text. A complete body or stream event with none of the
+//! top-level keys read here fails (it would otherwise pass with nothing screened).
 //!
 //! Thinking parts are `reasoning` on assistant turns only; on another turn they are that turn's text.
 //!
@@ -39,6 +41,7 @@
 use std::borrow::Cow;
 
 use super::{
+    anthropic::{last_answered, note_roleless},
     ensure_sse_events, is_schema_desc, is_top_key, key, last_at_by, last_key, last_role, mark_meta,
     push_single, reorder_streams_by_key, set_index, sse_events, tag_msg, value, walk_one,
     walk_sse_event_raw, Adapter, Cx, Joiner, ParseError, Parsed,
@@ -121,10 +124,20 @@ struct Req<'b> {
 impl<'a> Visitor<'a> for Req<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
         self.known |= is_top_key(p, REQ_KEYS);
-        // A duplicate `messages` key: the receiver's JSON parser keeps the last array, so its roles are the
-        // ones that count. (The earlier array's strings are still screened.)
+        // A duplicate `messages` or `chat_history` key: the receiver's JSON parser keeps the last array, so its
+        // roles are the ones that count. (The earlier array's strings are still screened.)
         if !is_obj && path_is(p, &["messages"]) {
             self.roles.clear();
+        } else if !is_obj && path_is(p, &["chat_history"]) {
+            self.v1_roles.clear();
+        }
+    }
+
+    fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if is_obj && path_is(p, &["messages", "*"]) {
+            if let Some(i) = index_at(p, 1) {
+                note_roleless(&mut self.roles, i);
+            }
         }
     }
 
@@ -160,6 +173,8 @@ impl<'a> Visitor<'a> for Req<'a> {
             Some(PathSeg::Key(b"tool_results")) => {
                 if path_starts(p, &["tool_results", "*", "outputs"]) {
                     self.plain.push((SpanKind::ToolResult, s));
+                } else if path_starts(p, &["tool_results", "*", "call", "parameters"]) {
+                    self.plain.push((SpanKind::ToolCall, s));
                 }
                 return;
             }
@@ -171,7 +186,19 @@ impl<'a> Visitor<'a> for Req<'a> {
                     self.history.push((i, Which::Content, s));
                 } else if path_starts(p, &["chat_history", "*", "tool_results", "*", "outputs"]) {
                     self.history.push((i, Which::ToolResult, s));
-                } else if path_starts(p, &["chat_history", "*", "tool_calls", "*", "parameters"]) {
+                } else if path_starts(p, &["chat_history", "*", "tool_calls", "*", "parameters"])
+                    || path_starts(
+                        p,
+                        &[
+                            "chat_history",
+                            "*",
+                            "tool_results",
+                            "*",
+                            "call",
+                            "parameters",
+                        ],
+                    )
+                {
                     self.history.push((i, Which::ToolArgs, s));
                 }
                 return;
@@ -293,8 +320,8 @@ fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), 
     // A binary search per string, not a scan: the lookup stays O(log n) however many messages there are.
     // The sort is stable, so a message's last `role` copy is still its last entry.
     v.roles.sort_by_key(|&(m, _)| m);
-    // The last assistant message by its resolved role: the last entry recorded for each message.
-    let last_assistant = last_role(&v.roles, |r| r == b"assistant");
+    // The last answering assistant message by its resolved role: the last entry recorded for each message.
+    let last_assistant = last_answered(&v.roles, |r| r == b"assistant");
     for &(i, which, s) in &v.pending {
         let kind = match which {
             Which::Content => role_kind(role_of(&v.roles, i)),
@@ -312,7 +339,8 @@ fn parse_request(buf: &[u8], prefix_len: usize, out: &mut Parsed) -> Result<(), 
         push_single(out, buf, s, kind, new, false);
         tag_msg(out, from, Some(i));
     }
-    // Chat v1: the history turns after the last `CHATBOT` turn are new, as in v2.
+    // Chat v1: the history turns after the last `CHATBOT` turn are new. The live turn is `message`, so a
+    // `CHATBOT` turn that ends the history is an answer, not a prefill.
     v.v1_roles.sort_by_key(|&(m, _)| m);
     let last_chatbot = last_role(&v.v1_roles, |r| r.eq_ignore_ascii_case(b"chatbot"));
     for &(i, which, s) in &v.history {
@@ -460,8 +488,10 @@ struct Ev<'b> {
 
 impl<'a> Visitor<'a> for Ev<'a> {
     fn enter(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        // Chat v2 `content-delta` carries one top-level `logprobs` object.
         if is_obj
-            && (path_is(p, &["logprobs", "*"])
+            && (path_is(p, &["logprobs"])
+                || path_is(p, &["logprobs", "*"])
                 || path_is(p, &["delta", "logprobs", "*"])
                 || path_is(p, &["delta", "logprobs"]))
         {

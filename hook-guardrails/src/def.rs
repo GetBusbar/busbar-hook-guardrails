@@ -360,12 +360,21 @@ pub fn validate(d: &Definition) -> Result<(), String> {
                 d.id, v.id
             ));
         }
+        if v.entropy.is_some_and(|e| !(0.0..=MAX_ENTROPY).contains(&e)) {
+            return Err(format!(
+                "definition {}/{}: entropy must be in 0..={MAX_ENTROPY}",
+                d.id, v.id
+            ));
+        }
     }
     Ok(())
 }
 
 /// The largest context window a definition may set, in bytes.
 const MAX_CONTEXT_WINDOW: usize = 4096;
+
+/// The most Shannon entropy a byte can carry, in bits: a higher minimum would reject every secret.
+const MAX_ENTROPY: f32 = 8.0;
 
 /// Whether `x` is a number in `0..=1` (NaN is not).
 fn unit(x: f32) -> bool {

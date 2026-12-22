@@ -138,7 +138,10 @@ impl RawRanges {
         }
     }
 
-    fn overlaps(&self, var: u32, start: usize, end: usize) -> bool {
+    /// Whether the raw findings of `var` already cover `start..end`, so reporting it again adds nothing. One that
+    /// reaches past them is kept: the engine merges overlapping findings into one group. An empty range is
+    /// covered by one at the same position, or by a range around it.
+    fn covers(&self, var: u32, start: usize, end: usize) -> bool {
         if start == end {
             if self.zero_len.binary_search(&(var, start)).is_ok() {
                 return true;
@@ -151,22 +154,14 @@ impl RawRanges {
                 .get(p)
                 .is_some_and(|&(v, es, ee)| v == var && start < ee && es < end);
         }
-        let zp = self
-            .zero_len
-            .partition_point(|&(v, pos)| (v, pos) <= (var, start));
-        if self
-            .zero_len
-            .get(zp)
-            .is_some_and(|&(v, pos)| v == var && pos < end)
-        {
-            return true;
-        }
+        // The ranges of one variant are disjoint and ascending: only the first ending at or after `end` can
+        // cover it.
         let p = self
             .non_empty
-            .partition_point(|&(v, _, ee)| v < var || (v == var && ee <= start));
+            .partition_point(|&(v, _, ee)| v < var || (v == var && ee < end));
         self.non_empty
             .get(p)
-            .is_some_and(|&(v, es, ee)| v == var && start < ee && es < end)
+            .is_some_and(|&(v, es, _)| v == var && es <= start)
     }
 }
 
@@ -271,7 +266,7 @@ fn scan_regex_text(
                         }
                         None => (sec.start, sec.end, false),
                     };
-                    if unesc.is_some_and(|(_, r)| r.overlaps(vi as u32, start, end)) {
+                    if unesc.is_some_and(|(_, r)| r.covers(vi as u32, start, end)) {
                         at = next_at(text, m.start, m.end);
                         continue;
                     }
@@ -533,7 +528,7 @@ pub(crate) fn scan_stream_with_whole_and_modules<'a>(
                     if end > st.text.len() || start > end {
                         continue;
                     }
-                    if mod_raw_ranges.overlaps(vi, start, end) {
+                    if mod_raw_ranges.covers(vi, start, end) {
                         continue;
                     }
                     out.push(Finding {
@@ -821,6 +816,34 @@ mod tests {
             1,
             "expected single deduplicated finding: {out:?}"
         );
+    }
+
+    #[test]
+    fn raw_ranges_cover_only_what_they_contain() {
+        let st = Stream::new(SpanKind::ToolCall, true, false);
+        let raw = |var, start, end| Finding {
+            var,
+            stream: 0,
+            start,
+            end,
+            confidence: 0.9,
+            decoded: true,
+        };
+        let r = RawRanges::from_findings(
+            &[raw(0, 10, 20), raw(0, 40, 50), raw(0, 45, 60), raw(1, 5, 5)],
+            &st,
+        );
+        for (start, end) in [(10, 20), (12, 18), (40, 60), (15, 15)] {
+            assert!(r.covers(0, start, end), "{start}..{end}");
+        }
+        for (start, end) in [(10, 30), (5, 20), (5, 30), (20, 40), (15, 45), (30, 30)] {
+            assert!(!r.covers(0, start, end), "{start}..{end}");
+        }
+        // An empty raw finding covers its own position only, and one variant never covers another.
+        assert!(r.covers(1, 5, 5));
+        assert!(!r.covers(1, 6, 6));
+        assert!(!r.covers(1, 4, 8));
+        assert!(!r.covers(1, 10, 20));
     }
 
     /// The range the findings of variant `vid` cover together in the tool-call arguments `args` (ASCII, so scan

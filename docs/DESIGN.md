@@ -245,11 +245,11 @@ Send/output gates never raise `ServeError::Invocation` or `HookPrerequisite`. Th
 
 **Holdback (gates).**
 - `output_holdback_bytes` (engine default 0) keeps the last N bytes **of x′, after the whole chain**, unreleased in each non-final window. They lead the next window's content, so they count once: they enter `PRIOR_TAIL` only when they are released.
-- **Several gates:** the unit's holdback is the maximum across its gates.
+- **Several gates:** the unit's holdback is the maximum across its gates, and the unit's byte window is raised to match it (§2.4, "One window per unit").
 - **New fact `S_RELEASE_LEN`.** This is the byte offset in the current content where the **held-back tail begins**. Content before it is released after this chain; content from it onward is held for the next window. It is **informational**: block, mask and strip act on all the content, holdback included. For every gate except the last, it is **provisional**, because a later gate's rewrite in the tail moves the final boundary.
   - **Plugins act on every complete finding in the content, the holdback included.** The only deferral is a match that reaches the end of the content in a non-final window and starts in the held-back tail (at or after `S_RELEASE_LEN`), where it may be truncated; one starting earlier is acted on now; the holdback carries it whole into the next window. A finding is counted when it is acted on. `S_RELEASE_LEN` lets plugins see where the release boundary is, for diagnostics.
   - A rewrite that changes length moves the boundary. Core computes the holdback from the final x′.
-- **Flushes:** at the unit's `End`, at forced cuts (follow exchange, upgrade commit, `port_upstream.rs:829-835`) and at a ceiling cut, the holdback is screened as part of the window and released.
+- **Flushes:** at the unit's `End` and at forced cuts (follow exchange, upgrade commit, `port_upstream.rs:829-835`), the holdback is screened as part of the window and released. The content ceiling is not a flush: nothing held is released there (D3).
 - **Sizing.** Holdback is measured in wire bytes. Guardrails set **8 KiB** holdback with **16 KiB** windows, so a split value of up to about 8 KiB of wire bytes is masked whole. That covers about 40–120 characters of streamed SSE text (GUARDRAILS §5).
 - **Cost.** Release is delayed by up to the holdback, which is roughly 40 tokens on OpenAI SSE. This applies only to enforce gates.
 
@@ -309,9 +309,11 @@ Send/output gates never raise `ServeError::Invocation` or `HookPrerequisite`. Th
   - New `output_window_ms`, engine default 250 ms, for every output gate. A window is cut at its byte limit or its time limit, whichever comes first.
   - A timer raced against the far-end read fires the time cut.
   - Guardrails set `output_window_bytes: 16384` with `output_holdback_bytes: 8192` (D10). The engine's byte default stays at 4 MiB, and its holdback default is 0.
-- **One window per unit.** If any output gate on the unit is `whole`, the unit is `whole`. Otherwise the smallest byte window and the smallest ms window apply. Hook status reports the effective window.
+- **One window per unit.** If any output gate on the unit is `whole`, the unit is `whole`. Otherwise the smallest ms window applies, and the effective byte window is the smallest across the unit's gates, **raised to at least twice the unit's holdback** (even past the 4 MiB per-hook maximum). Every byte cut then releases content, and no gate's holdback shrinks.
+  - Example: a gate with a 4 MiB window and a 64 KiB holdback plus a gate with a 16 KiB window and no holdback give a 128 KiB window and a 64 KiB holdback.
+  - Hook status reports the effective window and the effective holdback.
 - **`whole`** holds to `End`, or to a forced cut (a follow exchange or an upgrade commit, `port_upstream.rs:830-835,1411-1427`), within `max_content_bytes`.
-  - At the ceiling, the window is cut, screened and released, and holding continues.
+  - When a `whole` hold reaches `max_content_bytes`, an enforce gate **fails closed** with reason `ceiling` (D3). Nothing held is released, so a value that straddles the ceiling never leaks its first part.
   - `PRIOR_TAIL` carries across forced cuts.
   - `S_FINAL` is set only at the unit's `End`.
   - Streaming is lost while `whole` is on.
@@ -404,7 +406,7 @@ The plugin's own `guardrail_unscreened_total` is separate (§5).
   - An instance without it keeps 1 MiB; larger content then gets `reason="ceiling"`. It isn't refused at bind.
 
 **Held-bytes budget `limits.hook_held_bytes`** (default 256 MiB, D9).
-- **Output gates reserve when a window opens.** The reservation covers the window ceiling (or `max_content_bytes` for `whole`), plus the view, plus an answer bound. It's all or nothing; pieces don't add to it as they arrive.
+- **Output gates reserve when a window opens.** The reservation covers the unit's effective byte window (§2.4; it includes the effective holdback), or `max_content_bytes` for `whole`, plus the view, plus an answer bound. It's all or nothing; pieces don't add to it as they arrive.
 - **Send gates reserve per exchange or message, from actual sizes.** The reservation is x + view + answer bound, where the answer bound is small for `ro` and 2 × x for `rw`, capped at `max_out`. A send point's "window" is its exchange or message.
 - **Released when the worker returns.** The reservation and the gate-lane slot are freed when the worker actually returns, not at the deadline (`call.rs:216-219,300-306`).
 - **FIFO.** Gate units wait in a FIFO queue, for at most half their deadline. Taps use their own budget (above).
@@ -464,14 +466,14 @@ The plugin's own `guardrail_unscreened_total` is separate (§5).
 | E3 | `Effects::screen_send`, with S1, S2 and S3 placement inside the cut race | `PD/port_upstream.rs:1328-1361,1411-1440`; `PD/port_carrier.rs:613-633` |
 | E4 | S4 via the `UpSend` query | `PD/port_egress.rs:1316-1356,1449-1468` |
 | E5 | S5, S6 and S7, with member protocol and scope threaded through. Upstream halt = `policy_end`. | `PD/port_duplex.rs:616-636,797-815`; `PD/port_carrier.rs:381-438,530`; `PD/port_serve.rs:967,1006`; `port_intents.rs:1662-1683` |
-| E6 | **Output on held bytes:** a sequential chain, `Body` concatenation, `Msg` to FIN, `PRIOR_TAIL` across the unit, holdback, head facts on every window, `S_FINAL`, the unit window rule, the `output_window_ms` timer, the ceiling cut, OUTPUT-document reading removed | `PD/port_hooks/stage.rs:197-271,494-508`; `PD/port_session.rs:1023-1192`; `PD/port_upstream.rs:823-899` |
+| E6 | **Output on held bytes:** a sequential chain, `Body` concatenation, `Msg` to FIN, `PRIOR_TAIL` across the unit, holdback, head facts on every window, `S_FINAL`, the unit window rule, the `output_window_ms` timer, failing closed at the content ceiling, OUTPUT-document reading removed | `PD/port_hooks/stage.rs:197-271,494-508`; `PD/port_session.rs:1023-1192`; `PD/port_upstream.rs:823-899` |
 | E7 / E7b | Response and request header stripping (2.4) | `PD/port_session.rs:1002-1016`; `PD/far_end.rs:2905-2953` |
 | E8 | Halts (2.5): `GateHalted`, the new `Attempted::GateHalted{last_dialled}`, the `Ok(Ran)` conversion, `failed()` exemptions, `response_tap`, member release, fixed text | `PD/port_upstream.rs:1215,1284-1440`; `PD/port.rs:2715-2847`; `PD/port_serve.rs:505,532-536,742-745,825-828,1077-1099,1229-1244`; `port_duplex.rs:588-595`; `R/listener_native_data.rs:1894-1928` |
 | E9 | Deadlines, the bind check, the offload lane and quarantine (2.6) | `R/min3_hooks.rs:192,220-225`; `plane_native_hooks.rs:577`; `call.rs:216-219,270-318`; `watchdog.rs:121-133,187-199` |
 | E10 | `max_content_bytes`, the `max_out` ceiling for send/output instances, the budget (reserve at window open, FIFO, release on worker return, taps never wait) | `plugin-loader/src/instance.rs:681-687`; `chains.rs:1371-1383`; `adapters/hook.rs:172-207`; `out_bufs.rs:53,57` |
 | E11 | Typed SDK `Verdicts::metric(...)` | `SDK/typed/hook_adapter.rs:336-412` |
 | E12 | Audit: amendment flag, the `wire` field, Recipe V10, the unbilled path, digests | as 2.7 |
-| E13 | **Validation:** send/output gate rules (`on_error: reject` required); send/output tap rules (`ro`, no gate windows, `tap_window_bytes`, `tap_window_ms`, `limits.hook_tap_bytes`, at most 1500 ms, no windows); keys `max_content_bytes`, `output_overlap_bytes`, `output_holdback_bytes`, `output_window_ms`, `messages` and `limits.hook_held_bytes`; **`output_holdback_bytes` < `output_window_bytes`** (refused otherwise); `whole`; `allow_unread_output` removed; `expose_message` refused; admin hook-write validation; diagnostic codes | `K/config/hooks.rs`; `K/config_validate/mod.rs:819-873`; `K/config/min3.rs:137,165-194`; `busbar-core-admin/src/v1/service.rs:860-864` |
+| E13 | **Validation:** send/output gate rules (`on_error: reject` required); send/output tap rules (`ro`, no gate windows, `tap_window_bytes`, `tap_window_ms`, `limits.hook_tap_bytes`, at most 1500 ms, no windows); keys `max_content_bytes`, `output_overlap_bytes`, `output_holdback_bytes`, `output_window_ms`, `messages` and `limits.hook_held_bytes`; **`output_holdback_bytes` < `output_window_bytes`** per hook (refused otherwise), and across a unit's gates the effective window is raised to at least twice the effective holdback (§2.4); `whole`; `allow_unread_output` removed; `expose_message` refused; admin hook-write validation; diagnostic codes | `K/config/hooks.rs`; `K/config_validate/mod.rs:819-873`; `K/config/min3.rs:137,165-194`; `busbar-core-admin/src/v1/service.rs:860-864` |
 | E14 | View construction for byte content | `PD/port_hooks/call.rs:186-199,491-504` |
 | E15 | Thread `ingress` into `Effects` | `PD/port_serve.rs:962` |
 | E16 | Docs and changelog | `docs/hooks.md`, `CHANGELOG.md` |

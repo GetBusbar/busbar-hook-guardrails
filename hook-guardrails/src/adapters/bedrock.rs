@@ -4,17 +4,21 @@
 //! Bedrock Converse / ConverseStream and InvokeModel / InvokeModelWithResponseStream.
 //!
 //! - **Converse request:** `system[].text` is `system` (history); `messages[].content[]` blocks by key: `text`,
-//!   `guardContent.text.text`, `citationsContent.content[].text` and `searchResult.content[].text` follow the
-//!   message role; strings inside `toolUse.input` are `tool_call`; `toolResult.content[]` `text`, strings inside
-//!   `json`, search results and documents are `tool_result`; `document` with a text `format` (`txt`, `md`,
-//!   `html`, `csv`; also `markdown`, `text`) and base64 `source.bytes` is decoded and screened, `source.text` /
-//!   `source.content[].text` read as text, and a document's `context` follows the document; other documents,
-//!   `image` (also `guardContent.image`, here and in `system[]`), `video` and `audio` are opaque.
+//!   `guardContent.text.text`, `citationsContent.content[].text` and a `searchResult`'s `title`, `source` and
+//!   `content[].text` follow the message role; strings inside `toolUse.input` are `tool_call`;
+//!   `toolResult.content[]` `text`, strings inside `json`, search results and documents are `tool_result`;
+//!   `document` with a text `format` (`txt`, `md`, `html`, `csv`; also `markdown`, `text`) and base64
+//!   `source.bytes` is decoded and screened, `source.text` / `source.content[].text` read as text, and a
+//!   document's `name` and `context` follow the document; other documents, `image` (also `guardContent.image`,
+//!   here and in `system[]`), `video` and `audio` are opaque.
 //!   `reasoningContent.reasoningText.text` is `reasoning` and signed; `redactedContent` is opaque.
 //!   `toolConfig.tools[].toolSpec.description` and every `description` inside its `inputSchema.json` are
-//!   `tool_description`. New spans are those after the last assistant message.
-//!   `promptVariables.*.text` (values filled into a Prompt management prompt) are new `user` spans.
-//! - **Converse response:** `output.message.content[]`, the same blocks, all new. An output body with none of
+//!   `tool_description`. New spans are those after the last answered turn: assistant messages that end the
+//!   request are a prefill, and leave the user turn before them new.
+//!   `promptVariables.*.text` (values filled into a Prompt management prompt) are new `user` spans, and
+//!   do not make the messages sent beside them history.
+//! - **Converse response:** `output.message.content[]`, the same blocks, all new. A complete body whose `output`
+//!   has no `message` object, or that carries a top-level `content` too, fails. An output body with none of
 //!   the known keys is an error body (`message`, `__type`) with nothing to screen; a top-level value that is not
 //!   an object fails.
 //! - **ConverseStream:** AWS event-stream binary framing (`application/vnd.amazon.eventstream`): prelude (total
@@ -53,9 +57,9 @@ use std::borrow::Cow;
 use base64::Engine;
 
 use super::{
-    anthropic, is_schema_desc, key, last_role, mark_meta, push_base64_single,
-    reorder_streams_by_key, role_at, set_index, tag_msg, value, walk_one, Adapter, Cx, Joiner,
-    ParseError, Parsed,
+    anthropic::{self, last_answered, note_roleless},
+    is_schema_desc, key, mark_meta, push_base64_single, reorder_streams_by_key, role_at, set_index,
+    tag_msg, value, walk_one, Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{self, index_at, path_is, path_starts, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -124,6 +128,12 @@ impl Adapter for Bedrock {
             }
             Direction::Output => {
                 if top.output {
+                    // Only `output.message` is read, so anything else would pass with nothing screened.
+                    if !top.truncated && (!top.output_message || top.content) {
+                        return Err(ParseError::Malformed(
+                            "bedrock response: output without a Converse message",
+                        ));
+                    }
                     parse_body(buf, cx, out)
                 } else if top.content {
                     anthropic::ADAPTER.parse(buf, cx, out)
@@ -153,6 +163,8 @@ struct Top {
     /// Converse `promptVariables` (a Prompt management request may carry nothing else).
     prompt_variables: bool,
     output: bool,
+    /// The last top-level `output` (the copy a receiver keeps) has a `message` object.
+    output_message: bool,
     content: bool,
     /// A top-level key other than the ones an error body carries.
     unknown: bool,
@@ -196,7 +208,10 @@ impl Top {
             b"system" => self.system = true,
             b"toolConfig" => self.tool_config = true,
             b"promptVariables" => self.prompt_variables = true,
-            b"output" => self.output = true,
+            b"output" => {
+                self.output = true;
+                self.output_message = false;
+            }
             b"content" => self.content = true,
             b"message" | b"Message" | b"__type" | b"code" => return,
             _ => {}
@@ -228,6 +243,7 @@ impl<'a> Visitor<'a> for Top {
         if is_obj && is_block(p) {
             self.block = Some(false);
         }
+        self.output_message |= is_obj && path_is(p, &["output", "message"]);
     }
     fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
         if is_obj && is_block(p) && self.block.take() == Some(false) {
@@ -365,6 +381,12 @@ impl<'a> Visitor<'a> for Body<'a> {
         if !is_obj {
             return;
         }
+        if self.request && path_is(p, &["messages", "*"]) {
+            if let Some(i) = index_at(p, 1) {
+                note_roleless(&mut self.roles, i);
+            }
+            return;
+        }
         let Some((_, rest)) = self.block(p) else {
             return;
         };
@@ -404,8 +426,8 @@ impl<'a> Visitor<'a> for Body<'a> {
                         }
                         self.items.push((msg, cat, s));
                     }
-                    // Read by the model alongside the document; doesn't make the document readable.
-                    [PathSeg::Key(b"context")] => self.items.push((msg, cat, s)),
+                    // Read by the model alongside the document; don't make the document readable.
+                    [PathSeg::Key(b"context" | b"name")] => self.items.push((msg, cat, s)),
                     _ => {}
                 }
                 return;
@@ -414,6 +436,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                 [PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"guardContent"), PathSeg::Key(b"text"), PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"citationsContent"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")]
+                | [PathSeg::Key(b"searchResult"), PathSeg::Key(b"title" | b"source")]
                 | [PathSeg::Key(b"searchResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
                     Cat::Text
                 }
@@ -430,6 +453,7 @@ impl<'a> Visitor<'a> for Body<'a> {
                 [PathSeg::Key(b"toolUse"), PathSeg::Key(b"input"), ..] => Cat::ToolCall,
                 [PathSeg::Key(b"toolResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")]
                 | [PathSeg::Key(b"toolResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"json"), ..]
+                | [PathSeg::Key(b"toolResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"searchResult"), PathSeg::Key(b"title" | b"source")]
                 | [PathSeg::Key(b"toolResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"searchResult"), PathSeg::Key(b"content"), PathSeg::Index(_), PathSeg::Key(b"text")] => {
                     Cat::ToolResult
                 }
@@ -500,7 +524,7 @@ fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseErro
             None => SpanKind::Assistant,
         }
     };
-    let last_assistant = last_role(&v.roles, |r| r == b"assistant");
+    let last_assistant = last_answered(&v.roles, |r| r == b"assistant");
     let is_new = |m: Option<u32>| -> bool {
         if !request {
             return true;
@@ -975,6 +999,12 @@ fn parse_event_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), P
 // ---------------------------------------------------------------------------------------------------------------
 // InvokeModelWithResponseStream: base64 Anthropic events inside `chunk` messages.
 
+/// Whether decoded chunk `c` could be read. Cut-off JSON is only the start of an event when the chunk itself is cut
+/// off: in a complete chunk it is malformed.
+fn is_readable(c: JStr, walked: Result<bool, json::Malformed>, bad_index: bool) -> bool {
+    !bad_index && walked.is_ok_and(|cut| !(cut && c.complete))
+}
+
 fn invoke_chunk(
     buf: &[u8],
     c: JStr,
@@ -1005,7 +1035,8 @@ fn invoke_chunk(
         return;
     };
     let mut v = anthropic::StreamEv::new(&dec, true);
-    if walk_one(&dec, 0, &mut v).is_err() || v.bad_index {
+    let walked = walk_one(&dec, 0, &mut v);
+    if !is_readable(c, walked, v.bad_index) {
         unreadable(out);
         return;
     }
@@ -1046,6 +1077,9 @@ fn invoke_chunk(
             emit_whole(c, &dec, SpanKind::ToolResult, s, out);
         }
     }
+    for &end in &v.block.images {
+        out.opaque_parts += newly_visible(end);
+    }
     let found = v
         .deltas
         .iter()
@@ -1073,7 +1107,8 @@ fn converse_chunk(
         prefix_len,
         ..StreamEv::default()
     };
-    let walked = walk_one(dec, 0, &mut v).is_ok() && !v.bad_index;
+    let walked = walk_one(dec, 0, &mut v);
+    let walked = is_readable(c, walked, v.bad_index);
     if walked && unsure && v.wrapper.is_none() && v.chunk.is_none() {
         return;
     }
@@ -1113,7 +1148,7 @@ fn emit_invoke(
 ) {
     let raw_len = c.raw_end - c.raw_start;
     for (slot, kind, meta, s) in found {
-        let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
+        let (text, _, _) = json::decode_str(&dec[s.raw_start..s.raw_end], s.complete);
         if text.is_empty() && (kind != SpanKind::Assistant || meta || !s.complete) {
             continue;
         }
@@ -1137,7 +1172,7 @@ fn emit_invoke(
 /// One complete string of a decoded invoke chunk `c` (a citation, or a tool input or result that arrives whole)
 /// as its own read-only stream over the whole base64 value.
 fn emit_whole(c: JStr, dec: &[u8], kind: SpanKind, s: JStr, out: &mut Parsed) {
-    let (text, _, _) = json::decode(&dec[s.raw_start..s.raw_end]);
+    let (text, _, _) = json::decode_str(&dec[s.raw_start..s.raw_end], s.complete);
     if text.is_empty() && (kind != SpanKind::Assistant || !s.complete) {
         return;
     }

@@ -7,11 +7,23 @@ ci-verify:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS == null'
   script:
-    - git config --global url."https://gitlab-ci-token:${CI_JOB_TOKEN}@github.com/".insteadOf "https://github.com/"
+    - |
+      # The job token lives in this job's environment only. The runner's own ~/.gitconfig is neither written nor read:
+      # an expired token an earlier job left there must not win over this one.
+      export GIT_CONFIG_GLOBAL=/dev/null
+      export GIT_CONFIG_COUNT=1
+      export GIT_CONFIG_KEY_0="url.https://gitlab-ci-token:${CI_JOB_TOKEN}@github.com/.insteadOf"
+      export GIT_CONFIG_VALUE_0="https://github.com/"
     - export CARGO_NET_GIT_FETCH_WITH_CLI=true
     - cargo fmt --all -- --check
-    - cargo clippy --workspace --all-targets --all-features -- -D warnings
-    - CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
+    - |
+      # Dependency policy (deny.toml): advisories, bans, licenses and sources, with the fleet's pinned cargo-deny.
+      if [ "$(cargo-deny --version 2>/dev/null)" != "cargo-deny 0.20.2" ]; then
+        cargo install --locked cargo-deny --version 0.20.2
+      fi
+      cargo deny --locked --all-features check
+    - cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    - CLIPPY_CONF_DIR=clippy-crate-wide cargo clippy --locked --workspace --all-targets --all-features -- -D clippy::disallowed_macros -D clippy::disallowed_methods -D clippy::disallowed_types
     - |
       # Parity is pinned to Gitleaks v8.30.1: a preinstalled binary of any other version is not used.
       gl_ok() { [ -x "$1" ] && [ "$("$1" version 2>/dev/null | tr -d 'v[:space:]')" = "8.30.1" ]; }
@@ -33,19 +45,43 @@ ci-verify:
           esac
           gl_dir="$(mktemp -d)"
           trap 'rm -rf "$gl_dir"' EXIT
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_${os}_${arch}.tar.gz" | tar -xz -C "$gl_dir" gitleaks
+          gl_tar="gitleaks_8.30.1_${os}_${arch}.tar.gz"
+          # SHA-256 digests copied from the release's own gitleaks_8.30.1_checksums.txt.
+          case "${os}_${arch}" in
+            darwin_arm64) gl_sha=b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 ;;
+            darwin_x64) gl_sha=dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709 ;;
+            linux_arm64) gl_sha=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 ;;
+            linux_x64) gl_sha=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;;
+            *) echo "FAIL: no pinned Gitleaks digest for ${os}_${arch}"; exit 1 ;;
+          esac
+          curl -fsSL -o "$gl_dir/$gl_tar" "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/$gl_tar"
+          if command -v sha256sum >/dev/null 2>&1; then
+            gl_got="$(sha256sum "$gl_dir/$gl_tar")"
+          else
+            gl_got="$(shasum -a 256 "$gl_dir/$gl_tar")"
+          fi
+          if [ "${gl_got%% *}" != "$gl_sha" ]; then
+            echo "FAIL: $gl_tar does not match its pinned SHA-256"
+            exit 1
+          fi
+          tar -xzf "$gl_dir/$gl_tar" -C "$gl_dir" gitleaks
           export GITLEAKS_BIN="$gl_dir/gitleaks"
         fi
       fi
       gl_ok "$GITLEAKS_BIN" || { echo "FAIL: $GITLEAKS_BIN is not Gitleaks v8.30.1"; exit 1; }
-    - cargo test --workspace --all-features
+    - cargo test --locked --workspace --all-features
     # Criterion benches run once in test mode, so a bench that fails to initialise turns CI red.
-    - cargo test -p busbar-hook-guardrails --all-features --benches
-    - cargo build --release -p busbar-hook-guardrails-plugin --features dropped-in
+    - cargo test --locked -p busbar-hook-guardrails --all-features --benches
+    - cargo build --release --locked -p busbar-hook-guardrails-plugin --features dropped-in
     - |
-      tree="$(cargo tree --workspace --features busbar-hook-guardrails-plugin/dropped-in -e normal,build --prefix none -f '{p}')"
+      tree="$(cargo tree --locked --workspace --features busbar-hook-guardrails-plugin/dropped-in -e normal,build --prefix none -f '{p}')"
       if printf '%s\n' "$tree" | grep -E '^(jsonschema|fancy-regex|sha2|sha1|md-5|ring|openssl|rustls|aws-lc[^ ]*) '; then
         echo "FAIL: forbidden crate in shipped dependency graph"
         exit 1
       fi
       echo "OK: shipped dependency graph has zero jsonschema, fancy-regex, or crypto crates"
+    - |
+      if printf '%s' "$CI_JOB_TOKEN" | grep -qFf - "$HOME/.gitconfig" 2>/dev/null; then
+        echo "FAIL: this job's token was written to the runner's ~/.gitconfig"
+        exit 1
+      fi

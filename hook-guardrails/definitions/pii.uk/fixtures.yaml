@@ -61,7 +61,7 @@ cases:
     text: "NHS number 3000000022"
     expect: []
   - name: nhs first digit too low
-    text: "NHS number 2000000008"
+    text: "NHS number 2000000002"
     expect: []
   - name: nhs too short
     text: "NHS number 943 476 591"

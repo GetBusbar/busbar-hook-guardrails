@@ -21,14 +21,18 @@ const REGEX_SIZE_LIMIT: usize = 1 << 20;
 const MAX_WORK: usize = 10_000;
 /// Maximum pairwise comparisons for `uniqueItems` per `Schema::validate` call.
 const MAX_UNIQUE_PAIRS: usize = 10_000;
+/// Maximum string bytes scanned (lengths counted, regexes matched) per `Schema::validate` call. A schema can
+/// revisit one long string through `$ref` within `MAX_WORK`, and the deadline cannot interrupt a validation.
+const MAX_SCAN_BYTES: usize = 64 << 20;
 
-/// Returned when validation hits the depth, step, or `uniqueItems` comparison budget.
+/// Returned when validation hits the depth, step, `uniqueItems` comparison, or string scan budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BudgetExhausted;
 
 struct WorkBudget {
     steps: usize,
     unique_pairs: usize,
+    scan_bytes: usize,
 }
 
 impl WorkBudget {
@@ -36,6 +40,7 @@ impl WorkBudget {
         Self {
             steps: MAX_WORK,
             unique_pairs: MAX_UNIQUE_PAIRS,
+            scan_bytes: MAX_SCAN_BYTES,
         }
     }
 
@@ -53,6 +58,13 @@ impl WorkBudget {
         }
         self.unique_pairs -= 1;
         self.tick()
+    }
+
+    /// Charge one scan over `len` string bytes, before it runs. Steps are not charged: one large string is
+    /// ordinary traffic.
+    fn charge_scan(&mut self, len: usize) -> Result<(), BudgetExhausted> {
+        self.scan_bytes = self.scan_bytes.checked_sub(len).ok_or(BudgetExhausted)?;
+        Ok(())
     }
 }
 
@@ -352,79 +364,180 @@ fn type_bit(name: &str) -> Result<u8, String> {
     }
 }
 
-/// Translate ECMA-262 shorthand escapes (`\d`, `\D`, `\w`, `\W`, `\b`) to ASCII forms for `regex_automata`.
+/// ECMA-262 `\s` (WhiteSpace and LineTerminator): unlike Rust's, U+FEFF is in it and U+0085 is not.
+const ECMA_SPACE: &str = concat!(
+    r"[\t\n\x0B\x0C\r\x20\x{A0}\x{1680}\x{2000}-\x{200A}",
+    r"\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]"
+);
+/// ECMA-262 `\S`.
+const ECMA_NOT_SPACE: &str = concat!(
+    r"[^\t\n\x0B\x0C\r\x20\x{A0}\x{1680}\x{2000}-\x{200A}",
+    r"\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]"
+);
+/// ECMA-262 `.` without the `s` flag: every character but the four line terminators.
+const ECMA_DOT: &str = r"[^\n\r\x{2028}\x{2029}]";
+
+/// The class an ECMA-262 class escape (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`) stands for, given its letter.
+fn ecma_class_escape(c: char) -> Option<&'static str> {
+    match c {
+        'd' => Some("[0-9]"),
+        'D' => Some("[^0-9]"),
+        'w' => Some("[0-9A-Za-z_]"),
+        'W' => Some("[^0-9A-Za-z_]"),
+        's' => Some(ECMA_SPACE),
+        'S' => Some(ECMA_NOT_SPACE),
+        _ => None,
+    }
+}
+
+/// The index past the escape whose backslash is at `i` (`\n`, `\x41`, `\u0041`, `\x{41}`, `\p{L}`).
+fn escape_end(chars: &[char], i: usize) -> usize {
+    let operand = match chars.get(i + 1) {
+        Some('p' | 'P') => 1,
+        Some('x') => 2,
+        Some('u') => 4,
+        _ => 0,
+    };
+    let end = if operand > 0 && chars.get(i + 2) == Some(&'{') {
+        chars[i + 2..]
+            .iter()
+            .position(|&c| c == '}')
+            .map_or(chars.len(), |k| i + 3 + k)
+    } else {
+        i + 2 + operand
+    };
+    end.min(chars.len())
+}
+
+/// One atom of a character class at `chars[i]`: its translation, whether it is a set of characters (which cannot
+/// end a range), and the index past it.
+fn class_atom(chars: &[char], i: usize) -> (String, bool, usize) {
+    let c = chars[i];
+    if c != '\\' {
+        // Literals to ECMA-262 that `regex-syntax` reads as a nested class or as `&&`, `--` and `~~` set operators.
+        let special = matches!(c, '&' | '~' | '-' | '[' | ']' | '^');
+        let text = if special {
+            format!("\\{c}")
+        } else {
+            String::from(c)
+        };
+        return (text, false, i + 1);
+    }
+    let letter = chars.get(i + 1).copied();
+    if let Some(class) = letter.and_then(ecma_class_escape) {
+        return (class.to_owned(), true, i + 2);
+    }
+    let end = escape_end(chars, i);
+    let text = chars[i..end].iter().collect();
+    (text, matches!(letter, Some('p' | 'P')), end)
+}
+
+/// Translate the character class whose `[` is at `open`; returns the index past its `]`. An unclosed class is
+/// left unclosed, for the regex compiler to refuse.
+fn translate_class(chars: &[char], open: usize, out: &mut String) -> usize {
+    out.push('[');
+    let mut i = open + 1;
+    if chars.get(i) == Some(&'^') {
+        out.push('^');
+        i += 1;
+    }
+    let first = i;
+    while i < chars.len() {
+        // A `]` in first position is a literal, as `regex-syntax` reads it.
+        if chars[i] == ']' && i > first {
+            out.push(']');
+            return i + 1;
+        }
+        let (low, low_is_set, next) = class_atom(chars, i);
+        out.push_str(&low);
+        i = next;
+        // `a-b` is a range, unless either side is a set: then the hyphen is a literal (ECMA-262 Annex B).
+        if chars.get(i) == Some(&'-') && chars.get(i + 1).is_some_and(|&c| c != ']') {
+            let (high, high_is_set, next) = class_atom(chars, i + 1);
+            out.push_str(if low_is_set || high_is_set {
+                r"\-"
+            } else {
+                "-"
+            });
+            out.push_str(&high);
+            i = next;
+        }
+    }
+    i
+}
+
+/// Read the inline flags of the group whose `(` is at `open` (`(?s)`, `(?i-s:`): whether they turn the `s`
+/// (dotall) flag on or off, if they name it, and the index of the `)` or `:` that ends them. `None` when the
+/// group has no flags (`(a)`, `(?P<n>a)`).
+fn inline_dotall(chars: &[char], open: usize) -> Option<(Option<bool>, usize)> {
+    if chars.get(open + 1) != Some(&'?') {
+        return None;
+    }
+    let mut on = true;
+    let mut dotall = None;
+    for (i, &c) in chars.iter().enumerate().skip(open + 2) {
+        match c {
+            ')' | ':' => return Some((dotall, i)),
+            '-' => on = false,
+            's' => dotall = Some(on),
+            c if c.is_ascii_alphabetic() => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Translate an ECMA-262 pattern for `regex_automata`: class escapes (`\d`, `\w`, `\s` and their negations),
+/// `\b`, `\B` and `.` get their ECMA-262 meaning, and characters that are literals in an ECMA-262 class stay
+/// literals. A `.` under an inline `s` flag matches every character, so it is kept.
 fn translate_ecma_regex(pat: &str) -> String {
     let mut out = String::with_capacity(pat.len() + 16);
     let chars: Vec<char> = pat.chars().collect();
     let mut i = 0usize;
-    let mut in_class = false;
-    let mut class_start = false;
+    let mut dotall = false;
+    // The `s` flag to restore at the end of each open group.
+    let mut groups: Vec<bool> = Vec::new();
     while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' {
-            if let Some(&next) = chars.get(i + 1) {
-                if in_class {
-                    match next {
-                        'd' => out.push_str("0-9"),
-                        'w' => out.push_str("0-9A-Za-z_"),
-                        'D' => out.push_str("[^0-9]"),
-                        'W' => out.push_str("[^0-9A-Za-z_]"),
-                        _ => {
-                            out.push('\\');
-                            out.push(next);
-                        }
-                    }
-                } else {
-                    match next {
-                        'd' => out.push_str("(?-u:\\d)"),
-                        'w' => out.push_str("(?-u:\\w)"),
-                        'D' => out.push_str("[^0-9]"),
-                        'W' => out.push_str("[^0-9A-Za-z_]"),
-                        'b' => out.push_str("(?-u:\\b)"),
-                        'B' => out.push_str("(?-u:\\B)"),
-                        _ => {
-                            out.push('\\');
-                            out.push(next);
-                        }
-                    }
+        match (chars[i], chars.get(i + 1)) {
+            ('\\', Some(&next)) => {
+                match next {
+                    'b' => out.push_str(r"(?-u:\b)"),
+                    'B' => out.push_str(r"(?-u:\B)"),
+                    _ => match ecma_class_escape(next) {
+                        Some(class) => out.push_str(class),
+                        None => out.extend(['\\', next]),
+                    },
                 }
-                class_start = false;
                 i += 2;
-                continue;
             }
-            out.push('\\');
-            i += 1;
-            continue;
-        }
-        if !in_class {
-            if c == '[' {
-                in_class = true;
-                class_start = true;
-            }
-            out.push(c);
-        } else {
-            if c == '[' && chars.get(i + 1) == Some(&':') {
-                if let Some(end) = (i + 2..chars.len().saturating_sub(1))
-                    .find(|&k| chars[k] == ':' && chars[k + 1] == ']')
-                {
-                    out.extend(&chars[i..=end + 1]);
-                    class_start = false;
-                    i = end + 2;
-                    continue;
+            ('[', _) => i = translate_class(&chars, i, &mut out),
+            ('(', _) => {
+                let flags = inline_dotall(&chars, i);
+                let end = flags.map_or(i, |(_, end)| end);
+                // `(?s)` opens no group: it sets the flag for the rest of the enclosing one.
+                if chars[end] != ')' {
+                    groups.push(dotall);
                 }
+                if let Some((Some(on), _)) = flags {
+                    dotall = on;
+                }
+                out.extend(&chars[i..=end]);
+                i = end + 1;
             }
-            if c == '^' && class_start {
+            (')', _) => {
+                dotall = groups.pop().unwrap_or(dotall);
+                out.push(')');
+                i += 1;
+            }
+            ('.', _) => {
+                out.push_str(if dotall { "." } else { ECMA_DOT });
+                i += 1;
+            }
+            (c, _) => {
                 out.push(c);
                 i += 1;
-                continue;
             }
-            if c == ']' && !class_start {
-                in_class = false;
-            }
-            class_start = false;
-            out.push(c);
         }
-        i += 1;
     }
     out
 }
@@ -662,6 +775,16 @@ impl<'a> Compiler<'a> {
                     && !matches!(m.get("items"), Some(Value::Array(_)))
                 {
                     return Err("additionalItems requires array-form items".to_owned());
+                }
+                if m.contains_key("prefixItems") {
+                    if self.ignore_ref_siblings {
+                        return Err("prefixItems is not a keyword of this legacy draft".to_owned());
+                    }
+                    if matches!(m.get("items"), Some(Value::Array(_))) {
+                        return Err(
+                            "prefixItems cannot be combined with array-form items".to_owned()
+                        );
+                    }
                 }
                 let mut o = ObjSchema::default();
                 if let Some(r) = m.get("$ref") {
@@ -1031,6 +1154,7 @@ impl Schema {
                             }
                         }
                         for (re, sub) in &o.pattern_properties {
+                            budget.charge_scan(k.len())?;
                             if re.is_match(k.as_bytes()) {
                                 matched = true;
                                 if !self.valid_node(*sub, val, depth + 1, budget)? {
@@ -1122,6 +1246,7 @@ impl Schema {
             }
             Value::String(s) => {
                 if o.min_length.is_some() || o.max_length.is_some() {
+                    budget.charge_scan(s.len())?;
                     let len = s.chars().count();
                     if let Some(min) = o.min_length {
                         if len < min {
@@ -1135,6 +1260,7 @@ impl Schema {
                     }
                 }
                 if let Some(re) = &o.pattern {
+                    budget.charge_scan(s.len())?;
                     if !re.is_match(s.as_bytes()) {
                         return Ok(false);
                     }

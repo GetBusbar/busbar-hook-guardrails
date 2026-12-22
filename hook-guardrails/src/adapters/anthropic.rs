@@ -10,12 +10,16 @@
 //! `tool_use.input` is an object: each string inside it is a `tool_call` (history) or, at output, a
 //! `tool_call` stream. Base64 `text/*` documents are decoded and screened; a document by URL or file id is
 //! opaque. Citation `cited_text` is assistant text (GUARDRAILS §2); a block of a type not listed here has its
-//! text fields screened as its message's text.
+//! text fields screened as its message's text. A fetched document (`web_fetch_tool_result`) is a tool result with
+//! its `title` and `context`.
+//!
+//! New spans follow the last answered turn: a request ending in assistant messages (a prefill the model
+//! continues) leaves the user turn before them new, and the prefill too.
 
 use std::borrow::Cow;
 
 use super::{
-    ensure_sse_events, is_schema_desc, is_text_media, is_top_key, key, last_role, mark_meta,
+    ensure_sse_events, is_schema_desc, is_text_media, is_top_key, key, mark_meta,
     push_base64_single, push_single, role_at, set_index, split_sse_events, stream_order_by_key,
     tag_msg, value, walk_one, walk_sse_event_raw, Adapter, Cx, Joiner, ParseError, Parsed,
     SseEvent,
@@ -53,6 +57,36 @@ impl Adapter for Anthropic {
     }
 }
 
+/// The last message a chat-style request's live turn follows: the highest message index whose resolved
+/// (last-copy) role satisfies `pred` (the model's), not counting the trailing run of such messages. Those are a
+/// prefill for the model to continue, so the user turn before them is still unanswered. `roles` is in
+/// non-decreasing message order and lists every message (see [`note_roleless`]).
+pub(crate) fn last_answered(
+    roles: &[(u32, Cow<'_, [u8]>)],
+    pred: impl Fn(&[u8]) -> bool,
+) -> Option<u32> {
+    let mut trailing = true;
+    for (k, (m, role)) in roles.iter().enumerate().rev() {
+        if roles.get(k + 1).is_some_and(|(n, _)| n == m) {
+            continue; // An earlier copy of a duplicate `role`.
+        }
+        if !pred(&role[..]) {
+            trailing = false;
+        } else if !trailing {
+            return Some(*m);
+        }
+    }
+    None
+}
+
+/// List message `i` in the role table when its object closed without a `role`. The empty role reads as the
+/// caller's, as a missing one does.
+pub(crate) fn note_roleless(roles: &mut Vec<(u32, Cow<'_, [u8]>)>, i: u32) {
+    if roles.last().is_none_or(|(m, _)| *m != i) {
+        roles.push((i, Cow::Borrowed(&[])));
+    }
+}
+
 /// A content block's strings, held until the block's `type` is known.
 #[derive(Default)]
 pub(crate) struct Block {
@@ -67,8 +101,9 @@ pub(crate) struct Block {
     media_type: Vec<u8>,
     source_type: Vec<u8>,
     pub(crate) texts: Vec<(Field, JStr)>,
-    /// Image blocks in a custom-content document's `source.content` list: unscreened, so opaque.
-    images: u32,
+    /// Image blocks in a custom-content document's `source.content` list (unscreened, so opaque): the end offset of
+    /// each one's `type` value.
+    pub(crate) images: Vec<usize>,
     /// Blocks nested in this block's `content` list that carry their own source (`document`, `image`), in order.
     nested: Vec<Block>,
 }
@@ -110,6 +145,14 @@ impl Block {
                 .any(|&(f, s)| f == Field::Data && s.raw_start <= self.prefix_len)
     }
 
+    /// The images in this block's custom content first seen in this window.
+    fn new_images(&self) -> u32 {
+        self.images
+            .iter()
+            .map(|&end| u32::from(end > self.prefix_len))
+            .sum()
+    }
+
     /// Record a `source.*` field on this block (top-level, nested, or fetched document).
     fn record_source(&mut self, buf: &[u8], rest: &[PathSeg<'_>], s: JStr) {
         use PathSeg::{Index, Key};
@@ -124,7 +167,7 @@ impl Block {
                 self.texts.push((Field::Text, s))
             }
             [Key(b"content"), Index(_), Key(b"type")] if &value(buf, s)[..] == b"image" => {
-                self.images += u32::from(s.raw_end > self.prefix_len)
+                self.images.push(s.raw_end)
             }
             _ => {}
         }
@@ -213,6 +256,11 @@ impl<'a> Visitor<'a> for Body<'a> {
     }
 
     fn leave(&mut self, p: &[PathSeg<'a>], is_obj: bool) {
+        if self.request && is_obj && path_is(p, &["messages", "*"]) {
+            if let Some(i) = index_at(p, 1) {
+                note_roleless(&mut self.roles, i);
+            }
+        }
         if is_obj && self.block_depth(p) == Some(p.len()) {
             if let Some(b) = self.cur.take() {
                 self.blocks.push(b);
@@ -239,7 +287,11 @@ impl<'a> Visitor<'a> for Body<'a> {
                 [Key(b"citations"), Index(_), Key(b"cited_text")] => {
                     b.texts.push((Field::Cited, s))
                 }
-                [Key(b"title" | b"context")] => b.texts.push((Field::Meta, s)),
+                // A document's own, or a `web_fetch_tool_result`'s fetched document's.
+                [Key(b"title" | b"context")]
+                | [Key(b"content"), Key(b"content"), Key(b"title" | b"context")] => {
+                    b.texts.push((Field::Meta, s))
+                }
                 [Key(b"content"), Index(n), Key(b"title" | b"context")] => {
                     b.nested_at(*n).texts.push((Field::Meta, s))
                 }
@@ -316,7 +368,7 @@ fn push_untyped(out: &mut Parsed, buf: &[u8], b: &Block, kind: SpanKind, new: bo
             _ => push_single(out, buf, s, kind, new, false),
         }
     }
-    out.opaque_parts += b.images;
+    out.opaque_parts += b.new_images();
     push_nested(out, buf, b, new);
 }
 
@@ -324,7 +376,7 @@ fn push_untyped(out: &mut Parsed, buf: &[u8], b: &Block, kind: SpanKind, new: bo
 /// is not in the body, so it is an opaque part, like an image by URL. Each image in a custom-content
 /// document's `source.content` is an opaque part too.
 fn push_by_reference(out: &mut Parsed, b: &Block) {
-    out.opaque_parts += b.images;
+    out.opaque_parts += b.new_images();
     if matches!(b.source_type.as_slice(), b"url" | b"file")
         && !b.texts.iter().any(|&(f, _)| f == Field::Data)
     {
@@ -389,7 +441,7 @@ fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseErro
             None => SpanKind::Assistant,
         }
     };
-    let last_assistant = last_role(&v.roles, |r| r == b"assistant");
+    let last_assistant = last_answered(&v.roles, |r| r == b"assistant");
     let is_new = |m: Option<u32>| -> bool {
         if !request {
             return true;
@@ -471,10 +523,15 @@ fn parse_body(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseErro
             }
             b"web_fetch_tool_result" => {
                 for &(f, s) in &b.texts {
-                    if f == Field::Data {
-                        push_data(out, buf, b, s, SpanKind::ToolResult, new);
+                    match f {
+                        Field::Data => push_data(out, buf, b, s, SpanKind::ToolResult, new),
+                        Field::Text | Field::Meta | Field::ToolResultText => {
+                            push_single(out, buf, s, SpanKind::ToolResult, new, false)
+                        }
+                        _ => {}
                     }
                 }
+                out.opaque_parts += b.new_images();
             }
             b"document" => {
                 for &(f, s) in &b.texts {
@@ -667,10 +724,13 @@ impl<'a> Visitor<'a> for StreamEv<'_> {
             | [Key(b"content"), Key(b"lines"), Index(_)] => {
                 b.texts.push((Field::ToolResultText, s))
             }
-            // A search result's title (`web_search_result`) is web text the model reads.
-            [Key(b"content"), Index(_), Key(b"title")] => b.texts.push((Field::Meta, s)),
-            [Key(b"content"), Key(b"content"), Key(b"source"), Key(b"type" | b"media_type" | b"data")] => {
-                b.record_source(self.buf, &rest[3..], s)
+            // A search result's title (`web_search_result`) and a fetched document's are web text the model reads.
+            [Key(b"content"), Index(_), Key(b"title")]
+            | [Key(b"content"), Key(b"content"), Key(b"title" | b"context")] => {
+                b.texts.push((Field::Meta, s))
+            }
+            [Key(b"content"), Key(b"content"), Key(b"source"), tail @ ..] => {
+                b.record_source(self.buf, tail, s)
             }
             _ => {}
         }
@@ -765,6 +825,7 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed, role: Role) -> Result
                 _ => push_single(out, buf, s, SpanKind::ToolResult, true, false),
             }
         }
+        out.opaque_parts += v.block.new_images();
         if let Some(at) = resolved_at.filter(|_| v.is_stop(ev.event)) {
             joiner.close_families(out, &F_ALL, idx, 0, at);
         }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 id: pii.dob
-version: 1
+version: 2
 title: Date of birth
 description: >
   A calendar-valid date written as a date of birth: a date next to a word such as DOB, date of birth, born,
@@ -17,6 +17,8 @@ variants:
     validators: [pii_dob_date]
     context:
       words:
+        # Context words are plain substrings, so `dob` is listed with the characters that can end it ("Adobe" is not
+        # context). The digit forms cover a label right after the date at the end of a text.
         - "dob "
         - "dob:"
         - "dob."
@@ -26,7 +28,25 @@ variants:
         - "dob="
         - "dob\""
         - "dob'"
+        - "dob\t"
+        - "dob\n"
+        - "dob\r"
+        - "dob|"
+        - "dob;"
+        - "dob/"
+        - "dob]"
+        - "dob>"
         - "(dob"
+        - "0 dob"
+        - "1 dob"
+        - "2 dob"
+        - "3 dob"
+        - "4 dob"
+        - "5 dob"
+        - "6 dob"
+        - "7 dob"
+        - "8 dob"
+        - "9 dob"
         - "d.o.b"
         - "date of birth"
         - "birth date"

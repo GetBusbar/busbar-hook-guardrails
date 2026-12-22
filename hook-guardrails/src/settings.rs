@@ -4,10 +4,11 @@
 //! Instance settings and the one resolution chain for `mode` and `action` (GUARDRAILS §3).
 //!
 //! Layers, most specific first: operator keys, then the pack's keys, then the definition default. Inside each
-//! layer: variant (`id/variant`) > glob (`id/prefix*`) > family (`@family`) > guardrail (`id`) > prefix
-//! (`category.*`). The first layer that sets a field wins, and inside a layer the most specific key that sets
-//! a field wins. On the same key, `action_by_kind[kind]` beats `action`. A `protected` variant can only be
-//! strengthened (or set `off`) by keys broader than its exact key.
+//! layer: variant (`id/variant`) > glob (`id/prefix*`) > family in one guardrail (`id/@family`) > family
+//! (`@family`) > guardrail (`id`) > prefix (`category.*`). The first layer that sets a field wins, and inside a
+//! layer the most specific key that sets a field wins. On the same key, `action_by_kind[kind]` beats `action`.
+//! A `protected` variant can only be strengthened (or set `off`) by keys broader than its exact key: a broader
+//! key's threshold above the definition's is skipped.
 
 use std::collections::BTreeMap;
 
@@ -297,12 +298,13 @@ fn key_matches(key: &str, def: &Definition, v: &VariantDef) -> Option<(Specifici
             return None;
         }
         // `secrets.gitleaks/@cloud`: a family inside one guardrail (GUARDRAILS §3, Gitleaks addressing).
+        // It outranks the same family named across guardrails.
         if let Some(fam) = vpart.strip_prefix('@') {
             return v
                 .families
                 .iter()
                 .any(|f| f == fam)
-                .then_some((Specificity::Family, 0));
+                .then_some((Specificity::Family, 1));
         }
         if let Some(prefix) = vpart.strip_suffix('*') {
             return v
@@ -332,7 +334,7 @@ fn layer_keys<'a>(
         .iter()
         .filter_map(|(k, r)| key_matches(k, def, v).map(|(s, len)| (s, std::cmp::Reverse(len), r)))
         .collect();
-    // Longer globs and prefixes are more specific inside their class.
+    // Longer globs and prefixes, and guardrail-scoped families, are more specific inside their class.
     hits.sort_by_key(|h| (h.0, h.1));
     hits.into_iter().map(|(s, _, r)| (s, r)).collect()
 }
@@ -364,7 +366,7 @@ pub fn operator_targets(
 }
 
 /// The variant's confidence threshold: the first key in the chain (operator, then pack; most specific first)
-/// that sets one, else the definition's.
+/// that sets one, else the definition's. A `protected` variant's threshold is only raised by its exact key.
 pub fn threshold(
     op: &BTreeMap<String, RuleSettings>,
     pack: Option<&PackDef>,
@@ -378,7 +380,11 @@ pub fn threshold(
     op_keys
         .iter()
         .chain(pack_keys.iter())
-        .find_map(|(_, r)| r.threshold.map(|t| t as f32))
+        .find_map(|(spec, r)| {
+            r.threshold
+                .map(|t| t as f32)
+                .filter(|t| !v.protected || *spec == Specificity::Variant || *t <= def.threshold)
+        })
         .unwrap_or(def.threshold)
 }
 

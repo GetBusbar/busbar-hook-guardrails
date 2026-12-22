@@ -260,7 +260,8 @@ pub struct Unframeable;
 /// Apply `edits` (sorted, non-overlapping, absolute offsets into `buf`, all at or after `from`) to the
 /// event-stream frames of `buf[from..]`, rebuilding each edited frame's total length and both CRCs.
 /// Bytes before the first whole frame (the rest of a frame already released) are copied unchanged and may
-/// not be edited. An edit outside a whole frame, or one that touches a frame's prelude or CRCs, is refused.
+/// not be edited. An edit outside a whole frame, one that touches a frame's prelude or CRCs, or one in a frame
+/// whose message CRC does not match its bytes is refused. Unedited frames are copied byte for byte, corrupt or not.
 pub fn rebuild_event_stream(
     buf: &[u8],
     from: usize,
@@ -292,6 +293,11 @@ pub fn rebuild_event_stream(
             out.extend_from_slice(&buf[s..e]);
             pos = e;
             continue;
+        }
+        // Rebuilding writes a fresh message CRC, which would vouch for a payload that arrived corrupt.
+        let message_crc = u32::from_be_bytes(buf[body_end..e].try_into().map_err(|_| Unframeable)?);
+        if crc32(&buf[s..body_end]) != message_crc {
+            return Err(Unframeable);
         }
         if mine
             .iter()

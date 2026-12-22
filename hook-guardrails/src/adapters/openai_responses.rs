@@ -10,8 +10,10 @@
 //! carry their payload elsewhere, also `tool_call`: `local_shell_call` `action.command[]`, `shell_call`
 //! `action.commands[]`, `apply_patch_call` `operation.diff`, `code_interpreter_call` `code` and `computer_call`
 //! `action.text`; `shell_call_output` `output[].stdout/stderr` and code interpreter `outputs[].logs` are
-//! `tool_result`; `mcp_list_tools` `tools[].description` (and descriptions in `input_schema`) are
-//! `tool_description`, as are request `tools[].description` and every `description` in a tool's `parameters`.
+//! `tool_result`, and its other outputs (images) are opaque; an item's `error` text (`mcp_call`,
+//! `mcp_list_tools`) is `tool_result`, and an `mcp_approval_response` `reason` is read like a message's text. A
+//! tool's `description`, and every one inside its `parameters` or `input_schema`, is `tool_description`: in the
+//! request's `tools[]`, in an item's (`mcp_list_tools`, `tool_search_output`) and in a namespace tool's own.
 //! `web_search_call` `action.query`/`action.queries[]`/`action.pattern`/`action.url` and
 //! `file_search_call` `queries[]` are `tool_call`; `file_search_call` `results[].text`/`results[].filename`
 //! are `tool_result`. A stored-prompt reference's `prompt.variables` values (a string, or `{type: input_text, text}`)
@@ -41,9 +43,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    ensure_sse_events, is_schema_desc, is_top_key, key, mark_meta, push_base64_single, push_single,
-    push_snapshot, reorder_streams_by_key, set_index, split_sse_events, tag_msg, value, walk_one,
-    walk_sse_event, Adapter, Cx, Joiner, ParseError, Parsed,
+    ensure_sse_events, is_top_key, key, mark_meta, push_base64_single, push_single, push_snapshot,
+    reorder_streams_by_key, set_index, split_sse_events, tag_msg, value, walk_one, walk_sse_event,
+    Adapter, Cx, Joiner, ParseError, Parsed,
 };
 use crate::json::{index_at, path_is, skip_ws, JStr, PathSeg, Visitor};
 use crate::types::{Direction, SpanKind};
@@ -98,9 +100,10 @@ enum Field {
     Args,
     /// A `data:text/*;base64,` file body (the JStr covers the base64 only).
     FileData,
-    /// Tool output inside a call item (code interpreter `outputs[].logs`): `tool_result` whatever the item.
+    /// Tool output inside a call item (code interpreter `outputs[].logs`, an `error`): `tool_result` whatever the
+    /// item.
     Result,
-    /// A tool description (`mcp_list_tools` `tools[]`): `tool_description` whatever the item.
+    /// A tool description (an item's `tools[]`): `tool_description` whatever the item.
     Desc,
     /// A non-empty result may be an image. Its item type can arrive after the result.
     Image { replayed: bool },
@@ -263,6 +266,17 @@ fn is_part(rest: &[PathSeg<'_>]) -> bool {
     )
 }
 
+/// Whether `tool`, a path inside a `tools[]` entry, is text the model reads as instructions: the tool's
+/// `description`, one anywhere in its parameter schema, or either of a tool nested in it (a namespace's `tools[]`).
+fn is_tool_desc(tool: &[PathSeg<'_>]) -> bool {
+    match tool {
+        [PathSeg::Key(b"description")]
+        | [PathSeg::Key(b"parameters" | b"input_schema"), .., PathSeg::Key(b"description")] => true,
+        [PathSeg::Key(b"tools"), PathSeg::Index(_), nested @ ..] => is_tool_desc(nested),
+        _ => false,
+    }
+}
+
 impl<'a> Visitor<'a> for Walker<'_> {
     fn enter_at(&mut self, p: &[PathSeg<'a>], is_obj: bool, offset: usize) {
         self.note_top(p);
@@ -415,8 +429,21 @@ impl<'a> Visitor<'a> for Walker<'_> {
                 [PathSeg::Key(b"outputs"), PathSeg::Index(_), PathSeg::Key(b"logs")] => {
                     it.texts.push((Field::Result, 0, s))
                 }
-                [PathSeg::Key(b"tools"), PathSeg::Index(_), PathSeg::Key(b"description")]
-                | [PathSeg::Key(b"tools"), PathSeg::Index(_), PathSeg::Key(b"input_schema"), .., PathSeg::Key(b"description")] => {
+                // Any other code interpreter output is an image by URL.
+                [PathSeg::Key(b"outputs"), PathSeg::Index(_), PathSeg::Key(b"type")]
+                    if s.complete && &value(buf, s)[..] != b"logs" =>
+                {
+                    self.opaque += u32::from(s.raw_end >= self.prefix_len)
+                }
+                // `mcp_call` and `mcp_list_tools`: the server's error, a string or an object holding text.
+                [PathSeg::Key(b"error"), tail @ ..]
+                    if !matches!(tail.last(), Some(PathSeg::Key(b"type" | b"code"))) =>
+                {
+                    it.texts.push((Field::Result, 0, s))
+                }
+                // `mcp_approval_response`: why the user approved or refused the call.
+                [PathSeg::Key(b"reason")] => it.texts.push((Field::Text, 0, s)),
+                [PathSeg::Key(b"tools"), PathSeg::Index(_), tool @ ..] if is_tool_desc(tool) => {
                     it.texts.push((Field::Desc, 0, s))
                 }
                 _ => {}
@@ -429,9 +456,7 @@ impl<'a> Visitor<'a> for Walker<'_> {
                     self.top.push((Top::Instructions, s));
                 } else if path_is(p, &["input"]) {
                     self.top.push((Top::InputString, s));
-                } else if path_is(p, &["tools", "*", "description"])
-                    // Every `description` inside a function tool's parameter schema is read as instructions.
-                    || is_schema_desc(p, &["tools", "*", "parameters"])
+                } else if matches!(p, [PathSeg::Key(b"tools"), _, tool @ ..] if is_tool_desc(tool))
                 {
                     self.top.push((Top::ToolDesc, s));
                 } else if let [PathSeg::Key(b"prompt"), PathSeg::Key(b"variables"), PathSeg::Key(_), rest @ ..] =

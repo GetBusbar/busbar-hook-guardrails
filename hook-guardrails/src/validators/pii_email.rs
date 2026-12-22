@@ -34,11 +34,11 @@ const FILE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic", "css",
     "scss", "js", "mjs", "cjs", "jsx", "tsx", "json", "html", "htm", "xml", "yml", "yaml", "toml",
     "txt", "log", "pdf", "woff", "woff2", "ttf", "eot", "otf", "map", "mp3", "mp4", "wav", "webm",
-    "gz", "tgz", "tar", "rpm", "deb", "lock",
+    "gz", "tgz", "tar", "rpm", "deb", "lock", "psd", "sketch", "eps", "apng", "jxl", "icns",
 ];
 
 /// A syntactically plausible address: sane lengths, label shape, a letters-only TLD that isn't reserved or a
-/// file extension, and not an `@2x` asset name or a dotted version string.
+/// file extension, and not a dotted version string.
 pub fn email_shape(b: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(b) else {
         return false;
@@ -89,13 +89,6 @@ pub fn email_shape(b: &[u8]) -> bool {
     if RESERVED_TLDS.contains(&tld_lower.as_str()) || FILE_EXTENSIONS.contains(&tld_lower.as_str())
     {
         return false;
-    }
-    let first = labels[0];
-    // `@2x` / `@3x` asset suffixes.
-    if let Some(n) = first.strip_suffix(['x', 'X']) {
-        if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
     }
     // Dotted version strings such as `pkg@1.2.final`.
     let numeric = |l: &str| l.bytes().all(|c| c.is_ascii_digit());

@@ -395,7 +395,13 @@ impl Guardrails {
             if adapter.name() != "text" {
                 parsed.degraded = true;
                 count(counts, Metric::Unscreened(Unscreened::Degraded), None);
-                if gate && degraded_blocks_enforcing(c, dir, kind, input.path) {
+                // Without an adapter parse, logprobs and opaque parts go unseen: a gate told to refuse them
+                // cannot tell whether the window holds any, so it fails closed.
+                if gate
+                    && (refuse_logprobs
+                        || self.scope.opaque == Opaque::Reject
+                        || degraded_blocks_enforcing(c, dir, kind, input.path))
+                {
                     return Decision::Fail(FailReason::Malformed);
                 }
             }

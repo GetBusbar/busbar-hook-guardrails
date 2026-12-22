@@ -16,7 +16,8 @@
 //! No params means no policy: nothing is reported. JSON this module can't read is reported (fail closed): a
 //! document nested deeper than the parser's limit, one the parser refuses although other parsers accept it
 //! (numbers out of range, lone surrogate escapes, `NaN`), and an output JSON document cut by the window (a
-//! non-final window, or one continuing a document), whose tool names can't all be seen.
+//! non-final window, or one continuing a document), whose tool names can't all be seen. A repeated key is read
+//! as any receiver may read it: every MCP `name` is checked, and an output call that repeats one is reported.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -151,15 +152,45 @@ impl Policy {
     }
 }
 
+/// A tool name assembled from streamed fragments.
+#[derive(Default)]
+struct Joined {
+    name: String,
+    /// A fragment came after the released context. A name without one was checked with its own window.
+    live: bool,
+}
+
+/// Append `fragment` to the name at `key`. False when a cap leaves it out.
+fn append<K: Ord>(
+    joined: &mut BTreeMap<K, Joined>,
+    key: K,
+    fragment: &str,
+    replay: bool,
+) -> bool {
+    if !joined.contains_key(&key) && joined.len() >= MAX_CALLS {
+        return false;
+    }
+    let entry = joined.entry(key).or_default();
+    if entry.name.len().saturating_add(fragment.len()) > MAX_JOINED_NAME_LEN {
+        return false;
+    }
+    entry.name.push_str(fragment);
+    entry.live |= !replay && !fragment.is_empty();
+    true
+}
+
 struct AclState<'a> {
     policy: &'a Policy,
     dir: Direction,
+    /// Reading the released context (`CallCx::prefix_len`): name fragments are kept for the ones that follow in
+    /// the window, and nothing is reported, as the context was checked with its own window.
+    replay: bool,
     blocked: bool,
     unread: bool,
     exhausted: bool,
     keys: ToolCallKeys,
-    joined: BTreeMap<(u32, ToolCallKey), String>,
-    func_call_joined: BTreeMap<u32, String>,
+    joined: BTreeMap<(u32, ToolCallKey), Joined>,
+    func_call_joined: BTreeMap<u32, Joined>,
 }
 
 impl<'a> AclState<'a> {
@@ -167,6 +198,7 @@ impl<'a> AclState<'a> {
         Self {
             policy,
             dir,
+            replay: false,
             blocked: false,
             unread: false,
             exhausted: false,
@@ -177,36 +209,29 @@ impl<'a> AclState<'a> {
     }
 
     fn check_name(&mut self, name: &str) {
-        if !self.policy.permits(name) {
+        if !self.replay && !self.policy.permits(name) {
             self.blocked = true;
         }
     }
 
+    fn mark_unread(&mut self) {
+        self.unread |= !self.replay;
+    }
+
+    fn mark_exhausted(&mut self) {
+        self.exhausted |= !self.replay;
+    }
+
     fn push_joined(&mut self, choice: u32, key: ToolCallKey, fragment: &str) {
-        if !self.joined.contains_key(&(choice, key)) && self.joined.len() >= MAX_CALLS {
-            self.exhausted = true;
-            return;
+        if !append(&mut self.joined, (choice, key), fragment, self.replay) {
+            self.mark_exhausted();
         }
-        let entry = self.joined.entry((choice, key)).or_default();
-        if entry.len().saturating_add(fragment.len()) > MAX_JOINED_NAME_LEN {
-            self.exhausted = true;
-            return;
-        }
-        entry.push_str(fragment);
     }
 
     fn push_func_call(&mut self, choice: u32, fragment: &str) {
-        if !self.func_call_joined.contains_key(&choice) && self.func_call_joined.len() >= MAX_CALLS
-        {
-            self.exhausted = true;
-            return;
+        if !append(&mut self.func_call_joined, choice, fragment, self.replay) {
+            self.mark_exhausted();
         }
-        let entry = self.func_call_joined.entry(choice).or_default();
-        if entry.len().saturating_add(fragment.len()) > MAX_JOINED_NAME_LEN {
-            self.exhausted = true;
-            return;
-        }
-        entry.push_str(fragment);
     }
 
     fn has_finding(&self) -> bool {
@@ -215,11 +240,8 @@ impl<'a> AclState<'a> {
             || self
                 .joined
                 .values()
-                .any(|n| !n.is_empty() && !self.policy.permits(n))
-            || self
-                .func_call_joined
-                .values()
-                .any(|n| !n.is_empty() && !self.policy.permits(n))
+                .chain(self.func_call_joined.values())
+                .any(|j| j.live && !self.policy.permits(&j.name))
     }
 }
 
@@ -260,7 +282,7 @@ fn payload(p: &[u8], strict: bool, state: &mut AclState<'_>) {
         Ok(None) => {}
         Err(e) => {
             if json_fail(&e, p, true, strict) == JsonFail::Unread {
-                state.unread = true;
+                state.mark_unread();
             }
         }
     }
@@ -284,17 +306,16 @@ fn payload_no_bytes(p: &[u8], strict: bool, state: &mut AclState<'_>) {
     };
     if let Err(e) = res.and_then(|()| de.end()) {
         if json_fail(&e, p, true, strict) == JsonFail::Unread {
-            state.unread = true;
+            state.mark_unread();
         }
     }
 }
 
-/// Server-sent events, split as `adapters::sse_events` splits them (LF, CRLF or bare CR line ends).
+/// Server-sent events, split as `adapters::sse_events` splits them (LF, CRLF or bare CR line ends). Those before
+/// `from` are replayed.
 fn sse(b: &[u8], from: usize, state: &mut AclState<'_>) {
     for ev in sse_events(b, 0) {
-        if ev.data_end <= from {
-            continue;
-        }
+        state.replay = ev.data_end <= from;
         payload(&event_data(&b[ev.data_start..ev.data_end]), true, state);
         if state.exhausted {
             return;
@@ -337,7 +358,8 @@ fn event_data(raw: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-/// A JSON array streamed element by element (`streamGenerateContent` without `alt=sse`).
+/// A JSON array streamed element by element (`streamGenerateContent` without `alt=sse`). The elements before
+/// `from` are replayed.
 fn array(b: &[u8], from: usize, state: &mut AclState<'_>) {
     let mut i = b
         .iter()
@@ -369,10 +391,7 @@ fn array(b: &[u8], from: usize, state: &mut AclState<'_>) {
                 return;
             }
         };
-        if i + consumed <= from {
-            i += consumed;
-            continue;
-        }
+        state.replay = i + consumed <= from;
         let mut de = serde_json::Deserializer::from_slice(&rest[..consumed]);
         let res = match state.dir {
             Direction::Send => McpSeed { state }.deserialize(&mut de),
@@ -388,6 +407,10 @@ fn array(b: &[u8], from: usize, state: &mut AclState<'_>) {
             Ok(()) => {
                 i += consumed;
             }
+            // An element of the released context was reported with its own window.
+            Err(_) if state.replay => {
+                i += consumed;
+            }
             Err(e) => {
                 if json_fail(&e, &rest[..consumed], false, true) == JsonFail::Unread {
                     state.unread = true;
@@ -398,16 +421,13 @@ fn array(b: &[u8], from: usize, state: &mut AclState<'_>) {
     }
 }
 
-/// AWS event-stream frames (Bedrock ConverseStream and InvokeModel streams).
+/// AWS event-stream frames (Bedrock ConverseStream and InvokeModel streams). Those before `from` are replayed.
 fn event_stream(b: &[u8], from: usize, state: &mut AclState<'_>) {
     let mut i = 0usize;
     while let Some(s) = first_frame(b, i) {
         let total = u32::from_be_bytes([b[s], b[s + 1], b[s + 2], b[s + 3]]) as usize;
         let headers = u32::from_be_bytes([b[s + 4], b[s + 5], b[s + 6], b[s + 7]]) as usize;
-        if s + total <= from {
-            i = s + total;
-            continue;
-        }
+        state.replay = s + total <= from;
         payload(&b[s + 12 + headers..s + total - 4], true, state);
         if state.exhausted {
             return;
@@ -546,32 +566,43 @@ impl<'de> serde::de::Visitor<'de> for McpSeed<'_, '_> {
         Ok(())
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        // Receivers differ on which copy of a repeated key they keep: the call counts when any `method` is
+        // `tools/call`, and every `name` of every `params` is checked.
         let mut is_tools_call = false;
-        let mut params_name: Option<String> = None;
+        let mut names: Vec<String> = Vec::new();
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
             if k == "method" {
-                is_tools_call = map
+                is_tools_call |= map
                     .next_value_seed(OptStringSeed)?
                     .is_some_and(|m| m == "tools/call");
             } else if k == "params" {
-                params_name = map.next_value_seed(McpParamsNameSeed)?;
+                names.append(&mut map.next_value_seed(NamesSeed)?.all);
             } else {
                 map.next_value_seed(SkipJson)?;
             }
         }
         if is_tools_call {
-            if let Some(name) = params_name {
-                self.state.check_name(&name);
+            for name in &names {
+                self.state.check_name(name);
             }
         }
         Ok(())
     }
 }
 
-struct McpParamsNameSeed;
+/// The `name` strings of a JSON object, every copy of a repeated key included.
+#[derive(Default)]
+struct Names {
+    all: Vec<String>,
+    /// The object has more than one `name` key.
+    repeated: bool,
+}
 
-impl<'de> DeserializeSeed<'de> for McpParamsNameSeed {
-    type Value = Option<String>;
+/// Reads [`Names`] (none when the value is not an object).
+struct NamesSeed;
+
+impl<'de> DeserializeSeed<'de> for NamesSeed {
+    type Value = Names;
 
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
@@ -581,49 +612,65 @@ impl<'de> DeserializeSeed<'de> for McpParamsNameSeed {
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for McpParamsNameSeed {
-    type Value = Option<String>;
+impl<'de> serde::de::Visitor<'de> for NamesSeed {
+    type Value = Names;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MCP params object")
+        f.write_str("an object with a tool name")
     }
 
     fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
         SkipJson.visit_seq(seq)?;
-        Ok(None)
+        Ok(Names::default())
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut name: Option<String> = None;
+        let mut names = Names::default();
+        let mut seen = false;
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
             if k == "name" {
-                name = map.next_value_seed(OptStringSeed)?;
+                names.repeated |= seen;
+                seen = true;
+                names.all.extend(map.next_value_seed(OptStringSeed)?);
             } else {
                 map.next_value_seed(SkipJson)?;
             }
         }
-        Ok(name)
+        Ok(names)
     }
+}
+
+/// The `type` of an output item or content block that is a tool call.
+fn is_call_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "tool_use"
+            | "server_tool_use"
+            | "mcp_tool_use"
+            | "function_call"
+            | "custom_tool_call"
+            | "mcp_call"
+    )
 }
 
 /// Streaming visitor for LLM output tool calls (`Direction::Output`).
@@ -684,16 +731,24 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
         Ok((None, None))
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut ty: Option<String> = None;
+        let mut call_type = false;
         let mut name: Option<String> = None;
         let mut bytes: Option<String> = None;
-        let mut has_func_or_custom = false;
+        // Receivers differ on which copy of a repeated key they keep, so an object that repeats a key that names
+        // the tool counts as unread.
+        let (mut has_name, mut has_function, mut has_custom) = (false, false, false);
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
             if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "type" {
-                ty = map.next_value_seed(OptStringSeed)?;
+                call_type |= map
+                    .next_value_seed(OptStringSeed)?
+                    .is_some_and(|t| is_call_type(&t));
             } else if k == "name" {
+                if has_name {
+                    self.state.mark_unread();
+                }
+                has_name = true;
                 name = map.next_value_seed(OptStringSeed)?;
             } else if self.capture_bytes && k == "bytes" {
                 bytes = map.next_value_seed(OptStringSeed)?;
@@ -704,8 +759,16 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
             } else if matches!(k.as_ref(), "function_call" | "functionCall" | "toolUse")
                 || (self.in_tool_call_item && matches!(k.as_ref(), "function" | "custom"))
             {
-                if self.in_tool_call_item && (k == "function" || k == "custom") {
-                    has_func_or_custom = true;
+                if k == "function" {
+                    if has_function {
+                        self.state.mark_unread();
+                    }
+                    has_function = true;
+                } else if k == "custom" {
+                    if has_custom {
+                        self.state.mark_unread();
+                    }
+                    has_custom = true;
                 }
                 let (child_name, _) = map.next_value_seed(LlmSeed {
                     state: self.state,
@@ -723,22 +786,7 @@ impl<'de> serde::de::Visitor<'de> for LlmSeed<'_, '_> {
                 })?;
             }
         }
-        if matches!(
-            ty.as_deref(),
-            Some(
-                "tool_use"
-                    | "server_tool_use"
-                    | "mcp_tool_use"
-                    | "function_call"
-                    | "custom_tool_call"
-                    | "mcp_call"
-            )
-        ) {
-            if let Some(ref n) = name {
-                self.state.check_name(n);
-            }
-        }
-        if self.in_tool_call_item && !has_func_or_custom {
+        if call_type || (self.in_tool_call_item && !has_function && !has_custom) {
             if let Some(ref n) = name {
                 self.state.check_name(n);
             }
@@ -802,7 +850,7 @@ impl<'de> serde::de::Visitor<'de> for ToolCallsArraySeed<'_, '_> {
         LlmSeed {
             state: self.state,
             capture_bytes: false,
-            in_tool_call_item: false,
+            in_tool_call_item: true,
         }
         .visit_map(map)?;
         Ok(())
@@ -879,6 +927,8 @@ struct DeltaToolCall {
     id: Option<String>,
     func_name: Option<String>,
     custom_name: Option<String>,
+    /// A key that says which call this is, or what it calls, came more than once.
+    repeated: bool,
 }
 
 struct ChoiceSeed<'a, 'b> {
@@ -939,6 +989,9 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
             if skip_key(&k) {
                 map.next_value_seed(SkipJson)?;
             } else if k == "index" {
+                if choice_idx != StreamIndex::Absent {
+                    self.state.mark_unread();
+                }
                 choice_idx = map.next_value_seed(StreamIndexSeed)?;
             } else if k == "delta" {
                 map.next_value_seed(DeltaSeed {
@@ -969,11 +1022,14 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
             StreamIndex::Valid(n) => n,
             StreamIndex::Absent => self.pos,
             StreamIndex::Invalid => {
-                self.state.unread = true;
+                self.state.mark_unread();
                 self.pos
             }
         };
         for dc in delta_calls {
+            if dc.repeated {
+                self.state.mark_unread();
+            }
             let has_name = dc.func_name.as_deref().is_some_and(|s| !s.is_empty())
                 || dc.custom_name.as_deref().is_some_and(|s| !s.is_empty());
             if dc.index == StreamIndex::Absent {
@@ -999,9 +1055,9 @@ impl<'de> serde::de::Visitor<'de> for ChoiceSeed<'_, '_> {
                 }
                 Err(()) => {
                     if dc.index == StreamIndex::Invalid {
-                        self.state.unread = true;
+                        self.state.mark_unread();
                     } else if dc.id.as_deref().is_some_and(|s| !s.is_empty()) || has_name {
-                        self.state.exhausted = true;
+                        self.state.mark_exhausted();
                     }
                 }
             }
@@ -1080,7 +1136,9 @@ impl<'de> serde::de::Visitor<'de> for DeltaSeed<'_, '_> {
                     in_tool_call_item: false,
                 })?;
                 if let Some(n) = fn_name {
-                    *self.func_name = Some(n);
+                    if self.func_name.replace(n).is_some() {
+                        self.state.mark_unread();
+                    }
                 }
             } else if matches!(k.as_ref(), "functionCall" | "toolUse") {
                 let (child_name, _) = map.next_value_seed(LlmSeed {
@@ -1149,7 +1207,7 @@ impl<'de> serde::de::Visitor<'de> for DeltaToolCallsSeed<'_, '_> {
             if self.calls.len() < MAX_CALLS {
                 self.calls.push(dc);
             } else {
-                self.state.exhausted = true;
+                self.state.mark_exhausted();
             }
         }
         Ok(())
@@ -1158,7 +1216,7 @@ impl<'de> serde::de::Visitor<'de> for DeltaToolCallsSeed<'_, '_> {
         LlmSeed {
             state: self.state,
             capture_bytes: false,
-            in_tool_call_item: false,
+            in_tool_call_item: true,
         }
         .visit_map(map)?;
         Ok(())
@@ -1212,15 +1270,23 @@ impl<'de> serde::de::Visitor<'de> for DeltaToolCallSeed {
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut dc = DeltaToolCall::default();
+        let (mut function, mut custom) = (false, false);
         while let Some(k) = map.next_key_seed(CowStrSeed)? {
             if k == "index" {
+                dc.repeated |= dc.index != StreamIndex::Absent;
                 dc.index = map.next_value_seed(StreamIndexSeed)?;
             } else if k == "id" {
                 dc.id = map.next_value_seed(OptStringSeed)?;
             } else if k == "function" {
-                dc.func_name = map.next_value_seed(McpParamsNameSeed)?;
+                let mut names = map.next_value_seed(NamesSeed)?;
+                dc.repeated |= function || names.repeated;
+                function = true;
+                dc.func_name = names.all.pop();
             } else if k == "custom" {
-                dc.custom_name = map.next_value_seed(McpParamsNameSeed)?;
+                let mut names = map.next_value_seed(NamesSeed)?;
+                dc.repeated |= custom || names.repeated;
+                custom = true;
+                dc.custom_name = names.all.pop();
             } else {
                 map.next_value_seed(SkipJson)?;
             }
@@ -1944,6 +2010,31 @@ mod tests {
             assert!(blocked_after(deny(&["delete_db"]), &tail, &body));
             assert!(blocked_after(allow(&["read_*"]), &tail, &body));
             assert!(!blocked_after(allow(&["delete_db"]), &tail, &body));
+        }
+    }
+
+    #[test]
+    fn g3_calls_whole_in_the_released_context_are_not_reported_again() {
+        for tail in [
+            call_event("delete_db"),
+            legacy_event("delete_db"),
+            // A whole call that is not joined, and an event the parser refuses.
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"delete_db\"}}\n\n"
+                .to_owned(),
+            "data: {\"n\":1e400}\n\n".to_owned(),
+        ] {
+            assert!(
+                !blocked_after(deny(&["delete_db"]), &tail, TEXT_EVENT),
+                "{tail}"
+            );
+            // A later delta of the same call without a name does not report it either.
+            let args = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"\",\"arguments\":\"{}\"}}]}}]}\n\n";
+            assert!(!blocked_after(deny(&["delete_db"]), &tail, args), "{tail}");
+            assert!(blocked_after(
+                deny(&["rm"]),
+                &tail,
+                "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"rm\"}}\n\n"
+            ));
         }
     }
 

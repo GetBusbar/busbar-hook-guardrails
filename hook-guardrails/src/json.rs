@@ -427,7 +427,7 @@ fn valid_scalar_prefix(raw: &[u8]) -> bool {
 /// Whether an escaped key decodes to a plain name (ASCII letters, digits, `_`). No serializer escapes those
 /// characters, and keys are matched raw, so such a key could only hide a field (`"c\u006fntent"`).
 fn escaped_plain_key(raw: &[u8]) -> bool {
-    let (text, _, _) = decode(raw);
+    let (text, _, _) = decode_str(raw, true);
     !text.is_empty() && text.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
@@ -472,10 +472,19 @@ pub fn raw_at_escapes(escapes: &[EscRun], i: u32) -> u32 {
 /// Decoded text, optional escape map, and number of raw bytes consumed.
 pub type Decoded<'a> = (Cow<'a, [u8]>, Option<Box<[EscRun]>>, usize);
 
-/// Decode the inside of a JSON string. Returns the text, the sparse decoded→raw escape map (only when at
-/// least one escape was decoded), and how many raw bytes were consumed (a cut-off escape at the end is left
-/// out).
+/// Decode the inside of a JSON string that may be cut off at the end of the buffer: [`decode_str`] with
+/// `complete` false.
 pub fn decode(raw: &[u8]) -> Decoded<'_> {
+    decode_str(raw, false)
+}
+
+/// Decode the inside of a JSON string. Returns the text, the sparse decoded→raw escape map (only when at
+/// least one escape was decoded), and how many raw bytes were consumed.
+///
+/// `complete`: the closing quote was seen ([`JStr::complete`]), so nothing at the end is cut off. A lone high
+/// surrogate there is U+FFFD and a short `\u` escape is kept literally, as anywhere else in the string.
+/// Otherwise an escape the end of the buffer may have cut off is left out.
+pub fn decode_str(raw: &[u8], complete: bool) -> Decoded<'_> {
     if memchr::memchr(b'\\', raw).is_none() {
         return (Cow::Borrowed(raw), None, raw.len());
     }
@@ -524,7 +533,7 @@ pub fn decode(raw: &[u8]) -> Decoded<'_> {
             continue;
         }
         let Some(hi) = hex4(raw, i + 2) else {
-            if cut_escape(&raw[i..]) {
+            if !complete && cut_escape(&raw[i..]) {
                 break;
             }
             // Invalid `\u` escape: keep it literally, like any other invalid escape.
@@ -536,7 +545,7 @@ pub fn decode(raw: &[u8]) -> Decoded<'_> {
         let mut len = 6;
         if (0xD800..0xDC00).contains(&hi) {
             // Its low half may be cut off at the end of the buffer; otherwise a lone high surrogate is U+FFFD.
-            if cut_escape(&raw[i + 6..]) {
+            if !complete && cut_escape(&raw[i + 6..]) {
                 break;
             }
             if raw.get(i + 6..i + 8) == Some(b"\\u".as_slice()) {
@@ -767,6 +776,23 @@ mod tests {
                 "expected malformed for {:?}",
                 std::str::from_utf8(bad)
             );
+        }
+    }
+
+    #[test]
+    fn a_complete_string_has_no_cut_off_escape() {
+        let (text, map, consumed) = decode_str(br"ab\ud83d", true);
+        assert_eq!(&*text, "ab\u{FFFD}".as_bytes());
+        assert_eq!(consumed, 8);
+        assert_eq!(map.expect("escape run").len(), 1);
+        let (text, _, consumed) = decode_str(br"ab\ud83d\u12", true);
+        assert_eq!(&*text, "ab\u{FFFD}\\u12".as_bytes());
+        assert_eq!(consumed, 12);
+        // The same bytes at the end of a truncated buffer may still grow.
+        for raw in [br"ab\ud83d".as_slice(), br"ab\ud83d\u12".as_slice()] {
+            let (text, _, consumed) = decode_str(raw, false);
+            assert_eq!(&*text, b"ab");
+            assert_eq!(consumed, 2);
         }
     }
 

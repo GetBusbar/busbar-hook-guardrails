@@ -28,10 +28,12 @@
 //! Kinds: a message with role user is `user`, role agent is `agent_message`; artifacts are `agent_message`.
 //! New: at send, the submitted message; at output, everything except `Task.history`. Text parts and the strings
 //! inside data parts are screened; base64 file parts with a `text/*` media type are decoded and screened;
-//! other files (bytes or URI) are opaque. Nothing in A2A is signed.
+//! other files (bytes or URI) are opaque. Every payload field of a part is read, whatever its `kind` or `type`
+//! says. Nothing in A2A is signed.
 //!
 //! In a stream, the text parts of one artifact (by `artifactId`, or `index` in v0.1) are joined into one stream
-//! across `append: true` chunks; `lastChunk: true` or a `final: true` status update closes it.
+//! across `append: true` chunks; `lastChunk: true` or a `final: true` status update closes it. An update cut off
+//! by the end of the window before its `append` is joined too, until the next window shows the flag.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -85,15 +87,28 @@ type HKey = (u32, u32, Slot, u32);
 /// One event or task entry within a JSON document: `(batch element, tasks[] position)`.
 type EvKey = (u32, u32);
 
-/// One part's strings, held until the whole document is read (the discriminator can come last).
-struct Part<'b> {
+/// The artifact update of an event, as a holder.
+fn update_key(ev: EvKey) -> HKey {
+    (ev.0, ev.1, Slot::ArtifactUpdate, 0)
+}
+
+/// The batch element (0 when not a batch) whose object `p` names.
+fn item_of(p: &[PathSeg<'_>]) -> Option<u32> {
+    match p {
+        [] => Some(0),
+        [PathSeg::Index(n)] => Some(*n),
+        _ => None,
+    }
+}
+
+/// One part's strings, held until the whole document is read (the media type can come last). A `kind` or `type`
+/// is not consulted: v1.0 and protobuf JSON receivers select the payload by the field that is present, so every
+/// payload field is read whatever the discriminator says.
+struct Part {
     holder: HKey,
     idx: u32,
     /// Path depth of the part object until its closing brace is seen.
     open_depth: Option<usize>,
-    /// Every `kind`/`type` value, duplicates included: the part is read as each of them, so a second `kind` (or a
-    /// `type` beside `kind`) can't switch off screening of what a keep-first receiver reads.
-    disc: Vec<Cow<'b, [u8]>>,
     /// Every `text` value: a duplicate key is screened too, whichever copy the receiver keeps.
     text: Vec<JStr>,
     data: Vec<JStr>,
@@ -104,13 +119,12 @@ struct Part<'b> {
     uri_start: Option<usize>,
 }
 
-impl Part<'_> {
+impl Part {
     fn new(holder: HKey, idx: u32) -> Self {
         Part {
             holder,
             idx,
             open_depth: None,
-            disc: Vec::new(),
             text: Vec::new(),
             data: Vec::new(),
             bytes: Vec::new(),
@@ -118,17 +132,13 @@ impl Part<'_> {
             uri_start: None,
         }
     }
-
-    /// The part is of type `d` (by any of its discriminator copies), or carries no discriminator (v1.0).
-    fn is(&self, d: &[u8]) -> bool {
-        self.disc.is_empty() || self.disc.iter().any(|x| &x[..] == d)
-    }
 }
 
 /// Per-holder metadata for an artifact update (`artifactId`/`index`, `append`, `lastChunk`).
 #[derive(Default)]
 struct ArtifactMeta<'b> {
-    append: bool,
+    /// `append`, once seen (any `true` copy wins). A complete event without it starts the artifact anew.
+    append: Option<bool>,
     last_chunk: bool,
     /// Wire end offset of the `lastChunk: true` token in the parse buffer.
     last_chunk_at: Option<usize>,
@@ -184,7 +194,7 @@ struct Doc<'b> {
     prefix_len: usize,
     /// Each message's role (which may come after its parts), by holder.
     holders: HashMap<HKey, Cow<'b, [u8]>>,
-    parts: Vec<Part<'b>>,
+    parts: Vec<Part>,
     /// Each artifact update's identity and append/close flags, by holder.
     artifacts: HashMap<HKey, ArtifactMeta<'b>>,
     /// Per-event task identity and `final` flag.
@@ -193,6 +203,11 @@ struct Doc<'b> {
     event_order: Vec<EvKey>,
     /// Output-side JSON-RPC `error.message` and `error.data..` strings at the root envelope.
     errors: Vec<JStr>,
+    /// Output side: the batch element (0 when not a batch) whose object is open. After the walk, the one cut off.
+    open_item: Option<u32>,
+    /// The artifact update the previous window joined to an earlier stream before its `append` was seen
+    /// (see [`undecided_before`]).
+    replayed: Option<EvKey>,
 }
 
 impl<'b> Doc<'b> {
@@ -207,7 +222,18 @@ impl<'b> Doc<'b> {
             events: HashMap::new(),
             event_order: Vec::new(),
             errors: Vec::new(),
+            open_item: None,
+            replayed: None,
         }
+    }
+
+    /// Whether `ev`'s artifact update was cut off before its `append`: its text may continue the artifact.
+    fn undecided(&self, ev: EvKey) -> bool {
+        self.open_item == Some(ev.0)
+            && self
+                .artifacts
+                .get(&update_key(ev))
+                .is_some_and(|m| m.append.is_none())
     }
 
     fn note_event(&mut self, ev: EvKey) {
@@ -226,7 +252,7 @@ impl<'b> Doc<'b> {
 
     /// The part being read (a part's strings are contiguous in the document). A closed part is never reused: the
     /// same index in `parts` and `content`, or in a repeated array, is another object.
-    fn part(&mut self, holder: HKey, idx: u32) -> &mut Part<'b> {
+    fn part(&mut self, holder: HKey, idx: u32) -> &mut Part {
         self.note_event((holder.0, holder.1));
         let hit = matches!(
             self.parts.last(),
@@ -338,10 +364,16 @@ fn classify<'p, 'b>(rest: &'p [PathSeg<'b>]) -> (Slot, u32, &'p [PathSeg<'b>]) {
 
 impl<'b> Visitor<'b> for Doc<'b> {
     fn leave(&mut self, p: &[PathSeg<'b>], is_obj: bool) {
+        if !is_obj {
+            return;
+        }
+        if item_of(p).is_some() {
+            self.open_item = None;
+        }
         let Some(part) = self.parts.last_mut() else {
             return;
         };
-        if is_obj && part.open_depth == Some(p.len()) {
+        if part.open_depth == Some(p.len()) {
             part.open_depth = None;
         }
     }
@@ -349,6 +381,9 @@ impl<'b> Visitor<'b> for Doc<'b> {
     fn enter(&mut self, p: &[PathSeg<'b>], is_obj: bool) {
         if self.request {
             return;
+        }
+        if let Some(item) = item_of(p).filter(|_| is_obj) {
+            self.open_item = Some(item);
         }
         let Some(RootPath {
             batch,
@@ -414,11 +449,6 @@ impl<'b> Visitor<'b> for Doc<'b> {
                 let part = self.part(key, *j);
                 part.open_depth = Some(p.len() - tail.len());
                 match tail {
-                    // A cut-off discriminator cannot rule out an earlier payload. Replay
-                    // already treats that payload's opening quote as released.
-                    [PathSeg::Key(b"kind" | b"type")] if s.complete => {
-                        part.disc.push(value(buf, s))
-                    }
                     [PathSeg::Key(b"text")] => part.text.push(s),
                     [PathSeg::Key(b"data"), ..] => part.data.push(s),
                     [PathSeg::Key(b"file"), PathSeg::Key(b"bytes" | b"fileWithBytes" | b"file_with_bytes")]
@@ -462,15 +492,13 @@ impl<'b> Visitor<'b> for Doc<'b> {
             self.events.entry((batch, task)).or_default().has_envelope = true;
         }
         let on = raw == b"true";
-        let holder = (batch, task, Slot::ArtifactUpdate, 0);
+        let holder = update_key((batch, task));
         match rest {
             // v0.2+: beside the artifact; v0.1: inside it.
             [PathSeg::Key(b"append")] | [PathSeg::Key(b"artifact"), PathSeg::Key(b"append")] => {
                 self.note_event((batch, task));
                 let meta = self.artifacts.entry(holder).or_default();
-                if on {
-                    meta.append = true;
-                }
+                meta.append = Some(on || meta.append == Some(true));
             }
             [PathSeg::Key(b"lastChunk" | b"last_chunk")]
             | [PathSeg::Key(b"artifact"), PathSeg::Key(b"lastChunk" | b"last_chunk")] => {
@@ -520,6 +548,14 @@ impl ArtJoin {
                 .insert(task_id.to_vec(), TaskStreams::default());
         }
         self.by_task.get_mut(task_id).expect("task entry inserted")
+    }
+
+    /// Whether `(task_id, id)` has a stream with text, for more text to join.
+    fn has_text(&self, out: &Parsed, task_id: &[u8], id: &[u8]) -> bool {
+        self.by_task
+            .get(task_id)
+            .and_then(|ts| ts.by_id.get(id))
+            .is_some_and(|&i| !out.streams[i].text.is_empty())
     }
 
     /// The stream for `(task_id, id)`: the existing one when `append`, otherwise a fresh one (the old one closes).
@@ -582,7 +618,7 @@ impl ArtJoin {
             return;
         };
         let id = meta.ident();
-        if !meta.append {
+        if meta.append != Some(true) {
             if let Some(i) = ts.by_id.remove(id.as_ref()) {
                 out.streams[i].close_at(close_at);
             }
@@ -622,7 +658,7 @@ fn note_batch_part_visit() {}
 
 fn emit_part(
     d: &Doc<'_>,
-    part: &Part<'_>,
+    part: &Part,
     out: &mut Parsed,
     arts: &mut Option<&mut ArtJoin>,
     art_stream: &mut Option<(usize, bool, bool)>,
@@ -632,45 +668,48 @@ fn emit_part(
     let kind = d.kind_of(part.holder);
     let new = d.is_new(part.holder);
     let from = out.streams.len();
-    if part.is(b"text") {
-        for &s in &part.text {
-            match (part.holder.2, arts.as_deref_mut()) {
-                (Slot::ArtifactUpdate, Some(j)) => {
-                    let (i, _, truncated) = art_stream.get_or_insert_with(|| {
-                        let task_id = d.task_ident((part.holder.0, part.holder.1));
-                        let meta = d.artifacts.get(&part.holder);
-                        let ident = meta.map_or(Cow::Borrowed(&[][..]), ArtifactMeta::ident);
-                        let append = meta.is_some_and(|m| m.append);
-                        let i = j.stream(out, task_id, &ident, append, ev_close_at);
-                        let was_open = out.streams[i].open;
-                        (i, was_open, false)
-                    });
-                    *truncated |= !s.complete;
-                    push_json(&mut out.streams[*i], buf, s);
+    let ev = (part.holder.0, part.holder.1);
+    for &s in &part.text {
+        match (part.holder.2, arts.as_deref_mut()) {
+            (Slot::ArtifactUpdate, Some(j)) => {
+                let (i, _, truncated) = art_stream.get_or_insert_with(|| {
+                    let task_id = d.task_ident(ev);
+                    let meta = d.artifacts.get(&part.holder);
+                    let ident = meta.map_or(Cow::Borrowed(&[][..]), ArtifactMeta::ident);
+                    // Cut off before `append`: the text may continue the earlier one, so it is screened with it. A
+                    // tap's finding there waits for the flag.
+                    let undecided = d.undecided(ev);
+                    let append = undecided || meta.is_some_and(|m| m.append == Some(true));
+                    let i = j.stream(out, task_id, &ident, append, ev_close_at);
+                    let st = &mut out.streams[i];
+                    if undecided && !st.text.is_empty() {
+                        st.pending_start.get_or_insert(st.text.len());
+                    }
+                    (i, st.open, false)
+                });
+                *truncated |= !s.complete;
+                let st = &mut out.streams[*i];
+                push_json(st, buf, s);
+                if d.replayed == Some(ev) && s.raw_start < d.prefix_len && st.replay_join.is_none()
+                {
+                    st.replay_join = st.segs.last().map(|seg| seg.dec_start as usize);
                 }
-                _ => push_single(out, buf, s, kind, new, false),
             }
+            _ => push_single(out, buf, s, kind, new, false),
         }
     }
-    if part.is(b"data") {
-        for &s in &part.data {
-            push_single(out, buf, s, kind, new, false);
+    for &s in &part.data {
+        push_single(out, buf, s, kind, new, false);
+    }
+    for &s in &part.bytes {
+        if part.text_media && s.complete {
+            push_base64_single(out, buf, s, kind, new, false, false);
+        } else {
+            out.opaque_parts += u32::from(s.raw_start > d.prefix_len);
         }
     }
-    // Until the part closes, a later `kind` or `type` can still identify a
-    // file. Count its payload now, before replay skips the opening quote.
-    if part.is(b"file") || part.open_depth.is_some() {
-        let text = part.text_media;
-        for &s in &part.bytes {
-            if text && s.complete {
-                push_base64_single(out, buf, s, kind, new, false, false);
-            } else {
-                out.opaque_parts += u32::from(s.raw_start > d.prefix_len);
-            }
-        }
-        if part.bytes.is_empty() && part.uri_start.is_some_and(|start| start > d.prefix_len) {
-            out.opaque_parts += 1;
-        }
+    if part.bytes.is_empty() && part.uri_start.is_some_and(|start| start > d.prefix_len) {
+        out.opaque_parts += 1;
     }
     // A request carries one message per (batch) element: its parts count as one message.
     if d.request {
@@ -690,14 +729,15 @@ fn finish_event(
         return;
     };
     let task_id = d.task_ident(ev);
-    let art_holder = (ev.0, ev.1, Slot::ArtifactUpdate, 0);
+    let meta = d.artifacts.get(&update_key(ev));
+    let undecided = d.undecided(ev);
     if let Some((i, was_open, truncated)) = art_stream {
-        let meta = d.artifacts.get(&art_holder);
         let last_chunk = meta.is_some_and(|m| m.last_chunk);
         let close_at = meta.and_then(|m| m.last_chunk_at).unwrap_or(ev_close_at);
         out.streams[i].open = was_open;
-        j.set_open(out, task_id, i, !last_chunk || truncated, close_at);
-    } else if let Some(meta) = d.artifacts.get(&art_holder) {
+        let open = !last_chunk || truncated || undecided;
+        j.set_open(out, task_id, i, open, close_at);
+    } else if let Some(meta) = meta.filter(|_| !undecided) {
         let close_at = meta.last_chunk_at.unwrap_or(ev_close_at);
         j.apply_no_text(out, task_id, meta, close_at);
     }
@@ -759,6 +799,23 @@ fn parse_doc(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError
     Ok(())
 }
 
+/// The artifact update that the previous window, which ended at `cx.prefix_len` inside the event at `start`, joined
+/// to an earlier stream of `arts` without knowing its `append`. That window's taps deferred the findings from
+/// there on, so this one counts them. At most one event straddles the boundary, so one event is walked again.
+fn undecided_before(
+    buf: &[u8],
+    start: usize,
+    cx: &Cx<'_>,
+    arts: &ArtJoin,
+    out: &Parsed,
+) -> Option<EvKey> {
+    let mut d = Doc::new(buf, cx);
+    super::walk_one(&buf[..cx.prefix_len], start, &mut d).ok()?;
+    let ev = (d.open_item?, 0);
+    let ident = d.artifacts.get(&update_key(ev))?.ident();
+    (d.undecided(ev) && arts.has_text(out, d.task_ident(ev), &ident)).then_some(ev)
+}
+
 fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseError> {
     let mut arts = ArtJoin::default();
     let mut saw_event = false;
@@ -769,6 +826,9 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
         // read as far as it goes; a malformed one can't be screened, so the body fails.
         super::walk_sse_event(buf, &ev, &mut d, out)
             .map_err(|_| ParseError::Malformed("a2a stream event"))?;
+        if ev.data_start < cx.prefix_len && cx.prefix_len < ev.data_end {
+            d.replayed = undecided_before(buf, ev.data_start, cx, &arts, out);
+        }
         emit(&d, out, Some(&mut arts), ev.data_end.saturating_sub(1));
     }
     ensure_sse_events(

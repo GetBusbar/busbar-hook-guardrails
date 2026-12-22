@@ -107,13 +107,13 @@ cases:
     text: "BADD110313HCMLNS09"
     expect: []
   - name: curp impossible month
-    text: "HEGG561327MVZRRL04"
+    text: "HEGG561327MVZRRL03"
     expect: []
   - name: curp impossible day
-    text: "HEGG560231MVZRRL04"
+    text: "HEGG560231MVZRRL00"
     expect: []
   - name: curp unknown state code
-    text: "HEGG560427MXXRRL04"
+    text: "HEGG560427MXXRRL02"
     expect: []
   - name: curp too short
     text: "HEGG560427MVZRRL0"
@@ -149,7 +149,7 @@ cases:
     text: "RFC GODE561231GR9"
     expect: []
   - name: rfc impossible date
-    text: "RFC GODE561331GR8"
+    text: "RFC GODE561331GR2"
     expect: []
   - name: rfc generic general-public placeholder is not reported
     text: "RFC XAXX010101000"

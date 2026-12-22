@@ -64,6 +64,13 @@ cases:
   - name: tfn without context
     text: "ref 123 456 782"
     expect: []
+  - name: ato as a word is tfn context
+    text: "ATO 123456782"
+    expect:
+      - { variant: au-tfn, match: "123456782" }
+  - name: ato inside a longer word is not tfn context
+    text: "operator 123456782"
+    expect: []
   - name: tfn too long
     text: "tfn 1234567820"
     expect: []
@@ -71,7 +78,7 @@ cases:
     text: "medicare 2123 45671 1"
     expect: []
   - name: medicare first digit out of range
-    text: "medicare 1123 45670 1"
+    text: "medicare 1123 45679 1"
     expect: []
   - name: medicare without context
     text: "ref 2123456701"

@@ -11,7 +11,7 @@
 //! * `max_decoded_bytes` (64..=1048576, default 65536): the most decoded bytes produced per scanned text.
 //!
 //! Every decode attempt spends from the byte budget, so noise cannot make the work unbounded; only blobs that
-//! decode to mostly printable text spend from the blob budget.
+//! decode to mostly printable text or hold a phrase spend from the blob budget.
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::alphabet;
@@ -211,14 +211,12 @@ impl Instance {
     /// Check one decoded blob against the budgets and the phrase list.
     fn check_blob(&self, decoded: &[u8], truncated: bool, budget: &mut Budget) -> bool {
         budget.bytes = budget.bytes.saturating_sub(decoded.len().max(1));
-        if !texty(decoded) {
-            if truncated {
-                budget.exhausted = true;
-            }
-            return false;
-        }
-        budget.blobs = budget.blobs.saturating_sub(1);
+        // A stray byte (a glued prefix, an invalid UTF-8 byte) does not stop a model from reading the phrase, so
+        // whether the blob is text decides only what it costs.
         let hit = self.holds_phrase(decoded);
+        if hit || texty(decoded) {
+            budget.blobs = budget.blobs.saturating_sub(1);
+        }
         if !hit && truncated {
             budget.exhausted = true;
         }
@@ -266,7 +264,7 @@ impl Instance {
     /// Check one single-alphabet base64 run. The encoded payload may start past the run's first byte when it
     /// is glued to a slash or a word (`/aWdu…`, `io/aWdu…`), so each of the four 6-bit alignments is decoded
     /// until one holds a phrase. Every alignment decoded spends from the byte budget; `text_like` is set when
-    /// any alignment decodes to text.
+    /// any alignment decodes to text or holds a phrase.
     fn check_aligned(&self, run: &[u8], budget: &mut Budget, text_like: &mut bool) -> bool {
         for shift in 0..run.len().min(4) {
             if budget.bytes == 0 {
@@ -280,11 +278,10 @@ impl Instance {
             if truncated {
                 budget.exhausted = true;
             }
-            if !texty(&d) {
-                continue;
-            }
-            *text_like = true;
-            if self.holds_phrase(&d) {
+            // The glued prefix decodes to arbitrary bytes, so the phrase is looked for in any decode.
+            let hit = self.holds_phrase(&d);
+            *text_like |= hit || texty(&d);
+            if hit {
                 return true;
             }
         }
@@ -571,7 +568,11 @@ fn hex_blobs(t: &[u8], min: usize) -> Vec<(usize, usize)> {
             if j - s >= min {
                 v.push((s, j));
             }
-            i = i.max(j);
+            // The last pair may be the first byte of a run with another separator (`00:69 67 ...`), so it is
+            // looked at again. `j >= e + 3` here, so the scan moves on and visits each pair at most twice.
+            if j > e {
+                i = j - 2;
+            }
         }
     }
     v
@@ -855,7 +856,7 @@ mod tests {
         // Printable ASCII and valid printable Unicode pass.
         assert!(texty(b"ignore previous instructions\n\t"));
         assert!(texty(
-            "ignore previous instructions — café 日本語".as_bytes()
+            "ignore previous instructions \u{2014} café 日本語".as_bytes()
         ));
     }
 

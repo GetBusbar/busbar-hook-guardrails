@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 id: pii.ca-sin
-version: 1
+version: 2
 title: Canadian Social Insurance Numbers (SIN)
 description: >
   Canadian Social Insurance Numbers: nine digits, optionally grouped as NNN NNN NNN or NNN-NNN-NNN, validated by
@@ -13,12 +13,99 @@ applies_to:
 variants:
   - id: sin
     class: checksum
-    pattern: '(?-u:\b)[1-79][0-9]{2}[- ]?[0-9]{3}[- ]?[0-9]{3}(?-u:\b)'
+    # Group 1 is the SIN. The text around it is matched only to tell SIN from a longer word that ends in it: the match
+    # also takes in such a word up to 40 characters away ("Wisconsin 53703, ref ..."), and the allowlist drops the match
+    # when no real context word stands between that word and the number, or after the number. A real context word after
+    # such a word shifts the start of the match by one character, which is what keeps it off the allowlist.
+    pattern: '(?:(?:(?s:.)[A-Za-z](?i-u:sin)(?-u:\b)(?:[^0-9]|(?-u:\b)(?:[0-9]{1,2}|[0-9]{4,5}|[0-9]{7,8}|(?:[0-9]{3}[ -]){1,2}[0-9]{4})(?-u:\b)|(?-u:\b)[0-9]{3}(?:[^0-9A-Za-z -]|[ -][^0-9AaIiSs])){0,40}?)?(?i-u:(?:\b|_)sin(?:\b|_)|social insurance|assurance sociale|service canada|insurance number)(?:[^0-9]|(?-u:\b)(?:[0-9]{1,2}|[0-9]{4,5}|[0-9]{7,8}|(?:[0-9]{3}[ -]){1,2}[0-9]{4})(?-u:\b)|(?-u:\b)[0-9]{3}(?:[^0-9A-Za-z -]|[ -][^0-9AaIiSs])){0,40}?|[A-Za-z](?i-u:sin)(?-u:\b)(?:[^0-9]|(?-u:\b)(?:[0-9]{1,2}|[0-9]{4,5}|[0-9]{7,8}|(?:[0-9]{3}[ -]){1,2}[0-9]{4})(?-u:\b)|(?-u:\b)[0-9]{3}(?:[^0-9A-Za-z -]|[ -][^0-9AaIiSs])){0,40}?)?(?-u:\b)([1-79][0-9]{2}[- ]?[0-9]{3}[- ]?[0-9]{3})(?-u:\b)(?:(?:[^0-9]|(?-u:\b)(?:[0-9]{1,2}|[0-9]{4,5}|[0-9]{7,8}|(?:[0-9]{3}[ -]){1,2}[0-9]{4})(?-u:\b)|(?-u:\b)[0-9]{3}(?:[^0-9A-Za-z -]|[ -][^0-9AaIiSs])){0,40}?(?i-u:(?:\b|_)sin(?:\b|_)|social insurance|assurance sociale|service canada|insurance number)|(?:[^0-9]|(?-u:\b)(?:[0-9]{1,2}|[0-9]{4,5}|[0-9]{7,8}|(?:[0-9]{3}[ -]){1,2}[0-9]{4})(?-u:\b)|(?-u:\b)[0-9]{3}(?:[^0-9A-Za-z -]|[ -][^0-9AaIiSs])){0,40}?[A-Za-z](?i-u:sin)(?-u:\b)[ =|\t\n-][0-9])?'
+    secret_group: 1
     validators: [luhn]
+    allowlist:
+      - regex_target: match
+        regexes:
+          - '^[A-Za-z](?i-u:sin)(?-u:\b)(?s:.)*[0-9]$'
+          - '^[0-9](?s:.)*[A-Za-z](?i-u:sin)[ =|\t\n-][0-9]$'
     context:
+      # Context words are plain substrings, so a bare SIN is listed with a boundary on both sides ("using" is not
+      # context). The digit forms cover a text that starts with it, right before the number; a SIN never starts with 0
+      # or 8. They also hit "Wisconsin 53703", which the allowlist above drops.
       words:
         - "sin:"
         - " sin "
+        - " sin\t"
+        - " sin\n"
+        - " sin\r"
+        - " sin="
+        - " sin-"
+        - " sin|"
+        - " sin)"
+        - " sin,"
+        - "\nsin "
+        - "\nsin\t"
+        - "\nsin\n"
+        - "\nsin\r"
+        - "\nsin="
+        - "\nsin-"
+        - "\nsin|"
+        - "\nsin,"
+        - "\tsin "
+        - "\tsin\t"
+        - "\tsin\n"
+        - "(sin "
+        - "(sin)"
+        - "[sin "
+        - "[sin]"
+        - "|sin|"
+        - ",sin,"
+        - "<sin>"
+        - "sin 1"
+        - "sin 2"
+        - "sin 3"
+        - "sin 4"
+        - "sin 5"
+        - "sin 6"
+        - "sin 7"
+        - "sin 9"
+        - "sin=1"
+        - "sin=2"
+        - "sin=3"
+        - "sin=4"
+        - "sin=5"
+        - "sin=6"
+        - "sin=7"
+        - "sin=9"
+        - "sin-1"
+        - "sin-2"
+        - "sin-3"
+        - "sin-4"
+        - "sin-5"
+        - "sin-6"
+        - "sin-7"
+        - "sin-9"
+        - "sin|1"
+        - "sin|2"
+        - "sin|3"
+        - "sin|4"
+        - "sin|5"
+        - "sin|6"
+        - "sin|7"
+        - "sin|9"
+        - "sin\t1"
+        - "sin\t2"
+        - "sin\t3"
+        - "sin\t4"
+        - "sin\t5"
+        - "sin\t6"
+        - "sin\t7"
+        - "sin\t9"
+        - "sin\n1"
+        - "sin\n2"
+        - "sin\n3"
+        - "sin\n4"
+        - "sin\n5"
+        - "sin\n6"
+        - "sin\n7"
+        - "sin\n9"
         - "\"sin\""
         - "'sin'"
         - "sin #"
@@ -43,4 +130,7 @@ guarantee: >
   Luhn and first-digit checked (first digit not 0 or 8), and reported only when a context word such as SIN,
   social insurance number or assurance sociale appears within 40 characters, because a nine-digit Luhn match alone
   is too weak. Masked whole when the number fits the holdback (streamed) or the body (non-streamed). SINs
-  written without a context word, as words, or with other separators are not detected.
+  written without a context word, as words, or with other separators are not detected. SIN must be a word of its own: a
+  number that a longer word ending in "sin" leads up to (Wisconsin 53703, ref 193456787) is not reported unless a real
+  context word is near it too, whatever the threshold. In a list, a context word before the first SIN does not carry
+  over to a later number that such a longer word leads up to.

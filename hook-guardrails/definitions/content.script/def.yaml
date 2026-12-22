@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 id: content.script
-version: 1
+version: 2
 title: Active web content (scripts and event handlers)
 description: >
   Markup that a client may render and that can run code or load active content: script tags, javascript:
   and vbscript: URLs, data:text/html URLs, on* event-handler attributes inside a tag (this includes
   svg elements with onload), iframe, object and embed tags, and CSS expression(). Matching is
-  case-insensitive. Gaps are bounded: tab, carriage return and line feed inside a javascript: scheme, and
+  case-insensitive. Gaps are bounded: up to 8 tabs, carriage returns or line feeds between any two characters of a
+  javascript: scheme, up to 8 spaces after its colon where a URL is expected (after "=" or "]("), and
   attributes within 256 characters of the tag name.
 applies_to:
   directions: [send, output]
@@ -26,14 +27,19 @@ variants:
     default_action: log
   - id: event-handler
     class: format
-    pattern: '(?i)<[a-z][a-z0-9]{0,15}[^<>]{0,256}?[\s/"''](?:on[a-z]{3,24})[\t\r\n ]{0,8}='
+    pattern: '(?i)<[a-z][a-z0-9]{0,15}[^<>]{0,256}?[\s/"''](?:on[a-z]{3,64})[\t\r\n ]{0,8}='
     keywords: ["<"]
     confidence: { base: 0.9, with_context: 0.9 }
     default_action: log
   - id: script-url
     class: format
-    pattern: '(?i)(?-u:\b)(?:java|vb)[\t\r\n]{0,8}script[\t\r\n]{0,8}:[A-Za-z0-9_$(\[!~/''"`+%\\\-]'
-    keywords: ["script"]
+    # Group 1 is the URL up to its first body character. Whitespace may follow the colon only where a URL is expected
+    # (an attribute value or a Markdown link). Anywhere else the first alternative takes just the scheme and that
+    # whitespace, without group 1, so prose such as "JavaScript: The Good Parts" is not reported and a real
+    # javascript: URL right after such a label still is.
+    pattern: '(?i)(?-u:\b)(?:j[\t\r\n]{0,8}a[\t\r\n]{0,8}v[\t\r\n]{0,8}a|v[\t\r\n]{0,8}b)[\t\r\n]{0,8}s[\t\r\n]{0,8}c[\t\r\n]{0,8}r[\t\r\n]{0,8}i[\t\r\n]{0,8}p[\t\r\n]{0,8}t[\t\r\n]{0,8}:[\t\r\n ]|(?:(?:=[\t\r\n ]{0,8}["'']?|\]\([\t\r\n ]{0,8}<?)[\t\r\n ]{0,8})?(?-u:\b)((?:j[\t\r\n]{0,8}a[\t\r\n]{0,8}v[\t\r\n]{0,8}a|v[\t\r\n]{0,8}b)[\t\r\n]{0,8}s[\t\r\n]{0,8}c[\t\r\n]{0,8}r[\t\r\n]{0,8}i[\t\r\n]{0,8}p[\t\r\n]{0,8}t[\t\r\n]{0,8}:[\t\r\n ]{0,8}[A-Za-z0-9_$(\[!~/''"`+%\\\-])'
+    secret_group: 1
+    keywords: [":"]
     confidence: { base: 0.9, with_context: 0.9 }
     default_action: log
   - id: data-html-url
@@ -56,7 +62,9 @@ guarantee: >
   Pattern-matched, case-insensitive, with bounded gaps; it is not an HTML parser or sanitiser. Opening
   tags (script, iframe, object, embed) are matched up to the closing bracket, so strip removes the tag;
   event handlers and CSS expression() are matched up to the attribute or call start. javascript: and
-  vbscript: are found with tabs or newlines inside the scheme. Code inside fenced markdown code blocks is
+  vbscript: are found with tabs or newlines anywhere inside the scheme, and with whitespace after the colon when
+  they follow "=" or a Markdown "](" (elsewhere that reads as prose and is not reported). Event-handler names are
+  matched up to 64 letters after "on". Code inside fenced markdown code blocks is
   still reported: the guardrail cannot tell an example from live markup. Entity-encoded or split-up forms
   (&lt;script, &#106;avascript:) and attribute values containing ">" are not detected, and ordinary code
   that merely resembles a tag with an on* name can match. On streams it is counted per window and is

@@ -6,7 +6,8 @@ description: >
   Passport numbers outside the machine-readable zone, one variant per country (US, GB, DE, FR, IN, CA, AU, ES, IT).
   Format only, so a context word (passport, passport no, pasaporte, Reisepass, passeport...) must be near the
   number; without one the confidence stays below the threshold. UK and Australian numbers need a country-qualified
-  phrase because their formats collide with the US and Indian ones. MRZ lines are covered by pii.passport-mrz.
+  phrase because their formats collide with the US and Indian ones, and Spanish and Italian numbers need their own
+  country's word or phrase. MRZ lines are covered by pii.passport-mrz.
 applies_to:
   directions: [send, output]
   kinds: [system, user, assistant, reasoning, tool_result, agent_message, transcript]
@@ -98,7 +99,8 @@ mask:
   placeholder: '[PASSPORT]'
 guarantee: >
   Format only, no checksum: a number is reported only when a passport context word sits within 48 bytes of it
-  (UK and Australian numbers need a country-qualified phrase such as "UK passport" or "Australian passport").
+  (UK, Australian, Spanish and Italian numbers need a country-specific one: "UK passport", "Australian passport",
+  pasaporte or "Spanish passport", passaporto or "Italian passport"; next to a plain "passport" they are not reported).
   Default action is log. Letters must be upper case; numbers with unusual separators, written as words, or
   for countries not listed are not detected. Nine-digit US numbers can collide with other nine-digit
   identifiers when a context word is nearby.

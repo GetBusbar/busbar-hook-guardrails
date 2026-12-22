@@ -45,28 +45,52 @@ fn field_ok(field: &[u8], cd: u8) -> bool {
     check_digit(&[field]) == Some(cd)
 }
 
+/// The days in `month`, or `None` when there is no such month.
+fn days_in(month: u8, leap: bool) -> Option<u8> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if leap => Some(29),
+        2 => Some(28),
+        _ => None,
+    }
+}
+
+/// The value of two digits, or `None` for anything else.
+fn two_digits(p: &[u8]) -> Option<u8> {
+    match p {
+        [a @ b'0'..=b'9', b @ b'0'..=b'9'] => Some((a - b'0') * 10 + (b - b'0')),
+        _ => None,
+    }
+}
+
 /// A YYMMDD field: six digits with a calendar-valid month and day. Because MRZ dates omit the century,
 /// year `00` permits February 29 (for 2000).
 fn date_ok(d: &[u8]) -> bool {
-    if d.len() != 6 || !d.iter().all(u8::is_ascii_digit) {
+    d.iter().all(u8::is_ascii_digit) && birth_date_ok(d)
+}
+
+/// A YYMMDD date of birth. ICAO 9303 writes a part that is not known as `<<`, so each part is two digits or
+/// `<<`; the known ones must fit the calendar.
+fn birth_date_ok(d: &[u8]) -> bool {
+    if d.len() != 6 {
         return false;
     }
-    let year = (d[0] - b'0') * 10 + (d[1] - b'0');
-    let month = (d[2] - b'0') * 10 + (d[3] - b'0');
-    let day = (d[4] - b'0') * 10 + (d[5] - b'0');
+    let (yy, mm, dd) = (&d[0..2], &d[2..4], &d[4..6]);
+    let (year, month, day) = (two_digits(yy), two_digits(mm), two_digits(dd));
+    if [(yy, year), (mm, month), (dd, day)]
+        .iter()
+        .any(|(raw, n)| n.is_none() && *raw != b"<<")
+    {
+        return false;
+    }
+    // February 29 fits an unknown year.
+    let leap = year.is_none_or(|y| y.is_multiple_of(4));
     let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if year.is_multiple_of(4) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return false,
+        Some(m) => days_in(m, leap),
+        None => Some(31),
     };
-    (1..=max_day).contains(&day)
+    max_day.is_some_and(|max| day.is_none_or(|n| (1..=max).contains(&n)))
 }
 
 fn sex_ok(c: u8) -> bool {
@@ -90,7 +114,7 @@ fn lines(b: &[u8], n: usize, len: usize) -> Option<smallvec::SmallVec<[&[u8]; 3]
 /// date of birth, sex and expiry. Returns false when any field or check digit fails.
 fn common_ok(l: &[u8]) -> bool {
     field_ok(&l[0..9], l[9])
-        && date_ok(&l[13..19])
+        && birth_date_ok(&l[13..19])
         && field_ok(&l[13..19], l[19])
         && sex_ok(l[20])
         && date_ok(&l[21..27])
@@ -139,7 +163,7 @@ pub fn icao_mrz_td1(b: &[u8]) -> bool {
         field_ok(&l1[5..14], l1[14])
     };
     doc_ok
-        && date_ok(&l2[0..6])
+        && birth_date_ok(&l2[0..6])
         && field_ok(&l2[0..6], l2[6])
         && sex_ok(l2[7])
         && date_ok(&l2[8..14])
@@ -242,5 +266,21 @@ mod tests {
         ));
         assert!(icao_mrz_td1(b"I<UTOD231458907<<<<<<<<<<<<<<<\n<<<<<<0F1204159UTO<<<<<<<<<<<6\nERIKSSON<<ANNA<MARIA<<<<<<<<<<"));
         assert!(icao_mrz_td1(b"I<UTOD231458907<<<<<<<<<<<<<<<\n74<<<<1F1204159UTO<<<<<<<<<<<4\nERIKSSON<<ANNA<MARIA<<<<<<<<<<"));
+    }
+
+    #[test]
+    fn g3_bad_birth_dates_and_unknown_expiry_still_fail() {
+        for l2 in [
+            // Half a pair, a month of 13, days past the month's end, and a day of 32.
+            "L898902C36UTO7<<<<<9F1204159ZE184226B<<<<<18",
+            "L898902C36UTO<<13<<2F1204159ZE184226B<<<<<12",
+            "L898902C36UTO<<02303F1204159ZE184226B<<<<<18",
+            "L898902C36UTO7502293F1204159ZE184226B<<<<<16",
+            "L898902C36UTO74<<322F1204159ZE184226B<<<<<18",
+            // An expiry date is never unknown.
+            "L898902C36UTO7408122F<<<<<<0ZE184226B<<<<<10",
+        ] {
+            assert!(!td3(l2), "{l2}");
+        }
     }
 }
