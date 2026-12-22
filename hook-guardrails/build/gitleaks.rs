@@ -676,13 +676,47 @@ fn family(id: &str) -> &'static str {
         .unwrap_or_else(|| panic!("gitleaks: rule {id} has no family in build/gitleaks.rs"))
 }
 
-fn str_slice(v: &[String]) -> String {
-    let items: Vec<String> = v.iter().map(|s| format!("{s:?}")).collect();
-    format!("&[{}]", items.join(", "))
+fn str_pool_intern(
+    pool: &mut Vec<u8>,
+    index: &mut std::collections::HashMap<String, (u32, u16)>,
+    s: &str,
+) -> (u32, u16) {
+    if let Some(&span) = index.get(s) {
+        return span;
+    }
+    let off = u32::try_from(pool.len()).expect("gitleaks string pool offset fits u32");
+    let len = u16::try_from(s.len()).expect("gitleaks string length fits u16");
+    pool.extend_from_slice(s.as_bytes());
+    index.insert(s.to_owned(), (off, len));
+    (off, len)
 }
 
-/// Convert the TOML into Rust rows: one `GitleaksRule { .. },` per kept rule, in config order.
-pub fn convert(toml: &str) -> String {
+fn push_span_slice(
+    pool: &mut Vec<u8>,
+    index: &mut std::collections::HashMap<String, (u32, u16)>,
+    spans: &mut Vec<(u32, u16)>,
+    values: &[String],
+) -> (u16, u16) {
+    let start = u16::try_from(spans.len()).expect("gitleaks slice index fits u16");
+    for s in values {
+        let sp = str_pool_intern(pool, index, s);
+        spans.push(sp);
+    }
+    let len = u16::try_from(values.len()).expect("gitleaks slice length fits u16");
+    (start, len)
+}
+
+/// Generated output for `gitleaks.lz` + `gitleaks_gen.rs`.
+pub struct Emitted {
+    /// Uncompressed deduplicated UTF-8 string pool.
+    pub pool: Vec<u8>,
+    /// Rust source declaring `GITLEAKS_POOL_LZ`, `GITLEAKS_POOL_RAW_LEN`, `GITLEAKS_SPANS`,
+    /// `GLOBAL_STOPWORDS_RANGE`, and `RULES`.
+    pub rust_src: String,
+}
+
+/// Convert the TOML into a deduplicated string pool and compact zero-pointer `GitleaksRule` rows.
+pub fn convert(toml: &str) -> Emitted {
     let cfg: Config = toml::from_str(toml).expect("gitleaks.toml: parse");
     assert_eq!(cfg.rules.len(), TOTAL, "gitleaks.toml: rule count changed");
     let global_stopwords: Vec<String> = cfg
@@ -691,7 +725,14 @@ pub fn convert(toml: &str) -> String {
         .map(|a| a.stopwords.clone())
         .unwrap_or_default();
 
-    let mut out = String::new();
+    let mut pool: Vec<u8> = Vec::new();
+    let mut index: std::collections::HashMap<String, (u32, u16)> = std::collections::HashMap::new();
+    let mut spans: Vec<(u32, u16)> = Vec::new();
+
+    let global_stopwords_range =
+        push_span_slice(&mut pool, &mut index, &mut spans, &global_stopwords);
+
+    let mut rows = String::new();
     let mut kept = 0usize;
     let mut dropped: Vec<&str> = Vec::new();
     let mut path_rules: Vec<&str> = Vec::new();
@@ -720,6 +761,7 @@ pub fn convert(toml: &str) -> String {
             rule.id,
             t.groups
         );
+        let secret_group_u8 = u8::try_from(secret_group).expect("gitleaks secret_group fits u8");
 
         let mut allow_regexes: Vec<String> = Vec::new();
         let mut allow_stopwords: Vec<String> = Vec::new();
@@ -750,7 +792,7 @@ pub fn convert(toml: &str) -> String {
             allow_regexes.extend(a.regexes.iter().map(|r| translate(r, false).re));
             allow_stopwords.extend(a.stopwords.iter().cloned());
         }
-        allow_stopwords.extend(global_stopwords.iter().cloned());
+        // Global stopwords are stored once in GLOBAL_STOPWORDS_RANGE and appended at load time.
         // Two allowlists with different targets fold into one `match` allowlist (the match contains the secret).
         let target = if mixed {
             "RegexTarget::Match"
@@ -767,27 +809,45 @@ pub fn convert(toml: &str) -> String {
             .iter()
             .map(|k| k.to_ascii_lowercase())
             .collect();
-        let entropy = match rule.entropy {
-            Some(e) => format!("Some({:?})", e as f32),
-            None => "None".to_owned(),
+        let entropy_bits = match rule.entropy {
+            Some(e) => {
+                let bits = (e as f32).to_bits();
+                assert_ne!(bits, 0, "gitleaks: {}: entropy must be non-zero", rule.id);
+                bits
+            }
+            None => 0u32,
         };
         let action = if rule.path.is_some() {
             "Action::Log"
         } else {
             "Action::Block"
         };
+
+        let id_span = str_pool_intern(&mut pool, &mut index, &rule.id);
+        let regex_span = str_pool_intern(&mut pool, &mut index, &t.re);
+        let fam_span = str_pool_intern(&mut pool, &mut index, family(&rule.id));
+        let kw_range = push_span_slice(&mut pool, &mut index, &mut spans, &keywords);
+        let ar_range = push_span_slice(&mut pool, &mut index, &mut spans, &allow_regexes);
+        let as_range = push_span_slice(&mut pool, &mut index, &mut spans, &allow_stopwords);
+
         let _ = writeln!(
-            out,
-            "    GitleaksRule {{\n        id: {:?},\n        regex: {:?},\n        secret_group: {secret_group},\n        \
-             entropy: {entropy},\n        keywords: {},\n        families: &[{:?}],\n        allow_regexes: {},\n        \
-             allow_stopwords: {},\n        allow_target: {target},\n        allow_condition: Condition::Or,\n        \
-             default_action: {action},\n    }},",
-            rule.id,
-            t.re,
-            str_slice(&keywords),
-            family(&rule.id),
-            str_slice(&allow_regexes),
-            str_slice(&allow_stopwords),
+            rows,
+            "    GitleaksRule {{\n        id: ({}, {}),\n        regex: ({}, {}),\n        secret_group: {secret_group_u8},\n        \
+             entropy_bits: {entropy_bits},\n        keywords: ({}, {}),\n        family: ({}, {}),\n        \
+             allow_regexes: ({}, {}),\n        allow_stopwords: ({}, {}),\n        allow_target: {target},\n        \
+             allow_condition: Condition::Or,\n        default_action: {action},\n    }},",
+            id_span.0,
+            id_span.1,
+            regex_span.0,
+            regex_span.1,
+            kw_range.0,
+            kw_range.1,
+            fam_span.0,
+            fam_span.1,
+            ar_range.0,
+            ar_range.1,
+            as_range.0,
+            as_range.1,
         );
     }
     assert_eq!(kept, KEPT, "gitleaks.toml: kept rule count changed");
@@ -796,5 +856,32 @@ pub fn convert(toml: &str) -> String {
         path_rules, PATH_RULES,
         "gitleaks.toml: path-dependent rules changed"
     );
-    out
+
+    let mut rust_src = String::new();
+    let _ = writeln!(
+        rust_src,
+        "/// Compressed UTF-8 string pool backing [`RULES`].\n\
+         const GITLEAKS_POOL_LZ: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/gitleaks.lz\"));\n\
+         /// Exact uncompressed byte length of [`GITLEAKS_POOL_LZ`].\n\
+         const GITLEAKS_POOL_RAW_LEN: usize = {};\n\
+         /// Range in [`GITLEAKS_SPANS`] holding the global Gitleaks stopwords.\n\
+         const GLOBAL_STOPWORDS_RANGE: (u16, u16) = ({}, {});\n\
+         /// Flat `(offset, len)` string-span table indexed by [`GitleaksRule`] ranges.\n\
+         const GITLEAKS_SPANS: &[(u32, u16)] = &[",
+        pool.len(),
+        global_stopwords_range.0,
+        global_stopwords_range.1,
+    );
+    for (off, len) in &spans {
+        let _ = writeln!(rust_src, "    ({off}, {len}),");
+    }
+    rust_src.push_str(
+        "];\n\
+         /// Gitleaks rules as compact zero-pointer variant rows.\n\
+         pub static RULES: &[GitleaksRule] = &[\n",
+    );
+    rust_src.push_str(&rows);
+    rust_src.push_str("];\n");
+
+    Emitted { pool, rust_src }
 }
