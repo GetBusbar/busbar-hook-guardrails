@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use busbar_hook_guardrails::{registry, testkit};
+use busbar_hook_guardrails::{registry, testkit, validators};
 
 /// A text and the exact (variant, matched text) findings it must give.
 type Case<'a> = (&'a str, &'a [(&'a str, &'a str)]);
@@ -349,6 +349,32 @@ fn generic_api_key_carries_every_gitleaks_stopword_and_line_allowlist() {
             ),
         ],
     );
+}
+
+/// Each vector passes the checksum, so only the rule it names can reject it.
+#[test]
+fn negative_vectors_isolate_the_rule_they_name() {
+    let run = |name: &str, vector: &str| {
+        let f = validators::get(name).unwrap_or_else(|| panic!("no validator {name}"));
+        f(vector.as_bytes())
+    };
+    for (name, vector, rule) in [
+        ("apac_au_medicare", "1123456791", "first digit 2 to 6"),
+        ("bank_aba_371", "991234561", "Federal Reserve prefix"),
+        ("nhs_mod11", "2000000002", "first digit 3 to 9"),
+        ("latam_curp", "HEGG561327MVZRRL03", "month"),
+        ("latam_curp", "HEGG560231MVZRRL00", "31 February"),
+        ("latam_curp", "HEGG560431MVZRRL08", "31 April"),
+        ("latam_curp", "HEGG560427MXXRRL02", "state code"),
+        ("latam_rfc", "GODE561331GR2", "month"),
+        ("bank_iban_length", "DE5137040044053201300", "length"),
+        ("bank_iban_length", "ZZ22370400440532013000", "country"),
+    ] {
+        assert!(!run(name, vector), "{name} accepts {vector}: {rule}");
+    }
+    for iban in ["DE5137040044053201300", "ZZ22370400440532013000"] {
+        assert!(run("mod97", iban), "{iban} must pass mod 97");
+    }
 }
 
 /// The standalone pipeline goes away when the repository joins the fleet pipeline, so a missing file is fine.

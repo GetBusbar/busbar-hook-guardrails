@@ -625,10 +625,18 @@ fn text_base64_decodes_urlsafe_unpadded_and_fails_closed_on_malformed() {
         br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
     )
     .expect("open");
-    // URL-safe unpadded base64 of "card 4111-1111-1111-1111?": contains '-'/'_' or omits '=' padding.
+    // URL-safe unpadded base64 of a 26-byte text: `???` encodes to `Pz8_`, and the last group lacks its `=`.
     use base64::Engine as _;
     let unpadded =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"pay 4111 1111 1111 1111 now");
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"??? 4111 1111 1111 1111 ok");
+    // The fixture must need both fallbacks: a URL-safe character, and a length only valid without padding.
+    assert!(
+        unpadded.contains(['-', '_']) && !unpadded.len().is_multiple_of(4),
+        "{unpadded}"
+    );
+    assert!(base64::engine::general_purpose::STANDARD
+        .decode(&unpadded)
+        .is_err());
     let ok_body = format!(
         r#"{{"contents":[{{"role":"user","parts":[{{"inlineData":{{"mimeType":"text/plain","data":"{unpadded}"}}}}]}}]}}"#
     );
