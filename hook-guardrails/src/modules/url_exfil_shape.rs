@@ -711,4 +711,93 @@ mod tests {
         let t = ["[x](https://ok.example/a|b)?d=", &v].concat();
         assert!(run(t.as_bytes()).is_empty(), "{t}");
     }
+
+    /// The findings with `allow` as the allowed hosts.
+    fn run_allow(allow: &str, text: &str) -> Vec<(String, usize, usize)> {
+        let inst = ExfilShape {
+            allow: vec![allow.to_owned()],
+        };
+        let cx = ScanCx {
+            kind: SpanKind::Assistant,
+            direction: Direction::Output,
+            path: "/",
+            history: false,
+            meta: false,
+            decoded: text.as_bytes(),
+            continued: false,
+        };
+        let mut out = Vec::new();
+        inst.scan(text.as_bytes(), &cx, &mut out);
+        out.into_iter()
+            .map(|f| (f.variant, f.start, f.end))
+            .collect()
+    }
+
+    const HEX_HOST: &str = "0123456789abcdef0123456789abcdef.attacker.com";
+
+    #[test]
+    fn g3_percent_encoded_redirect_targets_are_examined() {
+        for t in [
+            format!("https://www.google.com/url?q=https%3A%2F%2F{HEX_HOST}%2F"),
+            format!("https://www.google.com/url?q=https%253A%252F%252F{HEX_HOST}"),
+            format!("https://www.google.com/url?q=%68ttps%3A%2F%2F{HEX_HOST}"),
+            format!("https://www.google.com/r/https%3A%2F%2F{HEX_HOST}%2F"),
+            format!("https://www.google.com/#u=https%3A%2F%2F{HEX_HOST}%2F"),
+        ] {
+            let want = vec![("dns-label".to_owned(), 0, t.len())];
+            assert_eq!(run_allow("google.com", &t), want, "{t}");
+            // The same under a host that is only clean.
+            assert_eq!(run_allow("other.example", &t), want, "{t}");
+        }
+        // A redirect in a redirect.
+        let t = format!(
+            "https://www.google.com/url?q=https%3A%2F%2Fgoogle.com%2Furl%3Fq%3Dhttps%253A%252F%252F{HEX_HOST}%252F"
+        );
+        assert_eq!(
+            run_allow("google.com", &t),
+            vec![("dns-label".to_owned(), 0, t.len())]
+        );
+        assert!(run_allow(
+            "google.com",
+            "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fpage"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn g3_nested_url_is_examined_to_the_end_of_its_request() {
+        const DATA: &str = "c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY";
+        for (allow, t) in [
+            (
+                "google.com",
+                format!("https://google.com/url?q=https://evil.example/https://google.com/?d={DATA}"),
+            ),
+            (
+                "allowed.example",
+                format!("https://allowed.example/r/https://evil.example/?a=http://&d={DATA}"),
+            ),
+            // A URL no parser reads does not use up the whole-extent reading.
+            (
+                "google.com",
+                format!("https://google.com/https://%zz/https://evil.example/https://google.com/?d={DATA}"),
+            ),
+        ] {
+            let at = t.find("https://evil.example").unwrap();
+            assert_eq!(
+                run_allow(allow, &t),
+                vec![("high-entropy-param".to_owned(), at, t.len())],
+                "{t}"
+            );
+        }
+        // The part up to the next nested URL is still judged on its own.
+        let t = "https://google.com/?u=https://evil.example/Xk9fQ2mZp7LwR4vT8nBy3HsJ6aDc1EuGhttps://google.com/";
+        assert_eq!(
+            run_allow("google.com", t),
+            vec![(
+                "encoded-segment".to_owned(),
+                t.find("https://evil").unwrap(),
+                t.len()
+            )]
+        );
+    }
 }

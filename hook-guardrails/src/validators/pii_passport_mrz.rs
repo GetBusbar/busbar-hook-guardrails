@@ -219,4 +219,28 @@ mod tests {
         assert!(!date_ok(b"251301"));
         assert!(!date_ok(b"250100"));
     }
+
+    /// The TD3 specimen with another second line.
+    fn td3(l2: &str) -> bool {
+        icao_mrz_td3(format!("P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<\n{l2}").as_bytes())
+    }
+
+    #[test]
+    fn g3_unknown_birth_date_parts_are_accepted() {
+        // ICAO 9303 writes an unknown year, month or day of birth as `<<`. All check digits below are correct.
+        for l2 in [
+            "L898902C36UTO<<<<<<0F1204159ZE184226B<<<<<10",
+            "L898902C36UTO74<<<<1F1204159ZE184226B<<<<<18",
+            "L898902C36UTO7402<<5F1204159ZE184226B<<<<<16",
+            "L898902C36UTO<<02299F1204159ZE184226B<<<<<18",
+            "L898902C36UTO74<<311F1204159ZE184226B<<<<<18",
+        ] {
+            assert!(td3(l2), "{l2}");
+        }
+        assert!(icao_mrz_td2(
+            b"I<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<\nD231458907UTO<<<<<<0F1204159<<<<<<<6"
+        ));
+        assert!(icao_mrz_td1(b"I<UTOD231458907<<<<<<<<<<<<<<<\n<<<<<<0F1204159UTO<<<<<<<<<<<6\nERIKSSON<<ANNA<MARIA<<<<<<<<<<"));
+        assert!(icao_mrz_td1(b"I<UTOD231458907<<<<<<<<<<<<<<<\n74<<<<1F1204159UTO<<<<<<<<<<<4\nERIKSSON<<ANNA<MARIA<<<<<<<<<<"));
+    }
 }

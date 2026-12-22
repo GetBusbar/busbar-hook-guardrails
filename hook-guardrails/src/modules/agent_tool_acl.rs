@@ -1897,4 +1897,116 @@ mod tests {
         assert!(blocked(deny(&["aaaa"]), Direction::Output, SSE, indexed));
         assert!(!blocked(allow(&["aaaa"]), Direction::Output, SSE, indexed));
     }
+
+    /// Check the SSE window `body` after the released context `tail`.
+    fn blocked_after(params: Value, tail: &str, body: &str) -> bool {
+        let scope = Scope::resolve(&ScopeSettings::default(), None);
+        let m = open(&OpenCx {
+            guardrail: "agent.tool-acl",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let parsed = Parsed::default();
+        let bytes = format!("{tail}{body}");
+        let mut out = Vec::new();
+        m.check_call(
+            &CallCx {
+                bytes: bytes.as_bytes(),
+                prefix_len: tail.len(),
+                direction: Direction::Output,
+                path: "/",
+                content_type: SSE,
+                parsed: &parsed,
+                is_final: false,
+                framing: Framing::Sse,
+            },
+            &mut out,
+        );
+        !out.is_empty()
+    }
+
+    const TEXT_EVENT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n";
+
+    fn call_event(name: &str) -> String {
+        format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"name\":\"{name}\"}}}}]}}}}]}}\n\n")
+    }
+
+    fn legacy_event(name: &str) -> String {
+        format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"function_call\":{{\"name\":\"{name}\"}}}}}}]}}\n\n")
+    }
+
+    #[test]
+    fn g3_name_split_across_the_released_context_is_joined() {
+        for event in [call_event, legacy_event] {
+            let tail = format!("{TEXT_EVENT}{}", event("del"));
+            let body = event("ete_db");
+            assert!(blocked_after(deny(&["delete_db"]), &tail, &body));
+            assert!(blocked_after(allow(&["read_*"]), &tail, &body));
+            assert!(!blocked_after(allow(&["delete_db"]), &tail, &body));
+        }
+    }
+
+    #[test]
+    fn g3_repeated_mcp_keys_are_all_checked() {
+        for body in [
+            r#"{"method":"tools/call","params":{"name":"delete_repo","name":"ok_tool"}}"#,
+            r#"{"method":"tools/call","params":{"name":"delete_repo","name":7}}"#,
+            r#"{"method":"tools/call","params":{"name":"delete_repo"},"params":{}}"#,
+            r#"{"method":"tools/call","method":"ping","params":{"name":"delete_repo"}}"#,
+        ] {
+            assert!(
+                blocked(deny(&["delete_*"]), Direction::Send, JSON, body),
+                "{body}"
+            );
+        }
+        let one = r#"{"method":"tools/call","params":{"name":"ok_tool"}}"#;
+        assert!(!blocked(deny(&["delete_*"]), Direction::Send, JSON, one));
+    }
+
+    #[test]
+    fn g3_repeated_output_call_keys_fail_closed() {
+        for body in [
+            r#"{"content":[{"type":"tool_use","name":"rm","name":"ls"}]}"#,
+            r#"{"content":[{"type":"tool_use","name":"rm","type":"text"}]}"#,
+            r#"{"tool_calls":[{"function":{"name":"rm","name":"ls"}}]}"#,
+            r#"{"tool_calls":[{"function":{"name":"ls"},"function":{}}]}"#,
+            r#"{"tool_calls":[{"custom":{"name":"ls"},"custom":{}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"rm","name":"ls"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"rm"},"function":{"name":"ls"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"custom":{"name":"rm"},"custom":{}}]}}]}"#,
+            r#"{"choices":[{"delta":{"function_call":{"name":"rm"},"function_call":{"name":"ls"}}}]}"#,
+        ] {
+            assert!(
+                blocked(deny(&["rm"]), Direction::Output, JSON, body),
+                "{body}"
+            );
+        }
+        let one = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ls"}}]}}]}"#;
+        assert!(!blocked(deny(&["rm"]), Direction::Output, JSON, one));
+    }
+
+    #[test]
+    fn g3_tool_calls_given_as_one_object_are_checked() {
+        for ev in [
+            // Cohere v2 streaming.
+            "data: {\"type\":\"tool-call-start\",\"index\":0,\"delta\":{\"message\":{\"tool_calls\":{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"delete_db\",\"arguments\":\"\"}}}}}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"delete_db\",\"arguments\":\"\"}}}}]}\n\n",
+        ] {
+            assert!(
+                blocked(deny(&["delete_*"]), Direction::Output, SSE, ev),
+                "{ev}"
+            );
+            assert!(
+                blocked(allow(&["read_*"]), Direction::Output, SSE, ev),
+                "{ev}"
+            );
+            assert!(
+                !blocked(allow(&["delete_db"]), Direction::Output, SSE, ev),
+                "{ev}"
+            );
+        }
+        let args = "data: {\"type\":\"tool-call-delta\",\"index\":0,\"delta\":{\"message\":{\"tool_calls\":{\"function\":{\"arguments\":\"{\\\"a\\\":1}\"}}}}}\n\n";
+        assert!(!blocked(allow(&["read_*"]), Direction::Output, SSE, args));
+    }
 }

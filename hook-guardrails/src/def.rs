@@ -433,6 +433,16 @@ mask:
             window: usize::MAX,
         });
         assert!(validate(&d).is_err());
+        for entropy in [35.0, -1.0, f32::INFINITY, f32::NAN] {
+            let mut d = ok.clone();
+            d.variants[0].entropy = Some(entropy);
+            assert!(validate(&d).is_err(), "entropy {entropy}");
+        }
+        for entropy in [0.0, 3.5, 8.0] {
+            let mut d = ok.clone();
+            d.variants[0].entropy = Some(entropy);
+            assert!(validate(&d).is_ok(), "entropy {entropy}");
+        }
         let mut d = ok;
         d.variants[0].context = Some(ContextDef {
             words: vec!["card".to_owned()],

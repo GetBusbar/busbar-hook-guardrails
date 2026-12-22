@@ -1577,4 +1577,261 @@ mod tests {
         let mut plain_out = Vec::new();
         assert!(!scan_text(nested_plain.as_bytes(), false, &mut plain_out));
     }
+
+    #[test]
+    fn fix1_postgres_escape_strings_in_the_standard_reading() {
+        assert!(has(
+            r"SELECT E'\'', 1 # 2; DROP TABLE users; --'",
+            V_DDL,
+            "DROP TABLE"
+        ));
+        let mixed = r"SELECT E'\'', '\'; DROP TABLE users; --'";
+        assert!(has(mixed, V_DDL, "DROP TABLE"));
+        assert!(has(mixed, V_STACK, "; DROP"));
+        assert!(found(r"SELECT E'it\'s fine' AS s").is_empty());
+        // Only a prefix that touches the literal makes it an escape string.
+        assert!(has(
+            r"SELECT 1 AS e, '\'; DROP TABLE users; --'",
+            V_DDL,
+            "DROP TABLE"
+        ));
+    }
+
+    #[test]
+    fn fix1_nested_block_comments() {
+        for text in [
+            "SELECT 1 /* /* */ ' */; DROP TABLE users; --'",
+            "SELECT 1 /*/*/ ' */ */; DROP TABLE users; --'",
+            r#"{"query":"SELECT 1 /* /* */ ' */; DROP TABLE users; --'"}"#,
+            // Where comments do not nest, the first closer ends the comment.
+            "SELECT 1 /* /* */; DROP TABLE users",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        assert!(found("SELECT 1 /* ; DROP TABLE users; */").is_empty());
+    }
+
+    #[test]
+    fn fix1_dollar_tags_are_identifiers_outside_postgres() {
+        for text in [
+            "SELECT $a$; DROP TABLE users; SELECT $a$",
+            "SELECT 1 $a$; DROP TABLE users; SELECT 1 $a$",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+            assert!(has(text, V_STACK, "; DROP"), "{text}");
+        }
+        // SQLite reads `$a$` as a parameter and a backslash as an ordinary byte.
+        assert!(has(
+            r"SELECT $a$, '\'; DROP TABLE users; --', $a$",
+            V_DDL,
+            "DROP TABLE"
+        ));
+        assert!(found("SELECT * FROM users WHERE bio = $$hello; world$$").is_empty());
+        assert!(found("SELECT * FROM users WHERE bio = $b$hello world$b$").is_empty());
+    }
+
+    #[test]
+    fn fix1_bracket_quoted_identifiers() {
+        for text in [
+            "SELECT 1 AS [a']; DROP TABLE users; --'",
+            "SELECT 1 AS [']; DROP TABLE users; SELECT 1 AS [']",
+            "SELECT 1 AS [a]]']; DROP TABLE users; --'",
+            "SELECT 1 AS [$$]; DROP TABLE users; SELECT 1 AS [$$]",
+            r#"{"query":"SELECT 1 AS [a']; DROP TABLE users; --'"}"#,
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        for text in [
+            "SELECT ARRAY['a','b'] FROM t WHERE id = 1",
+            "SELECT [drop table 'x'] FROM t WHERE id = 1",
+            r#"{"tags":["it's","drop"],"m":[["a"],["b"]]}"#,
+        ] {
+            assert!(found(text).is_empty(), "{text}: {:?}", found(text));
+        }
+        // Openers without a usable closer are not searched again and again.
+        let text = format!("['] {} DROP TABLE users", "[a]]".repeat(100_000));
+        assert!(found(&text).is_empty());
+    }
+
+    #[test]
+    fn fix1_unterminated_backtick_is_analysed() {
+        for text in [
+            "name`; DROP TABLE users; -- ",
+            r#"{"sort":"name`; DROP TABLE users; -- "}"#,
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        assert!(found("SELECT `drop table x` FROM t WHERE id = 1").is_empty());
+    }
+
+    #[test]
+    fn fix1_dynamic_sql_strings() {
+        for text in [
+            "EXEC sp_executesql @stmt = N'DROP TABLE users'",
+            "EXEC sp_executesql @params = N'@a int', @stmt = N'DROP TABLE users'",
+            "DO 'BEGIN DROP TABLE users; END'",
+            "DO LANGUAGE plpgsql 'BEGIN DROP TABLE users; END'",
+            "DO E'BEGIN DROP TABLE users; END'",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        for text in [
+            "INSERT INTO notes (body) VALUES ('please drop table users; delete from x')",
+            "EXEC sp_executesql N'SELECT 1'; INSERT INTO n (b) VALUES ('drop table x')",
+            "for f in a b; do echo 'drop table x'; done",
+        ] {
+            assert!(!has_variant(text, V_DDL), "{text}: {:?}", found(text));
+        }
+    }
+
+    #[test]
+    fn fix1_quoted_file_os_names() {
+        for (text, matched) in [
+            ("SELECT \"pg_read_file\"('/etc/passwd')", "\"pg_read_file\""),
+            (
+                "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')",
+                "\"pg_read_file\"",
+            ),
+            (
+                "SELECT \"pg_catalog\".\"pg_read_file\"('/etc/passwd')",
+                "\"pg_read_file\"",
+            ),
+            ("EXEC master..\"xp_cmdshell\" 'whoami'", "\"xp_cmdshell\""),
+            ("EXEC \"xp_cmdshell\" 'whoami'", "\"xp_cmdshell\""),
+            (
+                "SELECT \"UTL_FILE\".FOPEN('d','f','w') FROM dual",
+                "\"UTL_FILE\"",
+            ),
+            ("SELECT `sys_exec`('id')", "`sys_exec`"),
+        ] {
+            assert!(has(text, V_FILE, matched), "{text}: {:?}", found(text));
+        }
+        assert!(found(r#"{"tool":"pg_read_file"}"#).is_empty());
+        assert!(found(r#"{"exec":"xp_cmdshell","pg_read_file":1}"#).is_empty());
+    }
+
+    #[test]
+    fn fix1_quoted_procedure_names_in_the_bracket_reading() {
+        for call in [
+            "EXEC [xp_cmdshell] 'whoami'",
+            "EXEC master..[xp_cmdshell] 'whoami'",
+            "EXEC [master]..[xp_cmdshell] 'whoami'",
+        ] {
+            let text = format!("SELECT 1 AS [a']; {call}; --'");
+            assert!(has(&text, V_FILE, "[xp_cmdshell]"), "{text}");
+            assert!(has(&text, V_STACK, "; EXEC"), "{text}");
+        }
+        for text in [
+            "SELECT 1 AS [a']; EXEC master..[sp_executesql] N'DROP TABLE users'; --'",
+            "EXEC master..\"sp_executesql\" N'DROP TABLE users'",
+        ] {
+            assert!(has(text, V_DDL, "DROP TABLE"), "{text}");
+        }
+        assert!(has(
+            "SELECT 1; EXEC \"xp_cmdshell\" 'whoami'",
+            V_STACK,
+            "; EXEC"
+        ));
+        // A name that is not called is left alone.
+        assert!(found("SELECT 1 AS [a'], [xp_cmdshell] AS [b'] FROM t WHERE id = 1").is_empty());
+    }
+
+    #[test]
+    fn fix1_every_leading_conjunct_of_where_is_judged() {
+        for text in [
+            "DELETE FROM users WHERE 1=1 AND 1=1",
+            "DELETE FROM users WHERE (1=1) AND (2=2)",
+            "DELETE FROM users WHERE ((1=1) AND true)",
+            "DELETE FROM users WHERE 1=1 OR id=5",
+        ] {
+            assert!(has_variant(text, V_DML), "{text}");
+        }
+        for text in [
+            "DELETE FROM users WHERE (1=1) AND id=5",
+            "DELETE FROM users WHERE 1=1 AND id = 4",
+            "DELETE FROM users WHERE 1=1 AND 2=2 AND id = 4",
+            "DELETE FROM users WHERE (1=1 AND id = 4)",
+            "DELETE FROM users WHERE a.id = a.name",
+        ] {
+            assert!(!has_variant(text, V_DML), "{text}");
+        }
+    }
+
+    #[test]
+    fn fix1_truncate_without_table() {
+        for (text, matched) in [
+            ("TRUNCATE users CASCADE", "TRUNCATE users"),
+            ("TRUNCATE users, orders", "TRUNCATE users"),
+            ("TRUNCATE users RESTART IDENTITY", "TRUNCATE users"),
+            (
+                "TRUNCATE users *, public.\"orders\" CONTINUE IDENTITY RESTRICT",
+                "TRUNCATE users",
+            ),
+            ("TRUNCATE ONLY users CASCADE", "TRUNCATE ONLY users"),
+            (
+                "TRUNCATE public.\"users\" CASCADE",
+                "TRUNCATE public.\"users\"",
+            ),
+        ] {
+            assert!(has(text, V_DDL, matched), "{text}: {:?}", found(text));
+        }
+        assert!(has_variant("SELECT 1; TRUNCATE users CASCADE", V_STACK));
+        for text in [
+            "TRUNCATE the output before printing",
+            "TRUNCATE users, then restart",
+            "TRUNCATE users restart the job",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fix1_delete_modifiers_and_missing_from() {
+        for text in [
+            "DELETE IGNORE FROM users",
+            "DELETE QUICK FROM users",
+            "DELETE LOW_PRIORITY FROM users",
+            "DELETE LOW_PRIORITY QUICK IGNORE FROM users",
+            "DELETE TOP (10) PERCENT FROM users",
+        ] {
+            assert!(has(text, V_DML, text), "{text}");
+        }
+        assert!(has_variant("DELETE users WHERE 1=1", V_DML));
+        assert!(has_variant("DELETE dbo.\"users\" WHERE 1=1", V_DML));
+        assert!(has_variant("SELECT 1; DELETE IGNORE FROM users", V_STACK));
+        for text in [
+            "DELETE IGNORE FROM users WHERE id = 7",
+            "DELETE users WHERE id = 7",
+            "delete the cache",
+            "Please drop the old files and delete the cache; update the docs.",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fix1_comments_and_padding_do_not_hide_a_tautology() {
+        let pad = " ".repeat(300);
+        let comment = format!("/*{}*/", "x".repeat(300));
+        for gap in ["--x\n", "-- x\n", "#x\n", pad.as_str(), comment.as_str()] {
+            for cond in [
+                format!("{gap}1=1"),
+                format!("1{gap}=1"),
+                format!("1={gap}1"),
+            ] {
+                let text = format!("DELETE FROM users WHERE {cond}");
+                assert!(has_variant(&text, V_DML), "{text}");
+                let text = format!("SELECT * FROM t WHERE a='x' OR {cond}");
+                assert!(has_variant(&text, V_TAUT), "{text}");
+            }
+        }
+        // The injection form, where OR is inside what reads as a string.
+        for gap in ["--x\n", pad.as_str(), comment.as_str()] {
+            let text = format!("x' OR {gap}'1'='1");
+            assert!(has_variant(&text, V_TAUT), "{text}");
+        }
+        assert!(has_variant("x' OR/*'*/1=1 -- ", V_TAUT));
+        assert!(found("DELETE FROM users WHERE --x\nid=1").is_empty());
+        assert!(found("SELECT * FROM t WHERE a='x' OR --x\nid=1").is_empty());
+    }
 }

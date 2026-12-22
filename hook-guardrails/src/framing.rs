@@ -498,4 +498,29 @@ mod tests {
             Framing::Sse
         );
     }
+
+    #[test]
+    fn a_corrupt_frame_is_copied_unchanged_but_never_edited() {
+        let payload = br#"{"t":"abc"}"#;
+        let mut corrupt = frame(payload);
+        // One payload byte outside the edited range changes; the message CRC is left as it was.
+        corrupt[12 + 2] ^= 1;
+        let s = 12 + br#"{"t":""#.len();
+        assert_eq!(
+            rebuild_event_stream(&corrupt, 0, &[edit(s, s + 3, b"x")]),
+            Err(Unframeable)
+        );
+        assert_eq!(
+            rebuild_event_stream(&corrupt, 0, &[]),
+            Ok(corrupt.clone()),
+            "an unedited frame is copied byte for byte"
+        );
+        // An intact frame before the corrupt one is still editable.
+        let buf = [frame(payload), corrupt.clone()].concat();
+        let want = [frame(br#"{"t":"x"}"#), corrupt].concat();
+        assert_eq!(
+            rebuild_event_stream(&buf, 0, &[edit(s, s + 3, b"x")]),
+            Ok(want)
+        );
+    }
 }

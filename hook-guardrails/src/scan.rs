@@ -822,4 +822,75 @@ mod tests {
             "expected single deduplicated finding: {out:?}"
         );
     }
+
+    /// The range the findings of variant `vid` cover together in the tool-call arguments `args` (ASCII, so scan
+    /// text and decoded text share coordinates).
+    fn tool_call_cover(rules: &str, dir: Direction, args: &str, vid: &str) -> (usize, usize) {
+        let cat = registry::catalogue().expect("catalogue");
+        let settings: Settings = serde_json::from_str(rules).expect("settings");
+        let scope = Scope::resolve(&settings.scope, None);
+        let c =
+            compile(&cat.definitions, &settings, None, &scope, Role::Gate, dir).expect("compile");
+        let mut st = Stream::new(SpanKind::ToolCall, true, false);
+        st.push(0, args.len(), Enc::Raw, args.as_bytes(), None);
+        st.normalise();
+        let (mut s, mut out, mut errs) = (Scratch::default(), Vec::new(), Vec::new());
+        let job = StreamJob {
+            st: &st,
+            si: 0,
+            direction: dir,
+            path: "/",
+            deadline: None,
+            continued: false,
+            sha256: None,
+        };
+        assert!(scan_stream(&c, job, &mut s, &mut out, &mut errs));
+        assert!(errs.is_empty(), "{errs:?}");
+        let hits: Vec<&Finding> = out
+            .iter()
+            .filter(|f| *c.variants[f.var as usize].vid == *vid)
+            .collect();
+        (
+            hits.iter().map(|f| f.start).min().expect("a finding"),
+            hits.iter().map(|f| f.end).max().expect("a finding"),
+        )
+    }
+
+    #[test]
+    fn a_secret_escaped_after_a_matching_prefix_is_covered_whole() {
+        // The raw text already matches up to the backslash; only the unescaped view sees the whole token.
+        let token = concat!("xo", "xb-2483910657-4091827365Kd9s", r"\u0041", "mQz7");
+        let args = format!(r#"{{"v":"{token}"}}"#);
+        let start = args.find(token).expect("token");
+        assert_eq!(
+            tool_call_cover(
+                r#"{"rules": {"secrets.gitleaks": {"mode": "enforce", "action": "block"}}}"#,
+                Direction::Send,
+                &args,
+                "slack-bot-token",
+            ),
+            (start, start + token.len())
+        );
+    }
+
+    #[test]
+    fn a_url_escaped_after_a_classified_prefix_is_covered_whole() {
+        // Raw, the URL ends at the backslash and its path segment is already reported as encoded data. The
+        // unescaped view reports the same variant over the whole URL.
+        let hex = "0123456789abcdef".repeat(3);
+        let url = format!(
+            r"https://evil.example/{hex}?a=1\u0026d=c2VjcmV0LWFwaS1rZXktMTIzNDU2Nzg5MC1hYmNkZWY"
+        );
+        let args = format!(r#"{{"u":"{url}"}}"#);
+        let start = args.find(&url).expect("url");
+        assert_eq!(
+            tool_call_cover(
+                r#"{"rules": {"url.exfil-shape": {"mode": "enforce", "action": "block"}}}"#,
+                Direction::Output,
+                &args,
+                "encoded-segment",
+            ),
+            (start, start + url.len())
+        );
+    }
 }

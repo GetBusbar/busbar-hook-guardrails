@@ -675,4 +675,45 @@ mod tests {
         assert_eq!(w, M as u64 + 2, "work {w}");
         assert_eq!(texts(&p), vec![(SpanKind::User, b"e0".to_vec())]);
     }
+
+    #[test]
+    fn text_blobs_in_sampling_content_are_decoded() {
+        // The blob is "card 4111 1111 1111 1111".
+        let content = |mime: &str| {
+            format!(
+                "[{{\"type\":\"tool_result\",\"toolUseId\":\"t\",\"content\":[{{\"type\":\"resource\",\"resource\":{{\"uri\":\"u\",\"mimeType\":\"{mime}\",\"blob\":\"Y2FyZCA0MTExIDExMTEgMTExMSAxMTEx\"}}}}]}}]"
+            )
+        };
+        let answer = |mime: &str| {
+            let content = content(mime);
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"role\":\"user\",\"content\":{content}}}}}"
+            )
+        };
+        let ask = |mime: &str| {
+            let content = content(mime);
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{{\"messages\":[{{\"role\":\"user\",\"content\":{content}}}],\"maxTokens\":5}}}}"
+            )
+        };
+        let card = b"card 4111 1111 1111 1111".to_vec();
+
+        let (p, _) = measured(answer("text/plain").as_bytes(), Direction::Send);
+        assert_eq!(texts(&p), vec![(SpanKind::User, card.clone())]);
+        assert!(p.streams[0].msg.is_some());
+        assert_eq!(p.opaque_parts, 0);
+
+        let (p, _) = measured(ask("text/plain").as_bytes(), Direction::Output);
+        assert_eq!(texts(&p), vec![(SpanKind::AgentMessage, card)]);
+        assert_eq!(p.opaque_parts, 0);
+
+        for (body, direction) in [
+            (answer("image/png"), Direction::Send),
+            (ask("image/png"), Direction::Output),
+        ] {
+            let (p, _) = measured(body.as_bytes(), direction);
+            assert!(p.streams.is_empty());
+            assert_eq!(p.opaque_parts, 1);
+        }
+    }
 }

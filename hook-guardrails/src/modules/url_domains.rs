@@ -1122,4 +1122,81 @@ mod tests {
             assert!(work <= 8 * t.len(), "work {work} for {} bytes", t.len());
         }
     }
+
+    #[test]
+    fn g3_list_entries_with_an_empty_label_are_refused() {
+        let parse = |e: &str| parse_list("g", &serde_json::json!({ "deny": [e] }), "deny");
+        for e in [".evil.com", "*..evil.com", "evil..com"] {
+            assert!(parse(e).is_err(), "{e}");
+        }
+        for e in ["evil.com.", "*.evil.com", "10.0.0.1"] {
+            assert!(parse(e).is_ok(), "{e}");
+        }
+    }
+
+    #[test]
+    fn g3_bare_domains_next_to_unspaced_scripts_are_found() {
+        let i = inst(&["evil.com"], &[]);
+        for t in [
+            "\u{8bbf}\u{95ee}evil.com",
+            "evil.com\u{83b7}\u{53d6}",
+            "\u{8bbf}\u{95ee}evil.com\u{83b7}\u{53d6}",
+            "\u{0e14}\u{0e39}evil.com",
+        ] {
+            assert_eq!(run(&i, t.as_bytes()), vec![denied("evil.com")], "{t}");
+        }
+        assert!(run(&inst(&["cher.de"], &[]), "b\u{fc}cher.de".as_bytes()).is_empty());
+        assert_eq!(
+            run(
+                &inst(&["\u{4f8b}\u{3048}.com"], &[]),
+                "\u{4f8b}\u{3048}.com".as_bytes()
+            ),
+            vec![denied("\u{4f8b}\u{3048}.com")]
+        );
+        // The allow list judges the whole token once.
+        let t = "\u{8bbf}\u{95ee}other.com";
+        assert_eq!(
+            run(&inst(&[], &["example.com"]), t.as_bytes()),
+            vec![("not-allowed".to_owned(), t.to_owned())]
+        );
+    }
+
+    #[test]
+    fn g3_punctuation_after_the_host_does_not_hide_it() {
+        let i = inst(&["evil.com"], &[]);
+        for t in [
+            "https://evil.com,https://good.com",
+            "https://evil.com,and",
+            "https://evil.com;x",
+            "(https://evil.com),then",
+        ] {
+            assert_eq!(
+                run(&i, t.as_bytes()),
+                vec![denied("https://evil.com")],
+                "{t}"
+            );
+        }
+        assert_eq!(
+            run(&i, b"https://evil.com:8080,x"),
+            vec![denied("https://evil.com:8080")]
+        );
+        assert_eq!(
+            run(&i, b"https://good.com,evil.com"),
+            vec![denied("evil.com")]
+        );
+        assert!(run(&i, b"http://a,b@good.com/").is_empty());
+        assert!(run(&i, b"http://evil.com,b@good.com/").is_empty());
+    }
+
+    #[test]
+    fn g3_punctuated_hosts_take_linear_work() {
+        let i = inst(&["evil.com"], &[]);
+        let mut t = "http://a,".repeat(20_000);
+        t.push_str("evil.com");
+        WORK.with(|w| w.set(0));
+        let f = run(&i, t.as_bytes());
+        let work = WORK.with(|w| w.get());
+        assert_eq!(f, vec![denied("evil.com")]);
+        assert!(work <= 4 * t.len(), "work {work} for {} bytes", t.len());
+    }
 }

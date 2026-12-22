@@ -1224,4 +1224,105 @@ mod tests {
         // Public IPv6 outside 2001::/32 stays clean.
         assert!(scan(b"http://[2001:4860:4860::8888]/").is_empty());
     }
+
+    #[test]
+    fn g3_nat64_local_use_prefix_is_blocked() {
+        let url = "http://[64:ff9b:1::a9fe:a9fe]/";
+        let got = scan(url.as_bytes());
+        assert!(has(&got, "url", url), "{got:?}");
+        assert!(scan(b"http://[64:ff9b::808:808]/").is_empty());
+    }
+
+    #[test]
+    fn g3_userinfo_characters_that_end_text_do_not_hide_the_host() {
+        for t in [
+            "http://x<@2130706433/admin",
+            "http://x>@2130706433/admin",
+            "http://x`@2852039166/",
+            "http://x @2130706433/",
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(has(&got, "url", t), "{t}: {got:?}");
+        }
+        for t in [
+            r#"{"url":"http://x @2130706433/"}"#,
+            r#"{"url":"http://x\"@2130706433/"}"#,
+            r#"{"url":"http:\/\/x\"@2130706433\/"}"#,
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(got.iter().any(|(v, _)| v == "url"), "{t}: {got:?}");
+        }
+        for t in [
+            "<http://example.com> 2130706433",
+            "<http://example.com> @2130706433/",
+            "http://a<@example.org/",
+            "`http://example.com`@2130706433/",
+            "see http://example.com today @3",
+            r#"{"c":"<a href=\"http://example.com\">@3</a>"}"#,
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(got.is_empty(), "{t}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn g3_bracketed_url_is_checked() {
+        assert_eq!(
+            scan(b"[http://127.0.0.1]"),
+            vec![("url".to_owned(), "http://127.0.0.1".to_owned())]
+        );
+        let got = scan(b"urls: [http://169.254.169.254]");
+        assert!(has(&got, "url", "http://169.254.169.254"), "{got:?}");
+        assert!(scan(b"[http://example.com]").is_empty());
+        assert!(has(
+            &scan(b"http://[::1]:9000/"),
+            "url",
+            "http://[::1]:9000/"
+        ));
+    }
+
+    #[test]
+    fn g3_each_value_of_a_query_string_is_checked() {
+        for t in [
+            "target=169.254.169.254&cb=https://example.com",
+            "target=169.254.169.254&x=1",
+            "x=1;target=169.254.169.254",
+        ] {
+            let got = scan(t.as_bytes());
+            assert_eq!(
+                got,
+                vec![("host".to_owned(), "169.254.169.254".to_owned())],
+                "{t}"
+            );
+        }
+        // The query of a clean URL stays the URL's, and a metadata alias needs the whole value.
+        assert!(scan(b"https://example.com/?q=localhost&r=127.0.0.1").is_empty());
+        assert!(scan(b"part=snippet&fields=metadata").is_empty());
+        // One token of many pairs stays under the finding cap.
+        assert!(scan("a=10.0.0.1&".repeat(1000).as_bytes()).len() <= MAX_FINDINGS);
+    }
+
+    #[test]
+    fn g3_metadata_alias_with_its_own_query_is_reported() {
+        for (t, m) in [
+            ("host=metadata?a=1&b=2", "metadata?a=1"),
+            ("host=metadata#a&b=2", "metadata#a"),
+            ("host=metadata/&b=2", "metadata/"),
+            ("b=2&host=metadata?a=1", "metadata?a=1"),
+        ] {
+            let got = scan(t.as_bytes());
+            assert_eq!(got, vec![("host".to_owned(), m.to_owned())], "{t}");
+        }
+        // A plain word among other pairs stays clean, also next to an escaped quote or line break.
+        for t in [
+            "part=snippet&fields=metadata",
+            "fields=metadata&part=snippet",
+            "/list?part=snippet&fields=metadata",
+            r#"{"q":"{\"u\":\"part=snippet&fields=metadata\"}"}"#,
+            r#"{"q":"part=snippet&fields=metadata\nnext"}"#,
+        ] {
+            let got = scan(t.as_bytes());
+            assert!(got.is_empty(), "{t}: {got:?}");
+        }
+    }
 }

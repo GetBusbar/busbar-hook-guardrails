@@ -769,4 +769,13 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_key_ending_in_a_lone_high_surrogate_is_not_a_plain_key() {
+        // The key decodes to `ab` and U+FFFD, not to the plain name `ab`: it hides no field.
+        let b = br#"{"ab\ud83d":1}"#;
+        assert_eq!(walk(b, 0, &mut Nop), Ok(End::Complete(b.len())));
+        // An escaped plain name is still refused.
+        assert!(walk(br#"{"a\u0062":1}"#, 0, &mut Nop).is_err());
+    }
 }

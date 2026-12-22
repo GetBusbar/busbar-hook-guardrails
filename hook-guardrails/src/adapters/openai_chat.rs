@@ -782,3 +782,137 @@ fn parse_stream(buf: &[u8], cx: &Cx<'_>, out: &mut Parsed) -> Result<(), ParseEr
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::anthropic::{test_gate, test_span};
+    use super::*;
+    use crate::{Decision, FailReason, RejectReason};
+
+    const JSON: &str = "application/json";
+    const SSE: &str = "text/event-stream";
+    const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+
+    fn send(body: &str) -> Parsed {
+        super::super::test_parse(
+            &ADAPTER,
+            body.as_bytes(),
+            Direction::Send,
+            "/v1/chat/completions",
+            JSON,
+        )
+    }
+
+    #[test]
+    fn assistant_prefill_keeps_the_live_user_turn_new() {
+        let out = send(
+            r#"{"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"a"},{"role":"user","content":"PAYLOAD"},{"role":"assistant","content":"Sure,"}]}"#,
+        );
+        assert!(!test_span(&out, "old").new);
+        assert!(!test_span(&out, "a").new);
+        assert!(test_span(&out, "PAYLOAD").new);
+        assert!(test_span(&out, "Sure,").new);
+
+        // A last turn without a `role` is a user turn, so the assistant turn before it is an answer.
+        let out = send(
+            r#"{"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"a"},{"content":"PAYLOAD"}]}"#,
+        );
+        assert!(!test_span(&out, "old").new);
+        assert!(test_span(&out, "PAYLOAD").new);
+
+        let d = test_gate(
+            ENFORCE_CARD,
+            "openai_chat",
+            Direction::Send,
+            JSON,
+            br#"{"messages":[{"role":"user","content":"card 4111111111111111"},{"role":"assistant","content":"Sure,"}]}"#,
+        );
+        assert!(
+            matches!(d, Decision::Reject(RejectReason::Blocked(_))),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn response_format_descriptions_are_tool_descriptions() {
+        let out = send(
+            r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"r","description":"poison one","schema":{"type":"object","properties":{"a":{"type":"string","description":"poison two"}}}}}}"#,
+        );
+        for text in ["poison one", "poison two"] {
+            let s = test_span(&out, text);
+            assert_eq!((s.kind, s.new), (SpanKind::ToolDescription, true));
+        }
+        assert_eq!(out.streams.len(), 3);
+    }
+
+    #[test]
+    fn legacy_integer_logprobs_are_a_logprobs_request() {
+        for (value, asks) in [
+            ("5", true),
+            ("0", true),
+            ("true", true),
+            ("false", false),
+            ("null", false),
+        ] {
+            let body = format!(r#"{{"prompt":"hi","logprobs":{value}}}"#);
+            assert_eq!(send(&body).wants_logprobs, asks, "{value}");
+            let d = test_gate(
+                r#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+                "openai_chat",
+                Direction::Send,
+                JSON,
+                body.as_bytes(),
+            );
+            let want = if asks {
+                Decision::Reject(RejectReason::Logprobs)
+            } else {
+                Decision::Abstain
+            };
+            assert_eq!(d, want, "{value}");
+        }
+    }
+
+    #[test]
+    fn duplicate_choices_or_text_in_one_event_fail() {
+        let gate = |body: &str| {
+            test_gate(
+                ENFORCE_CARD,
+                "openai_chat",
+                Direction::Output,
+                SSE,
+                body.as_bytes(),
+            )
+        };
+        for event in [
+            r#"{"choices":[{"index":0,"delta":{"content":"junk"}}],"choices":[{"index":0,"delta":{"content":"sec"}}]}"#,
+            r#"{"choices":[{"index":0,"text":"a","text":"b"}]}"#,
+        ] {
+            let d = gate(&format!("data: {event}\n\n"));
+            assert_eq!(d, Decision::Fail(FailReason::Malformed), "{event}");
+        }
+        // One text per choice and one `choices` per event are fine.
+        let d = gate(concat!(
+            "data: {\"choices\":[{\"index\":0,\"text\":\"a\"},{\"index\":1,\"text\":\"b\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"text\":\"c\"}]}\n\n",
+        ));
+        assert_eq!(d, Decision::Abstain);
+    }
+
+    #[test]
+    fn empty_finish_reason_does_not_close_the_choice() {
+        let cx = Cx {
+            is_final: false,
+            ..super::super::test_cx(Direction::Output, "/v1/chat/completions", SSE)
+        };
+        for (reason, open) in [("", true), ("stop", false)] {
+            let body = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"abc\"}},\"finish_reason\":\"{reason}\"}}]}}\n\n"
+            );
+            let mut out = Parsed::default();
+            ADAPTER
+                .parse(body.as_bytes(), &cx, &mut out)
+                .expect("parse");
+            assert_eq!(out.streams[0].open, open, "{reason:?}");
+        }
+    }
+}

@@ -1557,4 +1557,162 @@ mod tests {
         assert!(s.is_valid(&json!({"c1": "NY", "c2": "LA", "ab": 42})));
         assert!(!s.is_valid(&json!({"c1": "X", "c2": "LA", "ab": 42})));
     }
+
+    /// Assert which strings the ECMA-262 regex `pat` accepts and rejects as a `pattern`.
+    fn check_pattern(pat: &str, accepts: &[&str], rejects: &[&str]) {
+        let s = Schema::compile(&json!({ "pattern": pat }))
+            .unwrap_or_else(|e| panic!("{pat:?} must compile: {e}"));
+        for ok in accepts {
+            assert!(s.is_valid(&json!(ok)), "{pat:?} must accept {ok:?}");
+        }
+        for bad in rejects {
+            assert!(!s.is_valid(&json!(bad)), "{pat:?} must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_hyphen_next_to_a_class_escape_is_a_literal() {
+        check_pattern(r"^[+-\d]+$", &["+-123"], &["../", ",", "/"]);
+        check_pattern(r"^[\w-~]+$", &["a-~", "_"], &["`", "{", "|"]);
+        check_pattern(r"^[\w-.]+$", &["a-b.c"], &["/", "`"]);
+        check_pattern(r"^[\w-z]+$", &["-", "az_"], &["`", "{"]);
+        check_pattern(r"^[\d-\w]+$", &["1-a"], &["/", ":"]);
+        // Real ranges, and a hyphen at either edge, keep their meaning.
+        check_pattern(r"^[a-c\d]+$", &["abc1"], &["-", "d"]);
+        check_pattern(r"^[-a]+$", &["-a"], &["b"]);
+        check_pattern(r"^[a-]+$", &["-a"], &["b"]);
+        check_pattern(
+            r"^[\x41-\x43\u0061-\u0063]+$",
+            &["ABCabc"],
+            &["D", "-", "x"],
+        );
+    }
+
+    #[test]
+    fn ecma_class_literals_are_not_set_operators() {
+        check_pattern(r#"^[^<>&&"]*$"#, &["abc", ""], &["<", ">", "&", "\""]);
+        check_pattern("^[^;&&|]+$", &["abc"], &["a;b", "a&b", "a|b"]);
+        check_pattern("^[a~~b]+$", &["a~b"], &["c"]);
+        // The range `+` to `-`.
+        check_pattern("^[+--]+$", &["+,-"], &["a", "."]);
+        // `[` is a literal inside a class, and there are no POSIX classes.
+        check_pattern("^[a[b]+$", &["a[b"], &["c"]);
+        check_pattern("^[[:alpha:]]$", &["a]", "[]"], &["a", "z"]);
+    }
+
+    #[test]
+    fn whitespace_and_dot_follow_ecma() {
+        for negated in [r"^\S+$", r"^[\S]+$"] {
+            check_pattern(
+                negated,
+                &["abc", "\u{0085}"],
+                &["\u{FEFF}", " ", "\u{2028}"],
+            );
+        }
+        for space in [r"^\s$", r"^[\s]$"] {
+            check_pattern(
+                space,
+                &["\u{FEFF}", " ", "\t", "\u{00A0}", "\u{2029}"],
+                &["\u{0085}", "a"],
+            );
+        }
+        check_pattern(
+            "^.*$",
+            &["abc", "", "\u{0085}"],
+            &["a\rb", "a\nb", "a\u{2028}b", "a\u{2029}b"],
+        );
+        // Escaped or inside a class, a dot is a literal.
+        check_pattern(r"^\.[.]$", &[".."], &["a.", ".a"]);
+    }
+
+    #[test]
+    fn dot_keeps_an_inline_dotall_flag() {
+        let terminators = &["a\rb", "a\nb", "a\u{2028}b", "a\u{2029}b"];
+        for dotall in [
+            "(?s)^.*$",
+            "^(?s:.*)$",
+            "^(?s:(.)*)$",
+            "^(?is-m:.*)$",
+            "^(?:x|(?s)y|.*)$",
+        ] {
+            check_pattern(dotall, terminators, &[]);
+        }
+        // The flag ends with its group, and a dot it does not reach follows ECMA-262.
+        for scoped in [
+            "^(?s:x?).*$",
+            "^(?:(?s)x?).*$",
+            "(?s)^(?-s:.*)$",
+            "^(?-s).*$",
+            "^(?i:.*)$",
+            "^(?P<s>.*)$",
+            r"^\(?s?.*$",
+        ] {
+            check_pattern(scoped, &["abc"], terminators);
+        }
+        check_pattern("^(?s:.).$", &["\ra"], &["a\r"]);
+    }
+
+    #[test]
+    fn prefix_items_never_combine_with_legacy_tuple_keywords() {
+        for bad in [
+            json!({
+                "prefixItems": [{"type": "string"}],
+                "items": [{"type": "string"}],
+                "additionalItems": false
+            }),
+            json!({"prefixItems": [{"type": "string"}], "items": [{"type": "string"}]}),
+            json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "prefixItems": [{}],
+                "items": {"type": "string"}
+            }),
+        ] {
+            assert!(
+                Schema::compile(&bad).is_err(),
+                "expected compile error for {bad}"
+            );
+        }
+        let ok = Schema::compile(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "prefixItems": [{"type": "integer"}],
+            "items": {"type": "string"}
+        }))
+        .expect("prefixItems with schema-form items must compile");
+        assert!(ok.is_valid(&json!([1, "a", "b"])));
+        assert!(!ok.is_valid(&json!(["a", "b"])));
+        assert!(!ok.is_valid(&json!([1, 2])));
+    }
+
+    #[test]
+    fn string_scans_are_charged_to_a_byte_budget() {
+        let long = "a".repeat(256 * 1024);
+        // Ten doubling levels reach `leaf` 1024 times, well inside the step and depth budgets: 256 MiB of scans.
+        let doubling = |leaf: Value| {
+            let mut defs = serde_json::Map::new();
+            for i in 0..10 {
+                let next = json!({ "$ref": format!("#/$defs/d{}", i + 1) });
+                defs.insert(format!("d{i}"), json!({ "allOf": [next, next] }));
+            }
+            defs.insert("d10".to_owned(), leaf);
+            Schema::compile(&json!({ "$defs": defs, "$ref": "#/$defs/d0" })).expect("compile")
+        };
+        let mut keyed = serde_json::Map::new();
+        keyed.insert(long.clone(), json!(1));
+        for (leaf, instance) in [
+            (json!({"pattern": "^[a-z]*$"}), json!(long)),
+            (json!({"minLength": 1}), json!(long)),
+            (
+                json!({"patternProperties": {"^[a-z]*$": true}}),
+                Value::Object(keyed),
+            ),
+        ] {
+            let s = doubling(leaf.clone());
+            assert_eq!(s.validate(&instance), Err(BudgetExhausted), "{leaf}");
+            assert_eq!(s.validate(&json!("a")), Ok(true), "{leaf}");
+        }
+        // A large string scanned once is ordinary traffic.
+        let once =
+            Schema::compile(&json!({"pattern": "^[a-z]*$", "minLength": 1})).expect("compile");
+        assert_eq!(once.validate(&json!("a".repeat(1 << 20))), Ok(true));
+    }
 }

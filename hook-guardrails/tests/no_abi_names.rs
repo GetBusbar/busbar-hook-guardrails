@@ -210,3 +210,48 @@ fn the_source_names_no_sdk_wire_path() {
         found.join("\n")
     );
 }
+
+#[test]
+fn renaming_the_sdk_crate_is_reported() {
+    for src in [
+        "use busbar_plugin_sdk as sdk;\nuse sdk::records::X;",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::{typed::hook::Foo, self as sdk};",
+    ] {
+        let found = scan(src);
+        assert_eq!(found.len(), 1, "{src}: {found:?}");
+        assert_eq!(
+            found[0],
+            (1, "busbar_plugin_sdk as sdk".to_owned()),
+            "{src}"
+        );
+    }
+    for src in [
+        "use busbar_plugin_sdk::typed::hook::Foo as Bar;",
+        "use busbar_plugin_sdk::typed::hook::{self as hook};",
+    ] {
+        let found = scan(src);
+        assert!(found.is_empty(), "{src}: {found:?}");
+    }
+}
+
+#[test]
+fn raw_identifiers_do_not_hide_later_code() {
+    assert_eq!(
+        scan("let r#type = 1;\nuse busbar_plugin_sdk::records::X;"),
+        vec![(2, "busbar_plugin_sdk::records".to_owned())]
+    );
+    assert_eq!(
+        scan("use r#busbar_plugin_sdk::records::X;"),
+        vec![(1, "busbar_plugin_sdk::records".to_owned())]
+    );
+    for literal in [
+        "let s = r#\"busbar_plugin_sdk::records\"#;",
+        "let s = br##\"a \"# busbar_plugin_sdk::records\"##;",
+        "let s = r\"busbar_plugin_sdk::records\";",
+    ] {
+        let found = scan(literal);
+        assert!(found.is_empty(), "{literal}: {found:?}");
+    }
+}

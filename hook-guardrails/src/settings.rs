@@ -724,4 +724,76 @@ mod tests {
         );
         assert_eq!(r2.per_kind[SpanKind::ToolArgs.idx()].1, Action::Off);
     }
+
+    /// A variant of the shipped catalogue and its definition.
+    fn variant(gid: &str, vid: &str) -> (&'static Definition, &'static VariantDef) {
+        let cat = registry::catalogue().expect("catalogue");
+        let def = cat.definitions.iter().find(|d| d.id == gid).expect(gid);
+        let v = def.variants.iter().find(|v| v.id == vid).expect(vid);
+        (def, v)
+    }
+
+    #[test]
+    fn guardrail_scoped_family_key_outranks_the_global_family_key() {
+        let (def, v) = variant("secrets.gitleaks", "aws-access-token");
+        let user = |json: &str| {
+            resolve(&rules(json), None, None, def, v, Direction::Send, u16::MAX).per_kind
+                [SpanKind::User.idx()]
+        };
+        assert_eq!(
+            user(
+                r#"{"@cloud": {"action": "log"}, "secrets.gitleaks/@cloud": {"action": "block"}}"#
+            )
+            .1,
+            Action::Block
+        );
+        assert_eq!(
+            user(
+                r#"{"@cloud": {"mode": "monitor"}, "secrets.gitleaks/@cloud": {"mode": "enforce"}}"#
+            )
+            .0,
+            Mode::Enforce
+        );
+        // A field only the global key sets still applies.
+        assert_eq!(
+            user(
+                r#"{"@cloud": {"action": "log"}, "secrets.gitleaks/@cloud": {"mode": "enforce"}}"#
+            ),
+            (Mode::Enforce, Action::Log)
+        );
+        let t = threshold(
+            &rules(
+                r#"{"@cloud": {"threshold": 0.1}, "secrets.gitleaks/@cloud": {"threshold": 0.9}}"#,
+            ),
+            None,
+            def,
+            v,
+        );
+        assert!((t - 0.9).abs() < 1e-6, "{t}");
+    }
+
+    #[test]
+    fn broad_threshold_cannot_weaken_the_protected_header() {
+        let (def, v) = variant("secrets.private-key", "header");
+        assert!(v.protected);
+        for (json, want) in [
+            (r#"{"secrets.*": {"threshold": 1.0}}"#, def.threshold),
+            (
+                r#"{"secrets.private-key": {"threshold": 1.0}}"#,
+                def.threshold,
+            ),
+            // A lower threshold only strengthens detection.
+            (r#"{"secrets.*": {"threshold": 0.5}}"#, 0.5),
+            // The exact key may weaken it.
+            (r#"{"secrets.private-key/header": {"threshold": 1.0}}"#, 1.0),
+            // A refused threshold does not hide a broader key that strengthens.
+            (
+                r#"{"secrets.private-key": {"threshold": 1.0}, "secrets.*": {"threshold": 0.5}}"#,
+                0.5,
+            ),
+        ] {
+            let t = threshold(&rules(json), None, def, v);
+            assert!((t - want).abs() < 1e-6, "{json}: {t}, want {want}");
+        }
+    }
 }

@@ -1692,4 +1692,163 @@ mod tests {
         assert_eq!(out.opaque_parts, 0);
         assert_eq!(find(&texts(&out), "hello").0, SpanKind::Assistant);
     }
+
+    #[test]
+    fn model_prefill_keeps_the_live_user_turn_new() {
+        let body = br#"{"contents":[{"role":"user","parts":[{"text":"old"}]},{"role":"model","parts":[{"text":"a"}]},{"role":"user","parts":[{"text":"PAYLOAD"}]},{"role":"model","parts":[{"text":"Sure,"}]}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(!find(&t, "old").1);
+        assert!(!find(&t, "a").1);
+        assert!(find(&t, "PAYLOAD").1);
+        assert!(find(&t, "Sure,").1);
+
+        // A last content without a `role` is the caller's, so the model turn before it is an answer.
+        let body = br#"{"contents":[{"role":"user","parts":[{"text":"old"}]},{"role":"model","parts":[{"text":"a"}]},{"parts":[{"text":"PAYLOAD"}]}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(!find(&t, "old").1);
+        assert!(find(&t, "PAYLOAD").1);
+    }
+
+    #[test]
+    fn single_object_embed_requests_are_screened() {
+        let body = br#"{"requests":{"content":{"parts":[{"text":"card 4111 1111 1111 1111"}]}}}"#;
+        let d = super::super::anthropic::test_gate(
+            r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+            "gemini",
+            Direction::Send,
+            "application/json",
+            body,
+        );
+        assert!(
+            matches!(d, crate::Decision::Reject(crate::RejectReason::Blocked(_))),
+            "{d:?}"
+        );
+
+        let body = br#"{"requests":{"title":"t words","content":{"parts":{"text":"x"}}}}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert_eq!(find(&t, "t words").0, SpanKind::User);
+        assert_eq!(find(&t, "x").0, SpanKind::User);
+    }
+
+    /// Parse a non-final window whose first `prefix_len` bytes are released.
+    fn window(buf: &str, ct: &str, prefix_len: usize) -> Result<Parsed, ParseError> {
+        let c = Cx {
+            is_final: false,
+            ..cx(Direction::Output, ct, prefix_len)
+        };
+        let mut out = Parsed::default();
+        ADAPTER.parse(buf.as_bytes(), &c, &mut out).map(|()| out)
+    }
+
+    #[test]
+    fn cut_candidate_without_its_index_joins_no_other_candidate() {
+        let head = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"zero\"}]},\"index\":0}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"4111 1111 \"}]},\"index\":1}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"1111",
+        );
+        let out = window(head, "text/event-stream", 0).expect("parse");
+        assert_eq!(out.streams.len(), 3);
+        assert_eq!(out.streams[0].text, b"zero");
+        assert_eq!(out.streams[1].text, b"4111 1111 ");
+        assert_eq!(out.streams[2].text, b"1111");
+        assert!(out.streams[2].open);
+        assert_eq!(out.streams[2].pending_start, Some(0));
+
+        // The next window reads the index: the text joins its candidate, and the deferred findings count there.
+        let whole = format!("{head}\"}}]}},\"index\":1}}]}}\n\n");
+        let out = window(&whole, "text/event-stream", head.len()).expect("parse");
+        assert_eq!(out.streams.len(), 2);
+        assert_eq!(out.streams[1].text, b"4111 1111 1111");
+        assert_eq!(out.streams[1].pending_start, None);
+        assert_eq!(out.streams[1].replay_join, Some(10));
+
+        // A single candidate may omit its index.
+        let one = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"one \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"two",
+        );
+        let out = window(one, "text/event-stream", 0).expect("parse");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"one two");
+        assert_eq!(out.streams[0].pending_start, None);
+    }
+
+    #[test]
+    fn cut_off_usage_does_not_rule_out_thinking() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"later text\"}]}}],",
+            "\"usageMetadata\":{\"promptTokenCount\":2,",
+        );
+        let out = window(body, "text/event-stream", 1).expect("parse");
+        assert!(out.streams[0].signed);
+    }
+
+    /// One SSE event carrying a `functionCall` with these members.
+    fn call_event(members: &str) -> String {
+        format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{{members}}}}}]}}}}]}}\n\n"
+        )
+    }
+
+    #[test]
+    fn successive_streamed_calls_keep_their_arguments_apart() {
+        const CARD: &str = "4111111111111111";
+        let open = call_event("\"name\":\"a\",\"willContinue\":true");
+        let arg = call_event(&format!(
+            "\"partialArgs\":[{{\"jsonPath\":\"$.card\",\"stringValue\":\"{CARD}\"}}],\"willContinue\":true"
+        ));
+        let end = call_event("");
+        // The second call is told apart by the end of the first, or by its own name alone.
+        for between in [end.as_str(), ""] {
+            let body = format!("{open}{arg}{between}{open}{arg}{end}");
+            let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+            let t = texts(&out);
+            assert_eq!(t.len(), 2, "{t:?}");
+            for row in &t {
+                assert_eq!(row.0, SpanKind::ToolCall);
+                assert_eq!(row.4, CARD);
+                assert!(!row.3);
+            }
+        }
+
+        // A `finishReason` ends the call too.
+        let finish = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+        let body = format!("{arg}{finish}{arg}");
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert_eq!(out.streams.len(), 2);
+
+        // A cut-off part may still say that its call continues.
+        let cut = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"partialArgs\":[{\"jsonPath\":\"$.card\",\"stringValue\":\"22";
+        let body = format!("{open}{arg}{cut}");
+        let out = window(&body, "text/event-stream", 0).expect("parse");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, format!("{CARD}22").as_bytes());
+        assert!(out.streams[0].open);
+    }
+
+    #[test]
+    fn cut_off_foreign_element_after_a_false_resync_fails() {
+        // The resync landed on the `},{` of a part list, and the part runs past the window.
+        let prefix = ",{\"text\":\"ca";
+        let body = format!("{prefix}rd 4111 1111 1111 1111 and more");
+        assert!(window(&body, "application/json", prefix.len()).is_err());
+
+        // A later separator in the prefix is tried first.
+        let prefix = ",{\"x\":[{\"a\":1},{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"";
+        let body = format!("{prefix}card 4111 1111 1111 1111 and");
+        let out = window(&body, "application/json", prefix.len()).expect("parse");
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"card 4111 1111 1111 1111 and");
+
+        // A real element cut off after its metadata still parses.
+        for body in [
+            ",{\"responseId\":\"r\",",
+            ",{\"modelVersion\":\"m\",\"createTime\":\"t\",",
+        ] {
+            let out = window(body, "application/json", 5).expect("parse");
+            assert!(out.truncated);
+            assert!(out.streams.is_empty());
+        }
+    }
 }

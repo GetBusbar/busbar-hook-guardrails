@@ -633,4 +633,39 @@ mod tests {
         })
         .is_err());
     }
+
+    #[test]
+    fn country_code_in_parentheses() {
+        assert_eq!(
+            run(&[], "call (+44) 20 7946 0958 now"),
+            one("e164", "+44) 20 7946 0958")
+        );
+        assert_eq!(
+            run(&[], "call (+1) (415) 555-2671 now"),
+            one("e164", "+1) (415) 555-2671")
+        );
+        // Only one bracket around the country code is closed.
+        assert!(run(&[], "call (+44)) 20 7946 0958 now").is_empty());
+        assert!(run(&[], "f(+44) 20 7946 0958").is_empty());
+    }
+
+    #[test]
+    fn short_digit_group_after_a_number_does_not_hide_it() {
+        assert_eq!(
+            run(&[], "+44 20 7946 0958 24 hours"),
+            one("e164", "+44 20 7946 0958")
+        );
+        assert_eq!(run(&[], "+14155552671 2"), one("e164", "+14155552671"));
+        assert_eq!(
+            run(&["US"], "call 415-555-2671 24/7"),
+            one("national", "415-555-2671")
+        );
+        let mut both = one("national", "415-555-2671");
+        both.extend(one("national", "415-555-2672"));
+        assert_eq!(run(&["US"], "415-555-2671 415-555-2672"), both);
+        // The same separator before the next group: the groups may be one longer number.
+        assert!(run(&["US"], "card 3782 822463 10005").is_empty());
+        assert!(run(&["US"], "card 3782-822463-10005").is_empty());
+        assert!(run(&["US"], "id 1234 4155552671").is_empty());
+    }
 }

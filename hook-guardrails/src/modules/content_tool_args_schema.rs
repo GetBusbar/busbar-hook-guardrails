@@ -2098,4 +2098,265 @@ mod tests {
         });
         assert!(run(&*block, Direction::Send, &llm_req).is_empty());
     }
+
+    /// `get_weather` with an optional string `city`: arguments judged as `{}` pass, a wrong type does not.
+    fn optional_city() -> Box<dyn ModuleInstance> {
+        inst(json!({"tools": {"get_weather": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "additionalProperties": false
+        }}}))
+        .unwrap()
+    }
+
+    /// The findings for an SSE output body holding `events`, each written as one `data:` line.
+    fn run_sse(m: &dyn ModuleInstance, events: &[Value]) -> Vec<String> {
+        let mut body = String::new();
+        for e in events {
+            body.push_str(&format!("data: {e}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        run_typed(m, Direction::Output, "text/event-stream", body.as_bytes())
+    }
+
+    /// One chat chunk whose only choice carries `delta` and `finish`.
+    fn chat_chunk(delta: Value, finish: Value) -> Value {
+        json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    }
+
+    #[test]
+    fn repeated_name_in_indexed_deltas_is_not_concatenated() {
+        let call = |name: &str, args: &str| {
+            json!({"tool_calls": [{"index": 0, "function": {"name": name, "arguments": args}}]})
+        };
+        let events = |last: &str| {
+            [
+                chat_chunk(call("get_weather", "{\"city\":"), Value::Null),
+                chat_chunk(call("get_weather", last), json!("tool_calls")),
+            ]
+        };
+        let allow = inst(params("allow")).unwrap();
+        let block = inst(params("block")).unwrap();
+        assert_eq!(run_sse(&*allow, &events("5}")), ["args-invalid"]);
+        assert!(run_sse(&*block, &events("\"x\"}")).is_empty());
+        // A name split over deltas is still joined.
+        let split = [
+            chat_chunk(call("get_", "{\"city\":"), Value::Null),
+            chat_chunk(call("weather", "5}"), json!("tool_calls")),
+        ];
+        assert_eq!(run_sse(&*block, &split), ["args-invalid"]);
+    }
+
+    #[test]
+    fn repeated_name_in_legacy_and_cohere_deltas_is_not_concatenated() {
+        let allow = inst(params("allow")).unwrap();
+        let legacy =
+            |args: &str| json!({"function_call": {"name": "get_weather", "arguments": args}});
+        let events = [
+            chat_chunk(legacy("{\"city\":"), Value::Null),
+            chat_chunk(legacy("5}"), json!("function_call")),
+        ];
+        assert_eq!(run_sse(&*allow, &events), ["args-invalid"]);
+        let cohere = |ty: &str, args: &str| {
+            json!({"type": ty, "index": 0, "delta": {"message": {"tool_calls":
+                {"function": {"name": "get_weather", "arguments": args}}}}})
+        };
+        let events = [
+            cohere("tool-call-start", "{\"city\":"),
+            cohere("tool-call-delta", "5}"),
+            json!({"type": "tool-call-end", "index": 0}),
+        ];
+        assert_eq!(run_sse(&*allow, &events), ["args-invalid"]);
+    }
+
+    #[test]
+    fn non_string_streamed_arguments_are_validated() {
+        let m = optional_city();
+        for (args, bad) in [
+            (json!({"city": 5}), true),
+            (json!([1]), true),
+            (json!({"city": "x"}), false),
+            (json!({}), false),
+            (Value::Null, false),
+        ] {
+            let want: &[&str] = if bad { &["args-invalid"] } else { &[] };
+            let chat = [chat_chunk(
+                json!({"tool_calls": [{"index": 0,
+                    "function": {"name": "get_weather", "arguments": args}}]}),
+                json!("tool_calls"),
+            )];
+            assert_eq!(run_sse(&*m, &chat), want, "chat {args}");
+            let custom = [chat_chunk(
+                json!({"tool_calls": [{"index": 0,
+                    "custom": {"name": "get_weather", "input": args}}]}),
+                json!("tool_calls"),
+            )];
+            assert_eq!(run_sse(&*m, &custom), want, "custom {args}");
+            let legacy = [chat_chunk(
+                json!({"function_call": {"name": "get_weather", "arguments": args}}),
+                json!("function_call"),
+            )];
+            assert_eq!(run_sse(&*m, &legacy), want, "legacy {args}");
+            let cohere = [
+                json!({"type": "tool-call-start", "index": 0, "delta": {"message": {"tool_calls":
+                    {"function": {"name": "get_weather", "arguments": ""}}}}}),
+                json!({"type": "tool-call-delta", "index": 0, "delta": {"message": {"tool_calls":
+                    {"function": {"arguments": args}}}}}),
+                json!({"type": "tool-call-end", "index": 0}),
+            ];
+            assert_eq!(run_sse(&*m, &cohere), want, "cohere {args}");
+            let mut bedrock = frame(
+                "contentBlockStart",
+                r#"{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"t","name":"get_weather"}}}"#,
+            );
+            let delta = json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": args}}});
+            bedrock.extend(frame("contentBlockDelta", &delta.to_string()));
+            bedrock.extend(frame("contentBlockStop", r#"{"contentBlockIndex":0}"#));
+            assert_eq!(run_event_stream(&*m, &bedrock), want, "bedrock {args}");
+        }
+    }
+
+    #[test]
+    fn non_string_responses_and_anthropic_arguments_are_validated() {
+        let m = optional_city();
+        let added = |args: Value| {
+            json!({"type": "response.output_item.added", "output_index": 0,
+                "item": {"type": "function_call", "name": "get_weather", "arguments": args}})
+        };
+        let delta = |d: Value| {
+            json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": d})
+        };
+        let bad = || json!({"city": 5});
+        let done = || json!({"type": "response.function_call_arguments.done", "output_index": 0});
+        assert_eq!(run_sse(&*m, &[added(bad()), done()]), ["args-invalid"]);
+        assert_eq!(
+            run_sse(&*m, &[added(json!("")), delta(bad()), done()]),
+            ["args-invalid"]
+        );
+        let done_bad = json!({"type": "response.function_call_arguments.done", "output_index": 0,
+            "arguments": bad()});
+        assert_eq!(
+            run_sse(&*m, &[added(json!("")), done_bad]),
+            ["args-invalid"]
+        );
+        // An empty object in the start event is a placeholder for the deltas that follow.
+        let placeholder = [
+            added(json!({})),
+            delta(json!("{\"city\":\"x\"}")),
+            done(),
+        ];
+        assert!(run_sse(&*m, &placeholder).is_empty());
+        let anthropic = [
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "t", "name": "get_weather", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": bad()}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ];
+        assert_eq!(run_sse(&*m, &anthropic), ["args-invalid"]);
+    }
+
+    #[test]
+    fn unparseable_streamed_arguments_without_a_known_finish_are_reported() {
+        let m = inst(params("allow")).unwrap();
+        let call = |args: &str| {
+            json!({"tool_calls": [{"index": 0,
+                "function": {"name": "get_weather", "arguments": args}}]})
+        };
+        let nan = [chat_chunk(
+            call("{\"city\":\"x\",\"extra\":NaN}"),
+            Value::Null,
+        )];
+        assert_eq!(run_sse(&*m, &nan), ["args-invalid"]);
+        for finish in ["length", "content_filter"] {
+            let cut = [chat_chunk(call("{\"ci"), json!(finish))];
+            assert_eq!(run_sse(&*m, &cut), ["args-invalid"], "{finish}");
+        }
+        // Cut off with no finish reason: a fragment, not the call's arguments.
+        for args in [
+            "{\"ci",
+            "{\"city\":\"\\ud83d",
+            "{\"city\":t",
+            "{\"city\":-",
+        ] {
+            let cut = [chat_chunk(call(args), Value::Null)];
+            assert!(run_sse(&*m, &cut).is_empty(), "{args}");
+        }
+    }
+
+    #[test]
+    fn argument_strings_are_parsed_within_the_node_budget() {
+        let m = inst(params("allow")).unwrap();
+        let mut args = String::from("[0");
+        args.push_str(&",0".repeat(MAX_JSON_NODES));
+        args.push(']');
+        let body = json!({"choices": [{"message": {"tool_calls": [{"type": "function",
+            "function": {"name": "get_weather", "arguments": args}}]}}]})
+        .to_string();
+        let parsed = Parsed::default();
+        let cx = CallCx {
+            bytes: body.as_bytes(),
+            prefix_len: 0,
+            direction: Direction::Output,
+            path: "/v1/chat/completions",
+            content_type: "application/json",
+            parsed: &parsed,
+            is_final: true,
+            framing: Framing::Document,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            m.check_call_with_sha256_checked(&cx, None, &mut out),
+            ModuleOutcome::BudgetExhausted
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn chat_tool_call_without_an_arguments_key_is_judged() {
+        let body = |name: &str| {
+            json!({"choices": [{"message": {"tool_calls": [
+                {"type": "function", "function": {"name": name}}]}}]})
+        };
+        let block = inst(params("block")).unwrap();
+        assert_eq!(
+            run(&*block, Direction::Output, &body("rm_rf")),
+            ["unknown-tool"]
+        );
+        assert_eq!(
+            run(&*block, Direction::Output, &body("get_weather")),
+            ["args-invalid"]
+        );
+    }
+
+    #[test]
+    fn a_call_member_does_not_hide_its_sibling_calls() {
+        let block = inst(params("block")).unwrap();
+        let ok = json!({"name": "get_weather", "arguments": "{\"city\":\"x\"}"});
+        let unknown = json!([{"function": {"name": "rm_rf", "arguments": "{}"}}]);
+        let body = json!({"choices": [{"message": {"function_call": ok, "tool_calls": unknown}}]});
+        assert_eq!(run(&*block, Direction::Output, &body), ["unknown-tool"]);
+        let body = json!({"parts": [{
+            "functionCall": {"name": "get_weather", "args": {"city": "x"}},
+            "function_call": {"name": "rm_rf", "args": {}}}]});
+        assert_eq!(run(&*block, Direction::Output, &body), ["unknown-tool"]);
+        let body = json!({"content": [{
+            "toolUse": {"name": "get_weather", "input": {"city": "x"}},
+            "tool_calls": unknown}]});
+        assert_eq!(run(&*block, Direction::Output, &body), ["unknown-tool"]);
+        // A lone invalid call is reported once.
+        for key in ["function_call", "functionCall"] {
+            let mut msg = serde_json::Map::new();
+            msg.insert(
+                key.to_owned(),
+                json!({"name": "get_weather", "arguments": {"city": 5}}),
+            );
+            let body = json!({"message": msg});
+            assert_eq!(
+                run(&*block, Direction::Output, &body),
+                ["args-invalid"],
+                "{key}"
+            );
+        }
+    }
 }

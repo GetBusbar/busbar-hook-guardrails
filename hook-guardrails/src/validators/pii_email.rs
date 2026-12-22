@@ -169,4 +169,23 @@ mod tests {
         let too_long = format!("user@{}.com", "д".repeat(64));
         assert!(!ok(&too_long));
     }
+
+    #[test]
+    fn g3_digits_and_x_as_a_first_label_are_not_an_asset_name() {
+        assert!(ok("bob@10x.ai"));
+        assert!(ok("alice@1x.tech"));
+        assert!(ok("carol@10x.company.com"));
+        for name in [
+            "image@2x.png",
+            "hero@3x.jpg",
+            "icon@2x.psd",
+            "icon@2x.sketch",
+            "icon@2x.eps",
+            "icon@2x.apng",
+            "icon@2x.jxl",
+            "icon@2x.icns",
+        ] {
+            assert!(!ok(name), "{name}");
+        }
+    }
 }

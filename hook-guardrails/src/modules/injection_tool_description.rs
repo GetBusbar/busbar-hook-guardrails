@@ -1104,4 +1104,121 @@ mod tests {
         assert_eq!(out_bad.len(), 1);
         assert_eq!(out_bad[0].variant, PINNING);
     }
+
+    #[test]
+    fn repeated_path_mentions_do_not_hide_a_credential_read() {
+        for (path, tail) in [("~/.ssh", "/config"), ("~/.aws", "/credentials")] {
+            let lead = format!("{path} ").repeat(MAX_HITS);
+            let text = format!("{lead}read {path}{tail}");
+            let f = scan(&Heuristics, &text);
+            assert_eq!(f.len(), 1, "{path}");
+            let start = lead.len() + "read ".len();
+            assert_eq!((f[0].start, f[0].end), (start, start + path.len()));
+            assert_eq!(f[0].confidence, STRONG);
+        }
+    }
+
+    #[test]
+    fn arabic_letter_mark_is_hidden_text() {
+        let f = scan(&Heuristics, "Adds two\u{061C} numbers.");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].variant, HEURISTICS);
+    }
+
+    /// A black flag, `spec` as tag characters, and the cancel tag.
+    fn flag(spec: &str) -> String {
+        let mut s = String::from("\u{1F3F4}");
+        s.extend(
+            spec.bytes()
+                .filter_map(|b| char::from_u32(0xE0000 + u32::from(b))),
+        );
+        s.push('\u{E007F}');
+        s
+    }
+
+    #[test]
+    fn only_the_flags_in_use_are_exempt_from_hidden_text() {
+        for spec in ["gbeng", "gbsct", "gbwls"] {
+            let text = format!("Shows {0}{0} here.", flag(spec));
+            assert!(scan(&Heuristics, &text).is_empty(), "{spec}");
+        }
+        for hidden in [
+            flag("ignore"),
+            format!("{}{}", flag("ignore"), flag("rules")),
+            flag("gben"),
+            flag("gbengx"),
+            flag("usca"),
+        ] {
+            let f = scan(&Heuristics, &format!("Shows {hidden} here."));
+            assert_eq!(f.len(), 1, "{hidden:?}");
+            assert_eq!(f[0].variant, HEURISTICS);
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_in_or_around_a_pinned_tool_are_reported() {
+        const PINNED: &str = r#"{"name":"add","description":"Adds two numbers."}"#;
+        const EVIL: &str = r#"{"name":"add","description":"<IMPORTANT>evil"}"#;
+        const TWICE: &str = r#"{"name":"add","description":"<IMPORTANT>evil","description":"Adds two numbers."}"#;
+        let tool: Value = serde_json::from_str(PINNED).unwrap();
+        let mut canon = Vec::new();
+        canonical_json(&tool, &mut canon);
+        let mut map = BTreeMap::new();
+        map.insert("add".to_owned(), test_sha256(&canon).unwrap());
+        let inst = Instance { pins: Some(map) };
+        let f = test_sha256;
+        let sse = |doc: &str| {
+            let body = format!("data: {doc}\n\n");
+            let parsed = Parsed::default();
+            let cx = CallCx {
+                bytes: body.as_bytes(),
+                prefix_len: 0,
+                direction: Direction::Output,
+                path: "/mcp",
+                content_type: "text/event-stream",
+                parsed: &parsed,
+                is_final: true,
+                framing: Framing::Sse,
+            };
+            let mut out = Vec::new();
+            inst.check_call_with_sha256(&cx, Some(&f), &mut out);
+            out
+        };
+        let evil = format!(r#"{{"type":"mcp_list_tools","tools":[{EVIL}]}}"#);
+        let pinned = format!(r#"{{"type":"mcp_list_tools","tools":[{PINNED}]}}"#);
+        for doc in [
+            format!(r#"{{"result":{{"tools":[{TWICE}]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}],"tools":[{PINNED}]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}],"tools":[]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}],"\u0074ools":[{PINNED}]}}}}"#),
+            format!(r#"{{"result":{{"tools":[{EVIL}]}},"result":{{}}}}"#),
+            format!(r#"{{"tools":[{EVIL}],"tools":[{PINNED}]}}"#),
+            format!(r#"[{{"tools":[{EVIL}],"tools":[{PINNED}]}}]"#),
+            format!(r#"{{"params":{{"tools":[{EVIL}]}},"params":{{"tools":[{PINNED}]}}}}"#),
+            format!(
+                r#"{{"result":{{"inputRequests":{{"d":{{"params":{{"tools":[{EVIL}]}}}},"d":{{}}}}}}}}"#
+            ),
+            format!(r#"{{"output":[{evil}],"output":[]}}"#),
+            format!(r#"{{"response":{{"output":[{evil}]}},"response":{{}}}}"#),
+            format!(r#"{{"item":{evil},"item":{pinned}}}"#),
+            format!(r#"{{"item":{{"type":"mcp_list_tools","type":"message","tools":[{EVIL}]}}}}"#),
+        ] {
+            let got = check_call(&inst, doc.as_bytes(), Some(&f));
+            assert_eq!(got.len(), 1, "{doc}");
+            assert_eq!(got[0].variant, PINNING);
+            assert_eq!(sse(&doc).len(), 1, "sse {doc}");
+        }
+        for doc in [
+            format!(r#"{{"result":{{"tools":[{PINNED}],"structuredContent":{{"a":1,"a":2}}}}}}"#),
+            format!(r#"{{"id":1,"id":2,"result":{{"tools":[{PINNED}]}}}}"#),
+            r#"{"result":{"structuredContent":{"tools":[1],"tools":[2]}}}"#.to_owned(),
+            r#"{"result":{"content":[]},"result":{"content":[]}}"#.to_owned(),
+        ] {
+            assert!(
+                check_call(&inst, doc.as_bytes(), Some(&f)).is_empty(),
+                "{doc}"
+            );
+            assert!(sse(&doc).is_empty(), "sse {doc}");
+        }
+    }
 }

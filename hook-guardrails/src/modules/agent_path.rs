@@ -713,4 +713,112 @@ mod tests {
         let tok = r"C:\Windows\System32\config\SAM";
         assert!(scan(&format!("type {tok}"), true).contains(&pair("sensitive", tok)));
     }
+
+    #[test]
+    fn g3_another_users_home_is_rooted() {
+        let m = module(Some(&["/workspace"]));
+        assert_eq!(
+            found(&m, "cat ~root/notes.txt"),
+            vec![pair("outside-root", "~root/notes.txt")]
+        );
+        assert_eq!(
+            found(&module(None), "cat ~root/../x"),
+            vec![pair("traversal", "~root/../x")]
+        );
+        // `~` as a root is the agent's own home, and `~name` a root of its own.
+        assert_eq!(
+            found(&module(Some(&["~"])), "cat ~root/a"),
+            vec![pair("outside-root", "~root/a")]
+        );
+        assert!(found(&m, "about ~approx 5").is_empty());
+        assert!(found(&module(None), "cat ~root/a/../b").is_empty());
+    }
+
+    #[test]
+    fn g3_another_users_home_can_be_a_root() {
+        let scope =
+            crate::settings::Scope::resolve(&crate::settings::ScopeSettings::default(), None);
+        let params = serde_json::json!({"roots": ["~deploy/app"]});
+        let m = open(&OpenCx {
+            guardrail: "agent.path",
+            params: &params,
+            scope: &scope,
+        })
+        .expect("open");
+        let count = |text: &str| {
+            let cx = ScanCx {
+                kind: crate::types::SpanKind::ToolArgs,
+                direction: crate::types::Direction::Send,
+                path: "/",
+                history: false,
+                meta: false,
+                decoded: text.as_bytes(),
+                continued: false,
+            };
+            let mut out = Vec::new();
+            m.scan(text.as_bytes(), &cx, &mut out);
+            out.len()
+        };
+        assert_eq!(count("cat ~deploy/app/log"), 0);
+        assert_eq!(count("cat ~deploy/other"), 1);
+        assert_eq!(count("cat ~/app/log"), 1);
+        assert_eq!(count("cat /app/log"), 1);
+    }
+
+    #[test]
+    fn g3_text_that_only_starts_like_json_is_read_plain_too() {
+        let m = module(None);
+        let tok = r"C:\Windows\System32\config\SAM";
+        assert!(
+            found(&m, &format!("[IO.File]::ReadAllText('{tok}')")).contains(&pair("sensitive", tok))
+        );
+        let tok = r"..\..\Users\bob\file.txt";
+        assert!(found(&m, &format!("{{ type {tok} }}")).contains(&pair("traversal", tok)));
+        // JSON, JSON Lines and JSON cut by the window keep the JSON reading alone.
+        let m = module(Some(&["/workspace"]));
+        let line = r#"{"cmd":"a;\n/workspace/run.sh"}"#;
+        assert!(found(&m, line).is_empty());
+        assert!(found(&m, &format!("{line}\n{line}")).is_empty());
+        assert!(found(&m, r#"{"cmd":"a;\n/workspace/run.sh"#).is_empty());
+    }
+
+    #[test]
+    fn g3_local_file_urls_are_checked_against_the_roots() {
+        let m = module(Some(&["/workspace"]));
+        assert_eq!(
+            found(&m, "curl file://localhost/home/other/secret"),
+            vec![pair("outside-root", "//localhost/home/other/secret")]
+        );
+        assert_eq!(
+            found(&m, "curl FILE://127.0.0.1/home/other/secret"),
+            vec![pair("outside-root", "//127.0.0.1/home/other/secret")]
+        );
+        assert_eq!(
+            found(&m, r#"{"c":"see\nfile://localhost/home/other/secret"}"#),
+            vec![pair("outside-root", "//localhost/home/other/secret")]
+        );
+        assert!(found(&m, "curl file://localhost/workspace/a").is_empty());
+        assert!(found(&m, "GET https://example.com/a/b").is_empty());
+        assert!(found(&m, "GET http://localhost/a/b").is_empty());
+        assert!(found(&m, "open file://server/share/a").is_empty());
+    }
+
+    #[test]
+    fn g3_the_root_drive_and_home_themselves_are_outside() {
+        let m = module(Some(&["/workspace"]));
+        for (text, tok) in [
+            ("grep -r token /", "/"),
+            ("tar c /workspace/..", "/workspace/.."),
+            ("rm -rf /workspace/..", "/workspace/.."),
+            (r"ls C:\", r"C:\"),
+            ("cp -r ~ /workspace/x", "~"),
+        ] {
+            assert_eq!(found(&m, text), vec![pair("outside-root", tok)], "{text}");
+        }
+        assert!(found(&module(Some(&["/"])), "ls /").is_empty());
+        assert!(found(&module(Some(&["~"])), "ls ~").is_empty());
+        assert!(found(&m, "// comment").is_empty());
+        // A lone backslash is a shell escape or a line continuation.
+        assert!(found(&m, "find . -exec ls {} \\; \\\n -print").is_empty());
+    }
 }

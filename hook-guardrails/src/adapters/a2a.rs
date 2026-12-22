@@ -1075,4 +1075,111 @@ mod tests {
             "batch emission must visit each part once, got {visits}"
         );
     }
+
+    /// Parse a non-final window whose first `prefix_len` bytes are released.
+    fn parse_window(buf: &str, prefix_len: usize) -> Parsed {
+        let cx = Cx {
+            prefix_len,
+            is_final: false,
+            ..super::super::test_cx(Direction::Output, "/a2a", "text/event-stream")
+        };
+        let mut out = Parsed::default();
+        ADAPTER.parse(buf.as_bytes(), &cx, &mut out).expect("parse");
+        out
+    }
+
+    const FIRST_CHUNK: &str = "data: {\"result\":{\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"text\":\"4111 1111\"}]}}}\n\n";
+    const CUT_CHUNK: &str =
+        "data: {\"result\":{\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"text\":\" 1111 11";
+
+    #[test]
+    fn cut_artifact_event_keeps_the_earlier_stream_open() {
+        // `append` may still follow: the cut event's text joins the artifact it may belong to.
+        let out = parse_window(&format!("{FIRST_CHUNK}{CUT_CHUNK}"), 0);
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"4111 1111 1111 11");
+        assert!(out.streams[0].open);
+        assert_eq!(out.streams[0].pending_start, Some(9));
+
+        // Cut off before any part.
+        let out = parse_window(
+            &format!("{FIRST_CHUNK}data: {{\"result\":{{\"artifact\":{{\"artifactId\":\"a1\","),
+            0,
+        );
+        assert_eq!(out.streams.len(), 1);
+        assert!(out.streams[0].open);
+
+        // A complete batch element without `append` still replaces the artifact, whatever is cut off after it.
+        let out = parse_window(
+            &format!("{FIRST_CHUNK}data: [{{\"result\":{{\"artifact\":{{\"artifactId\":\"a1\",\"parts\":[{{\"text\":\"new\"}}]}}}}}},{{\"result\":"),
+            0,
+        );
+        assert_eq!(out.streams.len(), 2);
+        assert!(!out.streams[0].open);
+        assert!(out.streams[1].open);
+    }
+
+    #[test]
+    fn replayed_artifact_event_marks_where_its_text_was_undecided() {
+        // The window before deferred every finding from the undecided text on: this one settles and counts them.
+        let head = format!("{FIRST_CHUNK}{CUT_CHUNK}");
+        let out = parse_window(
+            &format!("{head}11\"}}]}},\"append\":true}}}}\n\n"),
+            head.len(),
+        );
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].text, b"4111 1111 1111 1111");
+        assert_eq!(out.streams[0].pending_start, None);
+        assert_eq!(out.streams[0].replay_join, Some(9));
+
+        // It ends without `append`: a new artifact, whose text was undecided from its start.
+        let out = parse_window(&format!("{head}11\"}}]}}}}}}\n\n"), head.len());
+        assert_eq!(out.streams.len(), 2);
+        assert!(!out.streams[0].open);
+        assert_eq!(out.streams[1].text, b" 1111 1111");
+        assert_eq!(out.streams[1].replay_join, Some(0));
+
+        // Nothing to join in the window before: nothing was deferred.
+        let out = parse_window(&format!("{CUT_CHUNK}11\"}}]}}}}}}\n\n"), CUT_CHUNK.len());
+        assert_eq!(out.streams.len(), 1);
+        assert_eq!(out.streams[0].replay_join, None);
+    }
+
+    #[test]
+    fn part_payloads_are_read_whatever_the_discriminator_says() {
+        let parts = concat!(
+            "{\"kind\":\"data\",\"text\":\"card 4111 1111 1111 1111\"},",
+            "{\"kind\":\"x\",\"text\":\"leak\"},",
+            "{\"kind\":\"text\",\"data\":{\"k\":\"leak2\"}},",
+            "{\"kind\":\"text\",\"raw\":\"AAAA\",\"mediaType\":\"image/png\"}",
+        );
+        for (direction, kind, body) in [
+            (
+                Direction::Send,
+                SpanKind::User,
+                format!("{{\"params\":{{\"message\":{{\"role\":\"user\",\"parts\":[{parts}]}}}}}}"),
+            ),
+            (
+                Direction::Output,
+                SpanKind::AgentMessage,
+                format!("{{\"result\":{{\"role\":\"agent\",\"parts\":[{parts}]}}}}"),
+            ),
+        ] {
+            let out = parse(body.as_bytes(), direction, "application/json");
+            let got: Vec<(SpanKind, &[u8])> = out
+                .streams
+                .iter()
+                .map(|s| (s.kind, s.text.as_slice()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (kind, b"card 4111 1111 1111 1111".as_slice()),
+                    (kind, b"leak".as_slice()),
+                    (kind, b"leak2".as_slice()),
+                ]
+            );
+            assert_eq!(out.opaque_parts, 1);
+        }
+    }
 }

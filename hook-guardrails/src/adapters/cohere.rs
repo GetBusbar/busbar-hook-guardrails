@@ -953,4 +953,61 @@ mod tests {
         assert_eq!(out.streams[0].text, b"{\"a\":");
         assert_eq!(out.streams[1].text, b"1}");
     }
+
+    #[test]
+    fn assistant_prefill_keeps_the_live_user_turn_new() {
+        let body = br#"{"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"a"},{"role":"user","content":"PAYLOAD"},{"role":"assistant","content":"Sure,"}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(t.contains(&(SpanKind::User, false, "old".to_string())));
+        assert!(t.contains(&(SpanKind::Assistant, false, "a".to_string())));
+        assert!(t.contains(&(SpanKind::User, true, "PAYLOAD".to_string())));
+        assert!(t.contains(&(SpanKind::Assistant, true, "Sure,".to_string())));
+
+        // Chat v1 history normally ends with the model's answer: the live turn is `message`.
+        let body = br#"{"message":"live","chat_history":[{"role":"USER","message":"old"},{"role":"CHATBOT","message":"a"}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(t.contains(&(SpanKind::User, false, "old".to_string())));
+        assert!(t.contains(&(SpanKind::User, true, "live".to_string())));
+    }
+
+    #[test]
+    fn duplicate_chat_history_uses_the_last_roles() {
+        let body = br#"{"message":"x","chat_history":[{"role":"USER","message":"a"},{"role":"CHATBOT","message":"b"}],"chat_history":[{"role":"USER","message":"attack"},{"message":"no role"}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(t.contains(&(SpanKind::User, true, "attack".to_string())));
+        assert!(t.contains(&(SpanKind::User, true, "no role".to_string())));
+    }
+
+    #[test]
+    fn v1_tool_result_call_parameters_are_tool_calls() {
+        let body = br#"{"message":"","tool_results":[{"call":{"name":"f","parameters":{"q":"injected one"}},"outputs":[{}]}],"chat_history":[{"role":"TOOL","tool_results":[{"call":{"name":"f","parameters":{"q":"injected two"}},"outputs":[]}]}]}"#;
+        let t = texts(&parse(body, Direction::Send, "application/json"));
+        assert!(t.contains(&(SpanKind::ToolCall, true, "injected one".to_string())));
+        assert!(t.contains(&(SpanKind::ToolCall, true, "injected two".to_string())));
+        assert_eq!(t.len(), 2, "{t:?}");
+    }
+
+    #[test]
+    fn streamed_logprobs_object_is_detected() {
+        let event = |logprobs: &str| {
+            format!(
+                "data: {{\"type\":\"content-delta\",\"index\":0,\"delta\":{{\"message\":{{\"content\":{{\"text\":\"hi\"}}}}}},\"logprobs\":{logprobs}}}\n\n"
+            )
+        };
+        let body = event("{\"text\":\"hi\",\"token_ids\":[1],\"logprobs\":[-0.1]}");
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(out.has_logprobs);
+        let d = super::super::anthropic::test_gate(
+            r#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+            "cohere",
+            Direction::Output,
+            "text/event-stream",
+            body.as_bytes(),
+        );
+        assert_eq!(d, crate::Decision::Reject(crate::RejectReason::Logprobs));
+
+        let body = event("null");
+        let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
+        assert!(!out.has_logprobs);
+    }
 }
