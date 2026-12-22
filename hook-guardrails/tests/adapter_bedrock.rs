@@ -241,6 +241,54 @@ fn converse_stream_resyncs_mid_message() {
     assert!(!s.open);
 }
 
+/// One byte into a 300-byte message, the shifted prelude reads as a 76800-byte message with a 22 KB header block
+/// that lies beyond the buffer. Nothing in it can be checked, so it is no boundary: taking it as one would pass
+/// the whole window unscreened.
+#[test]
+fn misaligned_prelude_with_unavailable_headers_is_not_a_boundary() {
+    let prior = delta(&"x".repeat(300 - delta("").len()));
+    assert_eq!(prior.len(), 300);
+    let tail = &prior[1..];
+    let card = "card 4111 1111 1111 1111";
+    let window = [
+        delta(card),
+        frame("contentBlockStop", r#"{"contentBlockIndex":0}"#),
+    ]
+    .concat();
+
+    let g = common::open(common::ENFORCE_CARD);
+    let v = g.screen(
+        &Input {
+            path: CONVERSE_STREAM,
+            prior_tail: tail,
+            is_final: false,
+            ..common::input(
+                &window,
+                Direction::Output,
+                Role::Gate,
+                "bedrock_converse",
+                ES,
+            )
+        },
+        &mut Scratch::default(),
+    );
+    match &v.decision {
+        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.payment-card"),
+        other => panic!("expected block, got {other:?}"),
+    }
+    assert!(common::has_metric(&v, Metric::Blocked));
+
+    let buf = [tail, window.as_slice()].concat();
+    let c = Cx {
+        prefix_len: tail.len(),
+        continued: true,
+        ..stream_cx(CONVERSE_STREAM, false)
+    };
+    let out = parse(&buf, &c);
+    let s = find(&out, card);
+    assert_eq!((s.kind, s.open), (SpanKind::Assistant, false));
+}
+
 #[test]
 fn invoke_anthropic_body_uses_anthropic_rules() {
     let body = br#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":10,
@@ -589,6 +637,21 @@ fn r6_short_continued_tail_after_boundaryless_context_fails() {
         prefix_len: 20,
         continued: true,
         is_final: true,
+    };
+    let (r, _) = try_parse(&buf, &c);
+    assert!(matches!(r, Err(ParseError::Malformed(_))), "{r:?}");
+}
+
+/// The same with 11 new bytes, one short of a prelude: resyncing reaches the window's first byte before the bytes
+/// run out, and still found no boundary in the released context.
+#[test]
+fn continued_tail_one_byte_short_of_a_prelude_fails() {
+    let mut buf = vec![b'x'; 20];
+    buf.extend_from_slice(&[b'y'; 11]);
+    let c = Cx {
+        prefix_len: 20,
+        continued: true,
+        ..stream_cx(CONVERSE_STREAM, false)
     };
     let (r, _) = try_parse(&buf, &c);
     assert!(matches!(r, Err(ParseError::Malformed(_))), "{r:?}");

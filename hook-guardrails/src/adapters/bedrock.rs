@@ -583,6 +583,8 @@ struct Frame<'b> {
     end: usize,
     /// Payload range, clamped to the buffer.
     payload: (usize, usize),
+    /// The payload's opening `{` is in the buffer, so the whole header block is too and was parsed.
+    opened: bool,
     /// `:event-type` header.
     event_type: Option<&'b [u8]>,
     /// `:message-type` header.
@@ -672,6 +674,7 @@ fn frame_at<'b>(buf: &'b [u8], at: usize, work: &mut usize) -> Option<Frame<'b>>
     Some(Frame {
         end: at + total,
         payload,
+        opened: j < payload.1,
         event_type,
         message_type,
     })
@@ -714,6 +717,10 @@ fn is_event_stream(buf: &[u8], cx: &Cx<'_>) -> bool {
 /// resyncing: skipping a byte at or past it would pass the window's own bytes unscreened (the rest of a message
 /// whose start is lost, or a first message that doesn't parse), so the body fails instead, as a short tail does
 /// for SSE (GUARDRAILS §11a O22). A buffer that starts at the unit's first byte passes `keep = 0`.
+///
+/// A continued window may start anywhere in a message, so its first boundary must show a whole header block and
+/// the payload's opening `{`: a misaligned prelude can declare headers past the end of the buffer, which can't be
+/// checked and would swallow the window. A message cut off before its `{` is only taken once synced.
 fn frames(buf: &[u8], keep: usize) -> Result<(Vec<Frame<'_>>, bool), ParseError> {
     let mut out = Vec::new();
     let mut work = work_bound(buf);
@@ -722,7 +729,7 @@ fn frames(buf: &[u8], keep: usize) -> Result<(Vec<Frame<'_>>, bool), ParseError>
     let mut truncated_tail = false;
     while i < buf.len() {
         let f = if need_sync {
-            synced_at(buf, i, &mut work)
+            synced_at(buf, i, &mut work).filter(|f| keep == 0 || f.opened)
         } else {
             frame_at(buf, i, &mut work)
         };
@@ -739,7 +746,7 @@ fn frames(buf: &[u8], keep: usize) -> Result<(Vec<Frame<'_>>, bool), ParseError>
                     ));
                 }
                 if buf.len() - i < PRELUDE {
-                    if need_sync && i < keep && buf.len() > keep {
+                    if need_sync && keep > 0 && buf.len() > keep {
                         return Err(ParseError::Malformed(
                         "bedrock event stream: no message boundary before the window's own bytes",
                     ));
