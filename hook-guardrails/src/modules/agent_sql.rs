@@ -225,9 +225,10 @@ fn dollar_quote_delim(t: &[u8], start: usize) -> Option<usize> {
 
 /// Tokens from `from`, one batch: up to the first `;` after `MAX_TOKENS` tokens.
 /// `standard`: a backslash is an ordinary byte in `'...'` (standard SQL, PostgreSQL, SQLite, SQL Server, Oracle)
-/// instead of an escape (MySQL), and `--` is always a line comment (MySQL needs whitespace or a control
-/// character after it). Returns the tokens, where the next batch starts, and whether a `\'` was seen in a
-/// `'...'` literal or a `--` that MySQL does not read as a comment (the two readings differ).
+/// instead of an escape (MySQL), `--` is always a line comment (MySQL needs whitespace or a control
+/// character after it), and an executable comment (`/*! */`, `/*M! */`) is an ordinary comment. Returns the
+/// tokens, where the next batch starts, and whether a `\'` was seen in a `'...'` literal, a `--` that MySQL
+/// does not read as a comment, a `#` or an executable comment (the two readings differ).
 fn tokenize(
     t: &[u8],
     from: usize,
@@ -280,16 +281,19 @@ fn tokenize(
             }
         }
         if b == b'/' && t.get(i + 1) == Some(&b'*') {
-            if t.get(i + 2) == Some(&b'!') {
+            // MySQL and MariaDB run the content of an executable comment; every other dialect skips it.
+            if !standard && t.get(i + 2) == Some(&b'!') {
                 // MySQL executable comment: its content is code.
+                ambiguous = true;
                 i += 3;
                 while i < n && t[i].is_ascii_digit() {
                     i += 1;
                 }
                 continue;
             }
-            if t.get(i + 2) == Some(&b'M') && t.get(i + 3) == Some(&b'!') {
+            if !standard && t.get(i + 2) == Some(&b'M') && t.get(i + 3) == Some(&b'!') {
                 // MariaDB executable comment (`/*M!100100 ... */`): its content is code.
+                ambiguous = true;
                 i += 4;
                 while i < n && t[i].is_ascii_digit() {
                     i += 1;
@@ -388,9 +392,9 @@ struct Stmts {
     semi: Option<usize>,
 }
 
-/// Analyse `t` (at `base` in the scan text). Read with backslash escapes in `'...'` first; when a `\'` makes
-/// that reading differ from standard SQL's (a `\'`, or a `--` not followed by whitespace), read it the standard
-/// way too, so neither dialect hides a statement.
+/// Analyse `t` (at `base` in the scan text). Read the MySQL way first; when that reading differs from standard
+/// SQL's (a `\'`, a `--` not followed by whitespace, a `#` or an executable comment), read it the standard way
+/// too, so neither dialect hides a statement.
 fn analyse(t: &[u8], base: usize, depth: u32, hits: &mut Vec<Hit>, budget_exhausted: &mut bool) {
     if analyse_as(t, base, depth, false, hits, budget_exhausted) {
         analyse_as(t, base, depth, true, hits, budget_exhausted);
@@ -1462,6 +1466,28 @@ mod tests {
         assert!(has_variant("SELECT 1 # comment ; DROP TABLE users", V_DDL));
         // Benign PostgreSQL JSONB `#>` operator stays clean.
         assert!(found("SELECT doc #> '{a,b}' FROM items WHERE id = 1").is_empty());
+    }
+
+    #[test]
+    fn a_quote_in_an_executable_comment_does_not_hide_a_live_statement() {
+        // Outside MySQL/MariaDB the whole comment is skipped, so the DROP after it is live. Read as code, the
+        // quote in the comment opens a string that runs to the last quote and swallows the DROP.
+        for opener in ["/*!", "/*!50000", "/*M!", "/*M!100100"] {
+            let sql = format!("SELECT 1 {opener} ' */; DROP TABLE users; -- '");
+            let json = format!(r#"{{"query":"{sql}"}}"#);
+            for text in [sql, json] {
+                let mut out = Vec::new();
+                assert!(!scan_text(text.as_bytes(), false, &mut out), "{text}");
+                let ddl: Vec<&str> = out
+                    .iter()
+                    .filter(|f| f.variant == V_DDL)
+                    .map(|f| &text[f.start..f.end])
+                    .collect();
+                assert_eq!(ddl, ["DROP TABLE"], "{text}");
+            }
+        }
+        // A statement inside an ordinary comment is dead in every dialect.
+        assert!(found("SELECT 1 /* ; DROP TABLE users; */").is_empty());
     }
 
     #[test]
