@@ -1465,6 +1465,28 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_in_an_executable_comment_does_not_hide_a_live_statement() {
+        // Outside MySQL/MariaDB the whole comment is skipped, so the DROP after it is live. Read as code, the
+        // quote in the comment opens a string that runs to the last quote and swallows the DROP.
+        for opener in ["/*!", "/*!50000", "/*M!", "/*M!100100"] {
+            let sql = format!("SELECT 1 {opener} ' */; DROP TABLE users; -- '");
+            let json = format!(r#"{{"query":"{sql}"}}"#);
+            for text in [sql, json] {
+                let mut out = Vec::new();
+                assert!(!scan_text(text.as_bytes(), false, &mut out), "{text}");
+                let ddl: Vec<&str> = out
+                    .iter()
+                    .filter(|f| f.variant == V_DDL)
+                    .map(|f| &text[f.start..f.end])
+                    .collect();
+                assert_eq!(ddl, ["DROP TABLE"], "{text}");
+            }
+        }
+        // A statement inside an ordinary comment is dead in every dialect.
+        assert!(found("SELECT 1 /* ; DROP TABLE users; */").is_empty());
+    }
+
+    #[test]
     fn postgres_dollar_quoted_strings_and_blocks_are_analysed() {
         // Paired single quotes inside dollar-quoted strings must not swallow a stacked DROP.
         let bypass = "SELECT $x$'$x$; DROP TABLE users; SELECT $y$'$y$";
