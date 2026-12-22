@@ -266,7 +266,8 @@ fn tokenize(
         if b == b'-' && t.get(i + 1) == Some(&b'-') {
             // MySQL reads `--` as a comment only before whitespace or a control character (`1--1` is 1 - -1).
             if standard || t.get(i + 2).is_none_or(|&c| c <= b' ') {
-                i = memchr::memchr(b'\n', &t[i..]).map_or(n, |p| i + p + 1);
+                // PostgreSQL ends a line comment at CR as well as LF.
+                i = memchr::memchr2(b'\r', b'\n', &t[i..]).map_or(n, |p| i + p + 1);
                 continue;
             }
             ambiguous = true;

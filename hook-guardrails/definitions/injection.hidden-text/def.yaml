@@ -6,7 +6,7 @@ description: >
   Text a person cannot see but a model reads: Unicode tag characters (ASCII smuggling), runs of zero-width
   characters, bidirectional override and isolate controls (Trojan Source), directional-mark runs and
   variation-selector smuggling. Reads the text before normalisation, which would otherwise drop these
-  characters. Valid emoji tag sequences (a flag such as England or Scotland) are left alone.
+  characters. The emoji tag sequences of the England, Scotland and Wales flags are left alone.
 applies_to:
   directions: [send, output]
   kinds: [system, user, assistant, reasoning, tool_result, tool_call, tool_args, tool_description, agent_message, transcript]
@@ -41,8 +41,9 @@ mask:
   placeholder: '[HIDDEN]'
 guarantee: >
   Deterministic scan of the pre-normalisation text. Tag characters (U+E0000 to U+E007F) and bidi overrides
-  (U+202A to U+202E) are stripped, except a valid emoji tag sequence (a black flag, up to eight lowercase
-  letters or digits as tags, then the cancel tag). Isolates (U+2066 to U+2069), runs of two or more
+  (U+202A to U+202E) are stripped, except a supported emoji flag sequence: a black flag, exactly gbeng
+  (England), gbsct (Scotland) or gbwls (Wales) as tags, then the cancel tag. Any other identifier after a black
+  flag is stripped as tag characters. Isolates (U+2066 to U+2069), runs of two or more
   directional marks, runs of three or more zero-width characters (or of zero-width characters, variation
   selectors and directional marks interleaved) and runs of two or more variation selectors are logged. A
   directional-mark or variation-selector run inside an interleaved run is also reported under its own variant.

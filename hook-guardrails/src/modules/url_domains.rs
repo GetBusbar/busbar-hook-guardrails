@@ -18,7 +18,7 @@
 //! params the module does nothing (the guardrail is log-only until the lists are set). A host on the deny
 //! list is `denied`. When an allow list is set, any other host is `not-allowed`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use url::Url;
 
@@ -570,20 +570,29 @@ impl ModuleInstance for UrlDomains {
     }
 }
 
-/// `end` without trailing punctuation, not below `floor`; a `]` is kept when `keep_bracket`.
-fn trim_url_end(s: &str, floor: usize, mut end: usize, keep_bracket: bool) -> usize {
+/// `end` without trailing punctuation, not below `floor`; a `]` is kept when `keep_bracket`, a `)` when
+/// `keep_paren`.
+fn trim_url_end(
+    s: &str,
+    floor: usize,
+    mut end: usize,
+    keep_bracket: bool,
+    keep_paren: bool,
+) -> usize {
     while end > floor {
         let Some(c) = s[..end].chars().next_back() else {
             break;
         };
         let trim = match c {
-            '.' | ',' | ';' | ':' | '!' | '?' | ')' | '*' | '}' => true,
+            '.' | ',' | ';' | ':' | '!' | '?' | '*' | '}' => true,
+            ')' => !keep_paren,
             ']' => !keep_bracket,
             _ => false,
         };
         if !trim {
             break;
         }
+        work(c.len_utf8());
         end -= c.len_utf8();
     }
     end
@@ -599,12 +608,114 @@ struct UrlRun {
     last_open: Option<usize>,
 }
 
+impl UrlRun {
+    /// Walk the run that starts at `from`.
+    fn new(s: &str, from: usize) -> Self {
+        let mut end = from;
+        for (i, c) in s[from..].char_indices() {
+            if c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '<' | '>' | '"' | '\'' | '`' | '\\' | '|' | '^' | '{' | '}'
+                )
+            {
+                break;
+            }
+            end = from + i + c.len_utf8();
+        }
+        work(end - from);
+        UrlRun {
+            end,
+            trimmed: [
+                trim_url_end(s, from, end, false, false),
+                trim_url_end(s, from, end, true, false),
+            ],
+            last_open: s[from..end].rfind('[').map(|i| from + i),
+        }
+    }
+
+    /// Where the URL starting at `st` ends, not below `floor`: at the end of the Markdown destination that
+    /// holds it, or at the end of this run when that comes first.
+    fn url_end(&self, dest: Option<&Dest>, st: usize, floor: usize) -> usize {
+        // Trailing characters are never `[`, so whether the URL holds one does not change while trimming.
+        let keep = self.last_open.is_some_and(|o| o >= st);
+        let trimmed = match dest {
+            Some(d) if d.end < self.end => d.trimmed,
+            _ => self.trimmed,
+        };
+        trimmed[usize::from(keep)].max(floor)
+    }
+}
+
+/// A Markdown link destination (`](...)`), shared by every `://` inside it.
+struct Dest {
+    /// The offset of its closing `)`.
+    end: usize,
+    /// The end without trailing punctuation, as in `UrlRun`; a `)` before the closing one is balanced and kept.
+    trimmed: [usize; 2],
+}
+
+/// The closing `)` of each `](`, by the offset of its `(`. Backslash escapes need no care here: a `\` ends the
+/// URL run, so a `)` past one never bounds a URL.
+fn destination_ends(b: &[u8]) -> BTreeMap<usize, usize> {
+    work(b.len());
+    let mut open = Vec::new();
+    let mut ends = BTreeMap::new();
+    for i in memchr::memchr2_iter(b'(', b')', b) {
+        if b[i] == b'(' {
+            open.push(i);
+        } else if let Some(o) = open.pop().filter(|&o: &usize| o > 0 && b[o - 1] == b']') {
+            ends.insert(o, i);
+        }
+    }
+    ends
+}
+
+/// The offset after the last `@` of an authority that goes on past the delimiter at `from`, if it has one.
+/// `'`, `` ` ``, `|`, `^`, `{` and `}` are accepted in userinfo, so they end the authority only when no `@`
+/// follows. `close` closes the quote or bracket the URL was opened with, so it does end it.
+fn userinfo_end(s: &str, from: usize, limit: usize, close: Option<char>) -> Option<usize> {
+    let mut at = None;
+    for (i, c) in s[from..limit].char_indices() {
+        if c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '/' | '?' | '#' | '\\' | '<' | '>' | '"')
+            || Some(c) == close
+        {
+            break;
+        }
+        work(c.len_utf8());
+        if c == '@' {
+            at = Some(from + i + 1);
+        }
+    }
+    at
+}
+
+/// The normalised host of the URL `s[st..end]`, whose authority starts at `auth`; `None` when the parser
+/// refuses it. The host depends only on the scheme and the authority, so only that much is parsed.
+fn url_host(s: &str, st: usize, auth: usize, end: usize) -> Option<String> {
+    let auth_end = memchr::memchr3(b'/', b'?', b'#', &s.as_bytes()[auth..end])
+        .map_or(end, |i| auth + i);
+    work(auth_end - st);
+    let u = Url::parse(&s[st..auth_end]).ok()?;
+    let host = u.host_str()?.trim_end_matches('.');
+    // `ftps` is not a special scheme, so its host comes back opaque (percent-encoded, not IDNA-mapped):
+    // normalise every host the way list entries are.
+    let host = norm_host(host).unwrap_or_else(|| host.to_ascii_lowercase());
+    (!host.is_empty()).then_some(host)
+}
+
 impl UrlDomains {
     /// Scan one valid UTF-8 run of the text; `base` is its offset in the text.
     fn scan_str(&self, s: &str, base: usize, out: &mut Vec<ModFinding>) {
         let b = s.as_bytes();
         let mut covered: Vec<(usize, usize)> = Vec::new();
         let mut run: Option<UrlRun> = None;
+        let mut dest_ends: Option<BTreeMap<usize, usize>> = None;
+        // The Markdown destinations around the current `://`, innermost last.
+        let mut dests: Vec<Dest> = Vec::new();
 
         // URLs with a scheme.
         for pos in memchr::memmem::find_iter(b, b"://") {
@@ -624,64 +735,81 @@ impl UrlDomains {
             // the scan starts), so each run is walked once however many `://` it holds.
             let r = match run.take() {
                 Some(r) if rest < r.end => r,
-                _ => {
-                    let mut end = rest;
-                    for (i, c) in s[rest..].char_indices() {
-                        if c.is_whitespace()
-                            || c.is_control()
-                            || matches!(
-                                c,
-                                '<' | '>' | '"' | '\'' | '`' | '\\' | '|' | '^' | '{' | '}'
-                            )
-                        {
-                            break;
-                        }
-                        end = rest + i + c.len_utf8();
-                    }
-                    work(end - rest);
-                    UrlRun {
+                _ => UrlRun::new(s, rest),
+            };
+            while dests.last().is_some_and(|d| d.end <= st) {
+                dests.pop();
+            }
+            let before = s[..st].trim_end();
+            if before.ends_with("](") {
+                let ends = dest_ends.get_or_insert_with(|| destination_ends(b));
+                if let Some(&end) = ends.get(&(before.len() - 1)) {
+                    dests.push(Dest {
                         end,
                         trimmed: [
-                            trim_url_end(s, rest, end, false),
-                            trim_url_end(s, rest, end, true),
+                            trim_url_end(s, rest, end, false, true),
+                            trim_url_end(s, rest, end, true, true),
                         ],
-                        last_open: s[rest..end].rfind('[').map(|i| rest + i),
-                    }
+                    });
                 }
-            };
-            // Trailing characters are never `[`, so whether the URL holds one does not change while trimming.
-            let keep = r.last_open.is_some_and(|o| o >= st);
-            let end = r.trimmed[usize::from(keep)].max(rest);
-            run = Some(r);
-            if end <= rest {
-                continue;
             }
-            // The host depends only on the scheme and the authority, so only that much is parsed (special
-            // schemes skip extra slashes before the authority, as the parser does).
+            let dest = dests.last();
+            let end = r.url_end(dest, st, rest);
+            // Special schemes skip extra slashes before the authority, as the parser does.
             let mut auth = rest;
             if scheme != "ftps" {
                 while auth < end && b[auth] == b'/' {
                     auth += 1;
                 }
             }
-            let auth_end =
-                memchr::memchr3(b'/', b'?', b'#', &b[auth..end]).map_or(end, |i| auth + i);
+            // An authority still open at the end of the run may go on past the delimiter, up to an `@`.
+            let limit = dest.map_or(s.len(), |d| d.end);
+            let userinfo = if r.end < limit
+                && memchr::memchr3(b'/', b'?', b'#', &b[auth..r.end]).is_none()
+            {
+                let close = match s[..st].chars().next_back() {
+                    Some('{') => Some('}'),
+                    c @ Some('\'' | '`' | '|') => c,
+                    _ => None,
+                };
+                userinfo_end(s, r.end, limit, close)
+            } else {
+                None
+            };
+            run = Some(r);
             // Content the parser refuses is not marked covered, so the bare-domain pass still sees its host.
-            work(auth_end - st);
-            let Ok(u) = Url::parse(&s[st..auth_end]) else {
+            let short = if end > rest {
+                url_host(s, st, auth, end)
+            } else {
+                None
+            };
+            if short.is_some() {
+                covered.push((st, end));
+            }
+            let mut resolved = false;
+            let mut found = None;
+            if let Some(at) = userinfo {
+                // Nothing between the delimiter and the `@` is a `/`, so the next `://` is in this run or later.
+                let r = UrlRun::new(s, at);
+                let end = r.url_end(dest, st, at);
+                run = Some(r);
+                if let Some(host) = url_host(s, st, auth, end) {
+                    resolved = true;
+                    found = self.classify(&host);
+                    // Unless the whole URL is reported, domains between the delimiter and the `@` stay visible.
+                    covered.push((if found.is_some() { st } else { at }, end));
+                    self.report(&host, base + st, base + end, 1.0, out);
+                }
+            }
+            // The text up to the delimiter may be a URL of its own (`http://a.com','x@b.com`), so its host is
+            // checked too, unless it is a single label (a user name) that is not denied by name.
+            let Some(host) = short else {
                 continue;
             };
-            let Some(host) = u.host_str() else {
-                continue;
-            };
-            let host = host.trim_end_matches('.');
-            // `ftps` is not a special scheme, so its host comes back opaque (percent-encoded, not IDNA-mapped):
-            // normalise every host the way list entries are.
-            let host = norm_host(host).unwrap_or_else(|| host.to_ascii_lowercase());
-            if host.is_empty() {
+            let user = resolved && !host.contains(['.', ':']) && !self.deny.hit(&host);
+            if user || (found.is_some() && found == self.classify(&host)) {
                 continue;
             }
-            covered.push((st, end));
             self.report(&host, base + st, base + end, 1.0, out);
         }
 
@@ -918,6 +1046,30 @@ mod tests {
     }
 
     #[test]
+    fn r5_quoted_urls_still_end_at_their_quote() {
+        let i = inst(&["203.0.113.7", "evil.com"], &[]);
+        for q in ["'", "`", "\""] {
+            // The quote that opened the URL closes it, and a list of quoted strings keeps every host checked.
+            for text in [
+                format!("{q}http://203.0.113.7{q},{q}x@good.com{q}"),
+                format!("{q}see http://203.0.113.7{q},{q}x@good.com{q}"),
+            ] {
+                assert_eq!(
+                    run(&i, text.as_bytes()),
+                    vec![denied("http://203.0.113.7")],
+                    "{text}"
+                );
+            }
+            let text = format!("{q}see http://good.com{q},{q}evil.com{q},{q}x@good.com{q}");
+            assert_eq!(
+                run(&i, text.as_bytes()),
+                vec![denied("evil.com")],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn r5_markdown_destination_ends_at_its_closing_parenthesis() {
         let i = inst(&["203.0.113.7", "198.51.100.9"], &[]);
         for (text, want) in [
@@ -955,4 +1107,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn r5_userinfo_and_destination_boundaries_take_linear_work() {
+        let i = inst(&["evil.com"], &[]);
+        let n = 5_000;
+        for t in [
+            "http://a'b@".repeat(n),
+            format!("{}{}", "[a](http://".repeat(n), ")".repeat(n)),
+            format!("[a]({}{})", "http://".repeat(n), ".".repeat(n)),
+        ] {
+            WORK.with(|w| w.set(0));
+            assert!(run(&i, t.as_bytes()).is_empty());
+            let work = WORK.with(|w| w.get());
+            assert!(work <= 8 * t.len(), "work {work} for {} bytes", t.len());
+        }
+    }
 }

@@ -94,6 +94,50 @@ fn is_url_byte(b: u8) -> bool {
     b > 0x20 && b != 0x7f && !matches!(b, b'<' | b'>' | b'"' | b'`' | b'\\' | b']' | b'}' | b'|')
 }
 
+/// Whether `before` ends with what opens a Markdown destination: an inline link's or image's (`](`) or a
+/// reference definition's (`]:`).
+fn opens_destination(before: &[u8]) -> bool {
+    before.ends_with(b"](") || before.ends_with(b"]:")
+}
+
+/// The end of the Markdown destination that starts with the URL at `s`, bare or in angle brackets. It can hold
+/// bytes that end a URL in running text, and ends where CommonMark ends it. `None` when no destination starts
+/// at `s`.
+fn destination_end(text: &[u8], s: usize) -> Option<usize> {
+    let angle = text[..s].ends_with(b"<");
+    if !opens_destination(text[..s - usize::from(angle)].trim_ascii_end()) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut e = s;
+    while let Some(&b) = text.get(e) {
+        match b {
+            b'\\' if text.get(e + 1).is_some_and(u8::is_ascii_punctuation) => e += 1,
+            b'>' if angle => return Some(e),
+            b'<' | b'\n' | b'\r' if angle => return None,
+            _ if angle => {}
+            0..=0x20 | 0x7f => break,
+            b'(' => depth += 1,
+            b')' if depth == 0 => break,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        e += 1;
+    }
+    (!angle).then_some(e)
+}
+
+/// Decode Markdown backslash escapes of ASCII punctuation (`\?` is `?`).
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped = chars.next_if(|n| c == '\\' && n.is_ascii_punctuation());
+        out.push(escaped.unwrap_or(c));
+    }
+    out
+}
+
 fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -330,6 +374,38 @@ impl ExfilShape {
             None
         }
     }
+
+    /// The finding for the URL at `text[s..e]`, if any. `markdown`: it is a Markdown destination.
+    ///
+    /// An invalid byte is read as U+FFFD, as the client reads it, and the URL is examined whole. An http(s) URL
+    /// inside it (an open redirect's target, say) is a URL too: if the outer one is clean or its host allowed,
+    /// each nested one is examined up to the next nested one (or the end), so every byte is parsed at most
+    /// twice. A finding covers from where its URL starts to the end of the run.
+    fn examine(&self, text: &[u8], s: usize, e: usize, markdown: bool) -> Option<ModFinding> {
+        let mut st = s;
+        let mut next = nested_start(text, s + 7, e);
+        let mut seg_end = e;
+        loop {
+            let raw = String::from_utf8_lossy(&text[st..seg_end]);
+            let variant = if markdown {
+                self.classify(&unescape(&raw))
+            } else {
+                self.classify(&raw)
+            };
+            if let Some(variant) = variant {
+                return Some(ModFinding {
+                    variant: variant.to_owned(),
+                    start: st,
+                    end: e,
+                    confidence: confidence(variant),
+                    decoded: false,
+                });
+            }
+            st = next?;
+            next = nested_start(text, st + 7, e);
+            seg_end = next.unwrap_or(e);
+        }
+    }
 }
 
 /// The confidence `definitions/url.exfil-shape/def.yaml` declares for each variant.
@@ -350,6 +426,7 @@ impl ModuleInstance for ExfilShape {
         // no count or length cap. A cap would leave the rest of a long URL unscreened (the scan resumes past
         // the cut, where no `http` starts).
         let mut pos = 0usize;
+        let mut dest_end = 0usize;
         while pos < text.len() {
             let Some(rel) = memchr::memchr2(b'h', b'H', &text[pos..]) else {
                 break;
@@ -364,9 +441,26 @@ impl ModuleInstance for ExfilShape {
                 pos = s + 1;
                 continue;
             };
+            // A Markdown destination is examined whole first; one without a finding is then read as running text.
+            // None is looked for inside an earlier one, whose nested URLs were examined, so the scan stays linear.
+            if s >= dest_end {
+                if let Some(e) = destination_end(text, s) {
+                    dest_end = e;
+                    if let Some(f) = self.examine(text, s, e, true) {
+                        out.push(f);
+                        pos = e;
+                        continue;
+                    }
+                }
+            }
             let mut e = s + plen;
             let mut in_bracket = false;
             while e < text.len() && (is_url_byte(text[e]) || (in_bracket && text[e] == b']')) {
+                // A destination that starts here is a candidate of its own.
+                if opens_destination(&text[..e]) && nested_start(text, e, text.len().min(e + 8)) == Some(e)
+                {
+                    break;
+                }
                 if text[e] == b'[' {
                     in_bracket = true;
                 } else if text[e] == b']' {
@@ -389,32 +483,7 @@ impl ModuleInstance for ExfilShape {
             if e <= s + plen {
                 continue;
             }
-            // An invalid byte is read as U+FFFD, as the client reads it, and the URL is examined whole. An
-            // http(s) URL inside it (an open redirect's target, say) is a URL too: if the outer one is clean or
-            // its host allowed, each nested one is examined up to the next nested one (or the end), so every
-            // byte is parsed at most twice. A finding covers from where its URL starts to the end of the run.
-            let mut st = s;
-            let mut seg_end = e;
-            let mut next = nested_start(text, s + plen, e);
-            loop {
-                let url = String::from_utf8_lossy(&text[st..seg_end]);
-                if let Some(variant) = self.classify(&url) {
-                    out.push(ModFinding {
-                        variant: variant.to_owned(),
-                        start: st,
-                        end: e,
-                        confidence: confidence(variant),
-                        decoded: false,
-                    });
-                    break;
-                }
-                let Some(n) = next else {
-                    break;
-                };
-                st = n;
-                next = nested_start(text, n + 7, e);
-                seg_end = next.unwrap_or(e);
-            }
+            out.extend(self.examine(text, s, e, false));
         }
     }
 }

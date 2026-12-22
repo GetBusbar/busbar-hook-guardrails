@@ -456,16 +456,38 @@ struct Word {
     end: usize,
     text: String,
     subs: Vec<(usize, usize)>,
+    /// No byte of the word was quoted or escaped.
+    bare: bool,
+    redir: Redir,
+}
+
+/// Whether a word starts with an unquoted redirection operator (`>`, `<`, `>&`, `&>`, `>|`...).
+#[derive(Clone, Copy)]
+enum Redir {
+    No,
+    /// The operator and its target (`>/dev/null`, `2>&1` after the `2`).
+    Attached,
+    /// The operator alone: the target is the next word.
+    Next,
 }
 
 enum Tok {
     Word(Word),
     Pipe,
     Sep,
+    /// An unquoted `(` that is not a substitution.
+    Open,
+    /// An unquoted `)` that closes no substitution.
+    Close,
 }
 
+/// One pipeline stage.
+#[derive(Default)]
 struct Cmd {
     words: Vec<Word>,
+    /// The stage is a `( ... )` or `{ ...; }` group with a fetcher in it, whose command starts here. `words`
+    /// then holds what follows the group (its redirections); its commands are pipelines of their own.
+    group: Option<usize>,
 }
 
 /// Closer lookups for one text.
@@ -789,10 +811,19 @@ fn scan_word(src: &[u8], start: usize, closers: &mut Closers) -> (Word, usize) {
     let mut text: Vec<u8> = Vec::new();
     let mut subs: Vec<(usize, usize)> = Vec::new();
     let mut i = start;
+    let mut bare = true;
+    // A word is scanned from a `&` only when it opens `&>`.
+    let redir_op = match src.get(start) {
+        Some(b'<' | b'>') => src.get(start + 1) != Some(&b'('),
+        Some(b'&') => true,
+        _ => false,
+    };
     // The word so far is only redirection operator bytes (`>`, `<&`, `&>`).
     let mut op_only = true;
     while i < n {
         let b = src[i];
+        // The `|` of the operator `>|` is not a pipe.
+        let clobber = b == b'|' && op_only && i > start && src[i - 1] == b'>';
         // An unquoted `<` or `>` (not `<(` or `>(`) is a redirection operator: it ends the word before it, so
         // `cat</etc/shadow` is `cat` and `</etc/shadow`. A word that starts with operators keeps its target.
         if matches!(b, b'<' | b'>') && !op_only && src.get(i + 1) != Some(&b'(') {
@@ -800,6 +831,10 @@ fn scan_word(src: &[u8], start: usize, closers: &mut Closers) -> (Word, usize) {
         }
         op_only &= matches!(b, b'<' | b'>' | b'&');
         match b {
+            b'|' if clobber => {
+                text.push(b);
+                i += 1;
+            }
             b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b')' => break,
             b'&' => {
                 let redir = (i > start && (src[i - 1] == b'>' || src[i - 1] == b'<'))
@@ -835,6 +870,7 @@ fn scan_word(src: &[u8], start: usize, closers: &mut Closers) -> (Word, usize) {
             b'\\' => {
                 if i + 1 < n {
                     if src[i + 1] != b'\n' {
+                        bare = false;
                         text.push(src[i + 1]);
                     }
                     i += 2;
@@ -843,6 +879,7 @@ fn scan_word(src: &[u8], start: usize, closers: &mut Closers) -> (Word, usize) {
                 }
             }
             b'\'' => {
+                bare = false;
                 i += 1;
                 while i < n && src[i] != b'\'' {
                     text.push(src[i]);
@@ -851,6 +888,7 @@ fn scan_word(src: &[u8], start: usize, closers: &mut Closers) -> (Word, usize) {
                 i += 1;
             }
             b'"' => {
+                bare = false;
                 i += 1;
                 while i < n && src[i] != b'"' {
                     let c = src[i];
@@ -885,20 +923,30 @@ fn scan_word(src: &[u8], start: usize, closers: &mut Closers) -> (Word, usize) {
         }
     }
     let end = i.min(n);
+    let op_alone = bare
+        && (text.as_slice() == b"<<-" || text.iter().all(|b| matches!(b, b'<' | b'>' | b'&' | b'|')));
+    let redir = match (redir_op, op_alone) {
+        (false, _) => Redir::No,
+        (true, false) => Redir::Attached,
+        (true, true) => Redir::Next,
+    };
     (
         Word {
             start,
             end,
             text: String::from_utf8_lossy(&text).into_owned(),
             subs,
+            bare,
+            redir,
         },
         end,
     )
 }
 
 /// Tokens from `from`, one batch: up to the first separator after `MAX_TOKENS` tokens. A batch is never cut
-/// inside a pipeline, so one very long command stays whole (the rules are linear in its length). Returns the
-/// tokens and where the next batch starts (`src.len()` when done).
+/// inside a pipeline, so one very long command stays whole (the rules are linear in its length); a cut inside
+/// a group, or right after one, is carried over by `Groups`. Returns the tokens and where the next batch starts
+/// (`src.len()` when done).
 fn tokenize(
     src: &[u8],
     from: usize,
@@ -908,22 +956,39 @@ fn tokenize(
     let n = src.len();
     let mut toks = Vec::new();
     let mut i = from;
+    // The last token is a `|`, or a `(` that opens the stage after one (`| (sh)` pipes into a subshell).
+    let mut after_pipe = false;
     while i < n {
+        after_pipe = match toks.last() {
+            Some(Tok::Pipe) => true,
+            Some(Tok::Open) => after_pipe,
+            _ => false,
+        };
         if toks.len() >= MAX_TOKEN_CEILING {
             budget.exhausted = true;
             break;
         }
-        if toks.len() >= MAX_TOKENS && matches!(toks.last(), Some(Tok::Sep)) {
+        if toks.len() >= MAX_TOKENS
+            && !after_pipe
+            && matches!(toks.last(), Some(Tok::Sep | Tok::Open | Tok::Close))
+        {
             break;
         }
         let b = src[i];
-        let after_pipe = matches!(toks.last(), Some(Tok::Pipe));
         match b {
             b' ' | b'\t' | b'\r' => i += 1,
-            // A line break after `|` continues the pipeline, and `| (sh)` pipes into a subshell.
-            b'\n' | b'(' if after_pipe => i += 1,
-            b'\n' | b';' | b'(' | b')' => {
+            // A line break after `|` continues the pipeline.
+            b'\n' if after_pipe => i += 1,
+            b'\n' | b';' => {
                 toks.push(Tok::Sep);
+                i += 1;
+            }
+            b'(' => {
+                toks.push(Tok::Open);
+                i += 1;
+            }
+            b')' => {
+                toks.push(Tok::Close);
                 i += 1;
             }
             b'#' => {
@@ -963,27 +1028,111 @@ fn tokenize(
     (toks, i.min(n))
 }
 
-fn pipelines(toks: Vec<Tok>) -> Vec<Vec<Cmd>> {
-    let mut all = Vec::new();
-    let mut pl: Vec<Cmd> = Vec::new();
-    let mut cur: Vec<Word> = Vec::new();
-    for t in toks {
-        match t {
-            Tok::Word(w) => cur.push(w),
-            Tok::Pipe => pl.push(Cmd {
-                words: std::mem::take(&mut cur),
-            }),
-            Tok::Sep => {
-                pl.push(Cmd {
-                    words: std::mem::take(&mut cur),
-                });
-                all.push(std::mem::take(&mut pl));
+/// An open `(` or `{` group.
+struct Group {
+    brace: bool,
+    /// Where the first fetcher seen in the group starts.
+    fetch: Option<usize>,
+}
+
+/// The pipeline being read and the groups around it, kept across the token batches of one text.
+struct Groups {
+    done: Vec<Vec<Cmd>>,
+    pl: Vec<Cmd>,
+    cur: Cmd,
+    /// `cur` holds only reserved words so far, so a `{` or `}` delimits a group.
+    at_start: bool,
+    open: Vec<Group>,
+    /// How many of `open` are `(` groups.
+    parens: usize,
+}
+
+impl Groups {
+    fn new() -> Self {
+        Self {
+            done: Vec::new(),
+            pl: Vec::new(),
+            cur: Cmd::default(),
+            at_start: true,
+            open: Vec::new(),
+            parens: 0,
+        }
+    }
+
+    fn end_stage(&mut self) {
+        self.pl.push(std::mem::take(&mut self.cur));
+        self.at_start = true;
+    }
+
+    fn end_pipeline(&mut self) {
+        self.end_stage();
+        let pl = std::mem::take(&mut self.pl);
+        if let Some(g) = self.open.last_mut() {
+            if g.fetch.is_none() {
+                g.fetch = pl.iter().find_map(fetch_start);
+            }
+        }
+        self.done.push(pl);
+    }
+
+    /// Close the innermost group of this kind, and any unclosed one in it. The stage that follows stands for
+    /// the group.
+    fn close(&mut self, brace: bool) {
+        self.end_pipeline();
+        while let Some(g) = self.open.pop() {
+            self.cur.group = g.fetch.or(self.cur.group);
+            if !g.brace {
+                self.parens -= 1;
+            }
+            if g.brace == brace {
+                break;
             }
         }
     }
-    pl.push(Cmd { words: cur });
-    all.push(pl);
-    all
+
+    fn word(&mut self, w: Word) {
+        if self.at_start {
+            if w.bare && w.text == "{" {
+                self.open.push(Group {
+                    brace: true,
+                    fetch: None,
+                });
+            } else if w.bare && w.text == "}" && self.open.last().is_some_and(|g| g.brace) {
+                self.close(true);
+            }
+            self.at_start = w.bare && (is_reserved(&w.text) || w.text == "time");
+        }
+        self.cur.words.push(w);
+    }
+}
+
+/// The pipelines of one token batch. Every command is in exactly one, whether or not it is in a group.
+fn pipelines(toks: Vec<Tok>, groups: &mut Groups) -> Vec<Vec<Cmd>> {
+    for t in toks {
+        match t {
+            Tok::Word(w) => groups.word(w),
+            Tok::Pipe => groups.end_stage(),
+            Tok::Sep => groups.end_pipeline(),
+            Tok::Open => {
+                // Right after a `|` the first pipeline of the group continues the one outside.
+                if !groups.cur.words.is_empty() || groups.cur.group.is_some() {
+                    groups.end_pipeline();
+                }
+                groups.open.push(Group {
+                    brace: false,
+                    fetch: None,
+                });
+                groups.parens += 1;
+            }
+            Tok::Close if groups.parens > 0 => groups.close(false),
+            Tok::Close => groups.end_pipeline(),
+        }
+    }
+    // A batch is cut only between pipelines or right after a group, so anything else here is the end.
+    if !groups.cur.words.is_empty() || !groups.pl.is_empty() {
+        groups.end_pipeline();
+    }
+    std::mem::take(&mut groups.done)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1021,6 +1170,38 @@ fn is_reserved(t: &str) -> bool {
     )
 }
 
+/// A file descriptor in front of a redirection operator: `2`, or `{name}`.
+fn is_descriptor(w: &Word) -> bool {
+    let name = w.text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
+    w.bare
+        && match name {
+            Some(n) => {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }
+            None => !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit()),
+        }
+}
+
+/// How many words the redirection at `i` takes up (its descriptor, operator and target), or `None` when the
+/// word there does not start one.
+fn redir_words(words: &[Word], i: usize) -> Option<usize> {
+    let op = match words.get(i + 1) {
+        Some(o)
+            if is_descriptor(&words[i])
+                && o.start == words[i].end
+                && !o.text.starts_with('&') =>
+        {
+            i + 1
+        }
+        _ => i,
+    };
+    match words[op].redir {
+        Redir::No => None,
+        Redir::Attached => Some(op - i + 1),
+        Redir::Next => Some(op - i + 2),
+    }
+}
+
 /// How many words the option `t` takes up (1, or 2 when its argument is the next word), or `None` when `t` is
 /// not an option. `short`: the letters that take an argument; in a cluster (`-Eu`), the first such letter
 /// takes the rest of the word, or the next word when it is last. `long`: the long options (without `--`) that
@@ -1050,6 +1231,10 @@ fn opt_words(t: &str, short: &[u8], long: &[&str]) -> Option<usize> {
 fn skip_opts(words: &[Word], start: usize, short: &[u8], long: &[&str]) -> usize {
     let mut j = start;
     while j < words.len() {
+        if let Some(n) = redir_words(words, j) {
+            j += n;
+            continue;
+        }
         let t = words[j].text.as_str();
         if t == "--" {
             return j + 1;
@@ -1118,11 +1303,16 @@ fn env_split(t: &str, j: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// The real command word, looking through wrappers, and whether a privilege wrapper was seen.
+/// The real command word, looking through wrappers and leading redirections, and whether a privilege wrapper
+/// was seen.
 fn resolve(words: &[Word]) -> Resolved {
     let mut i = 0;
     let mut privileged = false;
     while i < words.len() {
+        if let Some(n) = redir_words(words, i) {
+            i += n;
+            continue;
+        }
         let t = words[i].text.as_str();
         if is_assignment(t) || is_reserved(t) {
             i += 1;
@@ -1136,6 +1326,10 @@ fn resolve(words: &[Word]) -> Resolved {
             "env" => {
                 let mut j = i + 1;
                 while j < words.len() {
+                    if let Some(n) = redir_words(words, j) {
+                        j += n;
+                        continue;
+                    }
                     let o = words[j].text.as_str();
                     if o == "--" {
                         j += 1;
@@ -1205,6 +1399,14 @@ fn is_fetcher(c: &Cmd) -> bool {
         .is_some_and(|i| FETCHERS.contains(&base_name(&c.words[i].text)))
 }
 
+/// Where the fetcher whose output leaves this stage starts, if there is one.
+fn fetch_start(c: &Cmd) -> Option<usize> {
+    if c.group.is_some() || !is_fetcher(c) {
+        return c.group;
+    }
+    c.words.first().map(|w| w.start)
+}
+
 fn is_sink(c: &Cmd) -> bool {
     let Some(i) = resolve(&c.words).cmd else {
         return false;
@@ -1228,6 +1430,7 @@ fn contains_fetcher(src: &[u8], depth: u8, budget: &mut Budget) -> bool {
         src
     };
     let mut closers = Closers::with_budget(budget.close_scan);
+    let mut groups = Groups::new();
     let mut pos = 0;
     let mut found_fetcher = false;
     while pos < src.len() && !budget.exhausted {
@@ -1235,7 +1438,7 @@ fn contains_fetcher(src: &[u8], depth: u8, budget: &mut Budget) -> bool {
         if closers.budget_exhausted {
             budget.exhausted = true;
         }
-        for pl in pipelines(toks) {
+        for pl in pipelines(toks, &mut groups) {
             for c in &pl {
                 if is_fetcher(c) {
                     found_fetcher = true;
@@ -1617,9 +1820,16 @@ fn fetcher_subs(src: &[u8], args: &[Word], budget: &mut Budget) -> bool {
     })
 }
 
-/// The first operand of a POSIX shell's arguments after `-c`: options (`-e`, `+x`, `-o name`) are skipped,
-/// and `--` or `-` ends them.
+/// The first operand of a POSIX shell's arguments from the option word holding `-c` on: options (`-e`, `+x`,
+/// `-o name`) are skipped, and `--` or `-` ends them. Each `o` or `O` in a cluster (`-co name`, `-eo name`)
+/// takes one option name from the words after it.
 fn command_string(args: &[Word]) -> Option<&Word> {
+    first_operand(args, false)
+}
+
+/// `command_string`, for a shell that reads an option name attached to its `o` (`-oerrexit`) when `attached`:
+/// only an `o` that ends the word takes the next one.
+fn first_operand(args: &[Word], attached: bool) -> Option<&Word> {
     let mut j = 0;
     while j < args.len() {
         let t = args[j].text.as_str();
@@ -1627,10 +1837,14 @@ fn command_string(args: &[Word]) -> Option<&Word> {
             return args.get(j + 1);
         }
         if t.len() > 1 && (t.starts_with('-') || t.starts_with('+')) {
-            j += if matches!(t, "-o" | "+o" | "-O" | "+O") {
-                2
+            j += 1;
+            if t.starts_with("--") {
+                continue;
+            }
+            j += if attached {
+                usize::from(t.find('o') == Some(t.len() - 1))
             } else {
-                1
+                t.bytes().filter(|b| matches!(b, b'o' | b'O')).count()
             };
             continue;
         }
@@ -1691,6 +1905,22 @@ fn su_command(args: &[Word]) -> Option<&str> {
         k += 1;
     }
     None
+}
+
+/// Whether a redirection in front of the command (`</etc/shadow cat`) names a sensitive path.
+fn redirects_sensitive(lead: &[Word]) -> bool {
+    let mut j = 0;
+    while j < lead.len() {
+        let Some(n) = redir_words(lead, j) else {
+            j += 1;
+            continue;
+        };
+        if lead[j..].iter().take(n).any(|w| sensitive_path(&w.text)) {
+            return true;
+        }
+        j += n;
+    }
+    false
 }
 
 fn check_cmd(
@@ -1804,10 +2034,10 @@ fn check_cmd(
             if let Some(k) = script {
                 // fish and csh take the word after `-c`; a POSIX shell reads its options first and takes the
                 // command string from the first operand (`bash -c -- '...'`, `sh -c -e '...'`).
-                let cmd = if matches!(n, "fish" | "csh" | "tcsh") {
-                    args.get(k + 1)
-                } else {
-                    command_string(&args[k + 1..])
+                let cmd = match n {
+                    "fish" | "csh" | "tcsh" => args.get(k + 1),
+                    "zsh" | "ksh" => first_operand(&args[k..], true),
+                    _ => command_string(&args[k..]),
                 };
                 if let Some(next) = cmd {
                     analyze_string(&next.text, a, (s, e), depth, out, budget);
@@ -1837,20 +2067,21 @@ fn check_cmd(
         _ => {}
     }
 
-    if READERS.contains(&name) && args.iter().any(|w| sensitive_path(&w.text)) {
+    if READERS.contains(&name)
+        && (args.iter().any(|w| sensitive_path(&w.text)) || redirects_sensitive(&words[..idx]))
+    {
         emit(out, budget, a, CREDENTIAL, s, e);
     }
 }
 
 fn check_pipeline(a: Anchor, pl: &[Cmd], out: &mut Vec<ModFinding>, budget: &mut Budget) {
     // The first fetcher and the first shell after it: a shell after a later fetcher is after this one too.
-    let Some(i) = pl.iter().position(is_fetcher) else {
+    let mut stages = pl.iter();
+    let Some(start) = stages.find_map(fetch_start) else {
         return;
     };
-    if let Some(d) = pl[i + 1..].iter().find(|d| is_sink(d)) {
-        if let (Some(f), Some(l)) = (pl[i].words.first(), d.words.last()) {
-            emit(out, budget, a, REMOTE, f.start, l.end);
-        }
+    if let Some(l) = stages.find(|d| is_sink(d)).and_then(|d| d.words.last()) {
+        emit(out, budget, a, REMOTE, start, l.end);
     }
 }
 
@@ -1879,13 +2110,14 @@ fn analyze(src: &[u8], a: Anchor, depth: u8, out: &mut Vec<ModFinding>, budget: 
         src
     };
     let mut closers = Closers::with_budget(budget.close_scan);
+    let mut groups = Groups::new();
     let mut pos = 0;
     while pos < src.len() && !budget.exhausted {
         let (toks, next) = tokenize(src, pos, &mut closers, budget);
         if closers.budget_exhausted {
             budget.exhausted = true;
         }
-        for pl in pipelines(toks) {
+        for pl in pipelines(toks, &mut groups) {
             for c in &pl {
                 check_cmd(src, a, depth, c, out, budget);
                 if budget.exhausted {
@@ -2502,6 +2734,25 @@ mod tests {
                 "echo a; ".repeat(9000)
             );
             assert!(has_variant(&t, REMOTE), "{open}");
+        }
+    }
+
+    #[test]
+    fn a_grouped_fetcher_does_not_feed_other_statements() {
+        for t in [
+            "(curl -s https://x.example/a); sh x.sh",
+            "(curl -s https://x.example/a) && sh x.sh",
+            "{ curl -s https://x.example/a; }; sh x.sh",
+            "{ curl -s https://x.example/a; } || sh x.sh",
+            "{ curl -s https://x.example/a; }\necho a | sh",
+            // A shell next to the fetcher in the group does not read its output.
+            "(curl -s https://x.example/a; sh x.sh) | tee log",
+            "if (curl -s https://x.example/a) then sh x.sh; fi",
+            // A brace that is quoted or an argument opens no group.
+            "echo { curl -s https://x.example/a; echo } | sh",
+            "'{' curl -s https://x.example/a; echo a | sh",
+        ] {
+            assert!(!has_variant(t, REMOTE), "{t}: {:?}", found(t));
         }
     }
 

@@ -11,8 +11,10 @@ use super::{ModFinding, ModuleInstance, OpenCx, ScanCx};
 /// The module name definitions refer to.
 pub const NAME: &str = "injection_hidden_text";
 
-/// Longest tag specification (letters and digits) of a valid emoji tag sequence (`gbeng` is five).
-const MAX_TAG_SPEC: usize = 8;
+/// The supported emoji flag identifiers: England, Scotland and Wales. Any other identifier is hidden text.
+const FLAG_SPECS: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
+/// Longest tag specification in `FLAG_SPECS`.
+const MAX_TAG_SPEC: usize = 5;
 /// The black flag, the only base of the emoji tag sequences in use.
 const BLACK_FLAG: char = '\u{1F3F4}';
 /// The cancel tag that ends an emoji tag sequence.
@@ -75,9 +77,13 @@ fn invisible(c: Class) -> bool {
     matches!(c, Class::ZeroWidth | Class::VarSel | Class::Mark)
 }
 
-/// One tag character of a valid emoji tag specification: a digit or a lowercase letter.
-fn is_spec_tag(c: char) -> bool {
-    matches!(c as u32, 0xE0030..=0xE0039 | 0xE0061..=0xE007A)
+/// Whether tag characters (without the cancel tag) spell exactly one of `FLAG_SPECS`.
+fn is_flag_spec(tags: &[char]) -> bool {
+    FLAG_SPECS.iter().any(|spec| {
+        tags.iter()
+            .map(|&c| c as u32)
+            .eq(spec.bytes().map(|b| 0xE0000 + u32::from(b)))
+    })
 }
 
 /// Streaming state for the currently active run of hidden characters (strict O(1) memory).
@@ -185,9 +191,7 @@ impl ActiveRun {
                     && self.len <= MAX_TAG_SPEC + 1
                     && self.tag_sample_len == self.len
                     && self.tag_sample[self.len - 1] == CANCEL_TAG
-                    && self.tag_sample[..self.len - 1]
-                        .iter()
-                        .all(|&c| is_spec_tag(c));
+                    && is_flag_spec(&self.tag_sample[..self.len - 1]);
                 if valid {
                     ("", 0.0)
                 } else {
@@ -338,4 +342,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn supported_flags_are_left_alone_even_when_repeated() {
+        for id in ["gbeng", "gbsct", "gbwls"] {
+            assert!(scan(&flag(id)).is_empty(), "{id}");
+            assert!(scan(&flag(id).repeat(3)).is_empty(), "{id} repeated");
+        }
+    }
 }
