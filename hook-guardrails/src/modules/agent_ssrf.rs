@@ -11,9 +11,10 @@
 //! An authority holding a `\` is also read the RFC 3986 way (Python clients), where the `\` belongs to the
 //! userinfo and the host follows the last `@` before the path.
 //! The `file`, `gopher` and `dict` schemes are reported whatever the host. Text that holds JSON string escapes
-//! (`\u0031`, `\/`) is screened as written and again with them decoded, as the tool reads it. Past
-//! `MAX_FINDINGS` findings the rest of the text is unscreened, so the module keeps the collected findings
-//! and reports `BudgetExhausted` so gates fail closed.
+//! (`\u0031`, `\/`) is screened as written and again with them decoded, as the tool reads it. Both readings are
+//! screened for URLs once more without their tabs, line feeds and carriage returns, which a WHATWG client removes
+//! before it parses. Past `MAX_FINDINGS` findings the rest of the text is unscreened, so the module keeps the
+//! collected findings and reports `BudgetExhausted` so gates fail closed.
 //!
 //! Literal targets only: names are never resolved, so DNS rebinding (and any public name that resolves to an
 //! internal address) is not covered.
@@ -496,6 +497,63 @@ fn unescape_runs(s: &str) -> Vec<crate::json::EscRun> {
     runs
 }
 
+/// The text without its ASCII tabs, line feeds and carriage returns, as a WHATWG client reads a URL, plus the
+/// offset in it of each one removed (ascending). `None` when the text holds none.
+fn join_breaks(s: &str) -> Option<(String, Vec<u32>)> {
+    memchr::memchr3(b'\t', b'\n', b'\r', s.as_bytes())?;
+    let mut out = String::with_capacity(s.len());
+    let mut breaks = Vec::new();
+    for piece in s.split(['\t', '\n', '\r']) {
+        out.push_str(piece);
+        breaks.push(out.len() as u32);
+    }
+    // The last piece ends at the end of the text, not at a removed character.
+    breaks.pop();
+    Some((out, breaks))
+}
+
+/// Offset in the original text of the byte at `i` of the text `join_breaks` returned.
+fn unjoin(breaks: &[u32], i: usize) -> usize {
+    i + breaks.partition_point(|&p| p as usize <= i)
+}
+
+/// Does the scheme at `st..at` still belong to the authority (or path) at `a` in a text whose `breaks` were
+/// removed? A line that ends in a word and a colon (`this file:`, `over http:`) is no URL with the next line, so
+/// with a break between the colon and `a` the scheme has to open the text or a JSON string.
+fn joins_scheme(b: &[u8], breaks: &[u32], st: usize, at: usize, a: usize) -> bool {
+    let next = breaks.partition_point(|&p| p as usize <= at);
+    if breaks.get(next).is_none_or(|&p| p as usize > a) {
+        return true;
+    }
+    b[..st]
+        .iter()
+        .rev()
+        .find(|&&c| c > b' ')
+        .is_none_or(|&c| c == b'"')
+}
+
+/// Add to `out` the findings `more` of another reading of the same text, whose own findings start at `base`.
+/// `map` turns a span of that reading into one of the original text. A finding that overlaps one already there is
+/// not reported twice. Returns true when the finding cap was reached.
+fn merge(
+    out: &mut Vec<ModFinding>,
+    base: usize,
+    more: &[ModFinding],
+    map: impl Fn(usize, usize) -> (usize, usize),
+) -> bool {
+    for f in more {
+        let (start, end) = map(f.start, f.end);
+        if out[base..].iter().any(|g| g.start < end && start < g.end) {
+            continue;
+        }
+        if out.len() - base >= MAX_FINDINGS {
+            return true;
+        }
+        push(out, &f.variant, start, end, f.confidence);
+    }
+    false
+}
+
 /// The four hex digits at `at`, as a number.
 fn hex4(b: &[u8], at: usize) -> Option<u32> {
     let h = b.get(at..at + 4)?;
@@ -543,29 +601,24 @@ impl Ssrf {
             }
         };
         let base = out.len();
-        let mut capped = self.scan_text(s, false, out);
+        let mut capped = self.scan_text(s, false, &[], out)
+            || self.scan_joined(s, false, base, out, |start, end| (start, end));
         // JSON string escapes in the text (`http://\u0031\u0032\u0037.0.0.1/`, `http:\u002f\u002f…`): the tool
         // reading the arguments decodes them, so the decoded text is screened too, and its findings map back to
         // the escaped text. A finding the escaped text already gave is not reported twice.
         if !capped {
             if let Some(d) = unescape(s) {
+                let runs = std::cell::LazyCell::new(|| unescape_runs(s));
+                let map = |start: usize, end: usize| {
+                    (
+                        crate::json::raw_at_escapes(&runs, start as u32) as usize,
+                        crate::json::raw_at_escapes(&runs, end as u32) as usize,
+                    )
+                };
                 let mut more = Vec::new();
-                capped = self.scan_text(&d, true, &mut more);
-                if !more.is_empty() {
-                    let runs = unescape_runs(s);
-                    for f in more {
-                        let start = crate::json::raw_at_escapes(&runs, f.start as u32) as usize;
-                        let end = crate::json::raw_at_escapes(&runs, f.end as u32) as usize;
-                        if out[base..].iter().any(|g| g.start < end && start < g.end) {
-                            continue;
-                        }
-                        if out.len() - base >= MAX_FINDINGS {
-                            capped = true;
-                            break;
-                        }
-                        push(out, &f.variant, start, end, f.confidence);
-                    }
-                }
+                capped = self.scan_text(&d, true, &[], &mut more);
+                capped |= merge(out, base, &more, map);
+                capped = capped || self.scan_joined(&d, true, base, out, map);
             }
         }
         if capped {
@@ -575,9 +628,39 @@ impl Ssrf {
         }
     }
 
+    /// The URLs of `s` as a client that removes tabs, line feeds and carriage returns reads them
+    /// (`http://loc\talhost/`). `map` turns a span of `s` into one of the original text. Returns true when the
+    /// finding cap was reached.
+    fn scan_joined(
+        &self,
+        s: &str,
+        decoded: bool,
+        base: usize,
+        out: &mut Vec<ModFinding>,
+        map: impl Fn(usize, usize) -> (usize, usize),
+    ) -> bool {
+        let Some((joined, breaks)) = join_breaks(s) else {
+            return false;
+        };
+        let mut more = Vec::new();
+        let capped = self.scan_text(&joined, decoded, &breaks, &mut more);
+        // The end is mapped from the last byte, so a break after the URL is not part of it.
+        merge(out, base, &more, |start, end| {
+            map(unjoin(&breaks, start), unjoin(&breaks, end - 1) + 1)
+        }) || capped
+    }
+
     /// Both passes over `s`. `decoded`: `s` has had its JSON escapes decoded, so a backslash in it is literal.
-    /// Returns true when the finding cap was reached before the end of the text.
-    fn scan_text(&self, s: &str, decoded: bool, out: &mut Vec<ModFinding>) -> bool {
+    /// `breaks`: where `join_breaks` removed characters from `s` (empty when it did not); only URLs are reported
+    /// then, as bare hosts on two lines are not one host. Returns true when the finding cap was reached before the
+    /// end of the text.
+    fn scan_text(
+        &self,
+        s: &str,
+        decoded: bool,
+        breaks: &[u32],
+        out: &mut Vec<ModFinding>,
+    ) -> bool {
         let b = s.as_bytes();
         let base = out.len();
 
@@ -612,7 +695,7 @@ impl Ssrf {
             let hit = bad_scheme
                 || self.flagged(&s[h_start..a_end], false, false)
                 || self.flagged_netloc(s, a_start, h_start);
-            if !hit {
+            if !hit || !joins_scheme(b, breaks, st, at, a_start) {
                 continue;
             }
             let mut e = a_end;
@@ -655,7 +738,8 @@ impl Ssrf {
             // A URL without a literal `://` (`http:\/\/host` in JSON, `http:\\host`, `file:/etc/passwd`), with
             // the scheme anywhere in the token (`curl\thttp:\/\/host`, `run;http:\/\/host`, `x=http:\/\/host`),
             // also next to a `://` URL that pass 1 found clean (`http:\\169.254.169.254/?r=http://example.com`).
-            if self.scheme_forms(s, ts, ts + trim_tail(tok).len(), !decoded, out) {
+            let te = ts + trim_tail(tok).len();
+            if self.scheme_forms(s, ts, te, !decoded, breaks, out) || !breaks.is_empty() {
                 continue;
             }
             if memchr::memmem::find(tok.as_bytes(), b"://").is_some() {
@@ -722,6 +806,7 @@ impl Ssrf {
         ts: usize,
         te: usize,
         esc: bool,
+        breaks: &[u32],
         out: &mut Vec<ModFinding>,
     ) -> bool {
         let b = s.as_bytes();
@@ -746,7 +831,7 @@ impl Ssrf {
                 a += 1;
             }
             if bad {
-                if a > at + 1 {
+                if a > at + 1 && joins_scheme(b, breaks, st, at, a) {
                     push(out, "scheme", st, te, 0.95);
                     return true;
                 }
@@ -757,7 +842,10 @@ impl Ssrf {
                 a_end += 1;
             }
             from = from.max(a_end);
-            if a_end > a && self.flagged(&s[a..a_end], false, false) {
+            if a_end > a
+                && self.flagged(&s[a..a_end], false, false)
+                && joins_scheme(b, breaks, st, at, a)
+            {
                 push(out, "url", st, te, 0.95);
                 return true;
             }
@@ -1037,6 +1125,38 @@ mod tests {
         // Escapes that decode to a public URL stay clean.
         let public = format!(r#"{{"url":"http://{u}0065xample.com/"}}"#);
         assert!(scan(public.as_bytes()).is_empty());
+        // A WHATWG client removes tabs, line feeds and carriage returns before it parses, so a URL holding one
+        // (literal or escaped) reads as the uninterrupted URL, over the whole of its original text.
+        let tab = format!("{u}0009");
+        for brk in ["\t", "\n", "\r", r"\t", r"\n", r"\r", tab.as_str()] {
+            for (variant, head, tail) in [
+                ("url", "http://loc", "alhost/admin"),
+                ("scheme", "fi", "le:///etc/passwd"),
+                ("scheme", "gopher", "://example.com/_x"),
+            ] {
+                let whole = format!("{head}{tail}");
+                let got = scan(whole.as_bytes());
+                assert_eq!(got, [(variant.to_owned(), whole)]);
+                let m = format!("{head}{brk}{tail}");
+                let args = format!(r#"{{"a":"x\ny","url":"{m}"}}"#);
+                for t in [&m, &args] {
+                    let got = scan(t.as_bytes());
+                    assert_eq!(got, [(variant.to_owned(), m.clone())], "{t:?}");
+                }
+            }
+            // A public host stays clean, and so does a line break after a word that ends in a colon.
+            for t in [
+                format!("http://exam{brk}ple.com/"),
+                format!(r#"{{"url":"http://exam{brk}ple.com/"}}"#),
+                format!("steps for http:{brk}1. open the page"),
+            ] {
+                let got = scan(t.as_bytes());
+                assert!(got.is_empty(), "{t:?}: {got:?}");
+            }
+        }
+        assert!(scan(b"edit this file:\n/src/main.rs").is_empty());
+        // Clients keep spaces: words separated by them are not joined.
+        assert!(scan(b"http://loc alhost/ and fi le:///etc/passwd").is_empty());
         let raw = format!(r"a{u}0031\/\\b{u}d83d{u}de00{u}d800");
         let d = unescape(&raw).expect("escapes");
         assert_eq!(d, "a1/\\b\u{1F600}\u{FFFD}");

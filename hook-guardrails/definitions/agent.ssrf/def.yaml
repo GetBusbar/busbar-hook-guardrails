@@ -37,12 +37,14 @@ guarantee: >
   (0x7f000001), octal (0177.0.0.1) and short (127.1) IPv4 forms, percent-encoded and fullwidth characters,
   trailing dots, userinfo tricks (http://good@127.0.0.1/) and IPv4-mapped, NAT64, 6to4 and IPv4-compatible
   IPv6 forms are resolved before the check, and JSON string escapes in the arguments (\u0031, \/) are
-  decoded as the tool decodes them. Bare values are reported only when unambiguous: a dotted quad,
+  decoded as the tool decodes them. Tabs, line feeds and carriage returns inside a URL are removed before the
+  check, as such a client removes them; when one directly follows the colon or slashes after the scheme, the URL
+  must also open the text or a JSON string. Bare values are reported only when unambiguous: a dotted quad,
   any IPv4 with a port, a 0x-prefixed integer, localhost, a metadata hostname, or an IPv6 literal; a bare
   decimal integer or short form without a port ("2130706433", "127.1") is not, so numbers in prose are left
   alone. Names are never resolved: DNS rebinding, and any public hostname that resolves to an internal
   address, are not covered. Redirects, URLs assembled from several arguments, encoded (base64, double
-  percent-encoded) URLs and addresses split by whitespace (spaces, tabs, line breaks) are not detected. The
+  percent-encoded) URLs, addresses split by spaces and bare hosts split by any whitespace are not detected. The
   file, gopher and dict schemes are reported even when the host is in allow_hosts. A URL whose host is longer
   than 1,024 bytes (no real host is) is reported unread, and so is a whole text with more than 256 findings.
   Ranges not listed (for example 198.18.0.0/15) are not reported. Default action is block.

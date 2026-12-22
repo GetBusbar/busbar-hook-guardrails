@@ -266,7 +266,8 @@ fn tokenize(
         if b == b'-' && t.get(i + 1) == Some(&b'-') {
             // MySQL reads `--` as a comment only before whitespace or a control character (`1--1` is 1 - -1).
             if standard || t.get(i + 2).is_none_or(|&c| c <= b' ') {
-                i = memchr::memchr(b'\n', &t[i..]).map_or(n, |p| i + p + 1);
+                // PostgreSQL ends a line comment at CR as well as LF.
+                i = memchr::memchr2(b'\r', b'\n', &t[i..]).map_or(n, |p| i + p + 1);
                 continue;
             }
             ambiguous = true;
@@ -1342,6 +1343,32 @@ mod tests {
         ));
         assert!(found(r#"{"query":"DELETE FROM users\nWHERE id = 5"}"#).is_empty());
         assert!(found(r#"{"query":"SELECT * FROM \"users\" WHERE id = 1"}"#).is_empty());
+    }
+
+    #[test]
+    fn double_dash_comment_ends_at_cr_or_lf() {
+        for (text, matched) in [
+            ("SELECT 1; -- note\rSELECT 2", "; -- note\rSELECT"),
+            ("SELECT 1; --note\rSELECT 2", "; --note\rSELECT"),
+            ("SELECT 1; -- note\nSELECT 2", "; -- note\nSELECT"),
+            ("SELECT 1; -- note\r\nSELECT 2", "; -- note\r\nSELECT"),
+            (
+                r#"{"query":"SELECT 1; -- note\rSELECT 2"}"#,
+                r"; -- note\rSELECT",
+            ),
+            (
+                r#"{"query":"SELECT 1; -- note\u000dSELECT 2"}"#,
+                r"; -- note\u000dSELECT",
+            ),
+        ] {
+            assert_eq!(
+                found(text),
+                vec![(V_STACK.to_owned(), matched.to_owned())],
+                "{text:?}"
+            );
+        }
+        // With no line ending the comment runs to the end of the input.
+        assert!(found("SELECT 1; -- note SELECT 2").is_empty());
     }
 
     #[test]

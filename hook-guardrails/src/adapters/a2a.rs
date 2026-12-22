@@ -224,10 +224,14 @@ impl<'b> Doc<'b> {
         self.events.get(&ev).and_then(|e| e.final_at)
     }
 
-    /// The part being read (a part's strings are contiguous in the document).
+    /// The part being read (a part's strings are contiguous in the document). A closed part is never reused: the
+    /// same index in `parts` and `content`, or in a repeated array, is another object.
     fn part(&mut self, holder: HKey, idx: u32) -> &mut Part<'b> {
         self.note_event((holder.0, holder.1));
-        let hit = matches!(self.parts.last(), Some(x) if x.holder == holder && x.idx == idx);
+        let hit = matches!(
+            self.parts.last(),
+            Some(x) if x.open_depth.is_some() && x.holder == holder && x.idx == idx
+        );
         if !hit {
             self.parts.push(Part::new(holder, idx));
         }
