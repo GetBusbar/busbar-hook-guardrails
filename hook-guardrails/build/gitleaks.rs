@@ -818,7 +818,7 @@ pub fn convert(toml: &str) -> Emitted {
             None => 0u32,
         };
         let action = if rule.path.is_some() {
-            "Action::Log"
+            "Action::Audit"
         } else {
             "Action::Block"
         };

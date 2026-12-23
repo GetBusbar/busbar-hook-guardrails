@@ -5,7 +5,7 @@
 //! 16 KiB window < 1 ms with the standard catalogue enabled.
 
 use busbar_hook_guardrails::{
-    registry, Decision, Direction, Grant, Guardrails, Input, Role, Scratch,
+    registry, Decision, Direction, EngineMeta, Grant, Guardrails, Input, Role, Scratch,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -24,7 +24,7 @@ fn all_enforced() -> Vec<u8> {
                     | "content.tool-args-schema"
             )
         })
-        .map(|d| format!("\"{}\": {{\"mode\": \"enforce\"}}", d.id))
+        .map(|d| format!("\"{}\": {{}}", d.id))
         .collect();
     format!("{{\"rules\": {{{}}}}}", rules.join(",")).into_bytes()
 }
@@ -64,6 +64,8 @@ fn bench(c: &mut Criterion) {
         release_len: None,
         is_final: true,
         deadline: None,
+        message_kind: None,
+        meta: EngineMeta::default(),
     };
     let send = Input {
         bytes: &body,
@@ -78,6 +80,8 @@ fn bench(c: &mut Criterion) {
         release_len: None,
         is_final: true,
         deadline: None,
+        message_kind: None,
+        meta: EngineMeta::default(),
     };
     // The inputs are clean text: anything but Abstain means the bench would time an early return (a parse
     // failure or a refusal) instead of the full scan.

@@ -7,7 +7,7 @@ pub mod common;
 
 use busbar_hook_guardrails::adapters::{openai_responses::ADAPTER, ParseError, Parsed};
 use busbar_hook_guardrails::{
-    Decision, Direction, Guardrails, Input, Metric, RejectReason, Role, Scratch, SpanKind,
+    Decision, Direction, Guardrails, Input, Metric, Role, Scratch, SpanKind,
 };
 use common::{kind_new_texts as texts, kind_texts, spans};
 
@@ -233,7 +233,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"rea
 #[test]
 fn request_card_is_masked_end_to_end() {
     let g =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#).expect("open");
     let body = br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"card 4111 1111 1111 1111"}]}]}"#;
     let v = g.screen(
         &Input {
@@ -249,10 +249,17 @@ fn request_card_is_masked_end_to_end() {
         &mut Scratch::default(),
     );
     match v.decision {
-        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.payment-card"),
-        other => panic!("expected block, got {other:?}"),
+        Decision::Rewrite(out) => {
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(!text.contains("4111 1111 1111 1111"), "{text}");
+            assert!(
+                text.contains("**** **** **** 1111") || text.contains("[CARD]"),
+                "{text}"
+            );
+        }
+        other => panic!("expected mask rewrite, got {other:?}"),
     }
-    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Masked));
 }
 
 #[test]

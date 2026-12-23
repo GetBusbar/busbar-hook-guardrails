@@ -207,11 +207,19 @@ pub fn collect(from: usize, edits: Edits, streams: &[Stream]) -> Vec<Edit> {
     }
     raw.retain(|e| e.start >= from);
     raw.sort_by_key(|e| (e.start, e.end));
-    // Overlaps can't happen (groups are disjoint); defensively keep the earlier edit.
+    // Merge any overlapping raw edits (can occur only when different detectors match overlapping
+    // ranges across dual-view streams such as generic SSE joined + snapshot views) so no suffix
+    // of a sensitive range is ever left unmasked.
     let mut out: Vec<Edit> = Vec::with_capacity(raw.len());
     for e in raw {
-        if out.last().is_some_and(|p| e.start < p.end) {
-            continue;
+        if let Some(p) = out.last_mut() {
+            if e.start < p.end {
+                p.end = p.end.max(e.end);
+                if !(p.with.is_empty() && e.with.is_empty()) {
+                    p.with = b"[REDACTED]".to_vec();
+                }
+                continue;
+            }
         }
         out.push(e);
     }
@@ -361,5 +369,23 @@ mod tests {
         assert!(add(&mut edits, buf, &st, 0, 3..12, Op::Mask(&m), 0..6));
         let out = splice(buf, 0, collect(0, edits, std::slice::from_ref(&st)));
         assert_eq!(out, b"abc[X]def456".to_vec());
+    }
+
+    #[test]
+    fn overlapping_raw_edits_merge_without_leaking_suffix() {
+        let buf = b"0123456789abcdef";
+        let mut edits = Edits::default();
+        edits.raw.push(Edit {
+            start: 2,
+            end: 8,
+            with: b"[A]".to_vec(),
+        });
+        edits.raw.push(Edit {
+            start: 5,
+            end: 12,
+            with: b"[B]".to_vec(),
+        });
+        let out = splice(buf, 0, collect(0, edits, &[]));
+        assert_eq!(out, b"01[REDACTED]cdef".to_vec());
     }
 }

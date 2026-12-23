@@ -21,6 +21,7 @@ pub mod anthropic;
 pub mod bedrock;
 pub mod cohere;
 pub mod gemini;
+pub mod json_generic;
 pub mod mcp;
 pub mod openai_chat;
 pub mod openai_responses;
@@ -118,10 +119,28 @@ fn is_openai_chat_alias(fmt: &str) -> bool {
         || fmt.eq_ignore_ascii_case("openai-compatible")
 }
 
-/// The adapter for a wire format (`S_WIRE_FORMAT`).
-pub fn for_format(wire_format: &str) -> Option<&'static dyn Adapter> {
-    let fmt = normalize_format_token(wire_format);
+fn is_generic_json_token(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("json") || tok.eq_ignore_ascii_case("application/json")
+}
+
+fn is_generic_mime_token(tok: &str) -> bool {
+    is_generic_json_token(tok)
+        || tok.eq_ignore_ascii_case("text/event-stream")
+        || (tok.len() > 5 && tok.as_bytes()[tok.len() - 5..].eq_ignore_ascii_case(b"+json"))
+}
+
+fn is_llm_plane(plane: &str) -> bool {
+    plane.eq_ignore_ascii_case("pools")
+        || plane.eq_ignore_ascii_case("models")
+        || plane.eq_ignore_ascii_case("llm")
+}
+
+/// Match only dedicated wire-format dialects (excluding generic MIME/JSON fallbacks).
+fn for_dedicated_format(fmt: &str, path: &str) -> Option<&'static dyn Adapter> {
     if is_openai_chat_alias(fmt) {
+        if path.ends_with("/responses") || path.contains("/responses/") {
+            return Some(&openai_responses::ADAPTER);
+        }
         return Some(&openai_chat::ADAPTER);
     }
     if fmt.eq_ignore_ascii_case("anthropic_messages")
@@ -166,20 +185,105 @@ pub fn for_format(wire_format: &str) -> Option<&'static dyn Adapter> {
     if fmt.eq_ignore_ascii_case("a2a") {
         return Some(&a2a::ADAPTER);
     }
+    if fmt.eq_ignore_ascii_case("decisions")
+        || fmt.eq_ignore_ascii_case("jev")
+        || fmt.eq_ignore_ascii_case("nanojev")
+        || fmt.eq_ignore_ascii_case("gemini-decisions")
+        || fmt.eq_ignore_ascii_case("gemini_decisions")
+        || fmt.eq_ignore_ascii_case("openai-decisions")
+        || fmt.eq_ignore_ascii_case("openai_decisions")
+        || fmt.eq_ignore_ascii_case("ag-ui")
+        || fmt.eq_ignore_ascii_case("ag_ui")
+        || fmt.eq_ignore_ascii_case("openai_realtime")
+        || fmt.eq_ignore_ascii_case("openai-realtime")
+        || fmt.eq_ignore_ascii_case("gemini_live")
+        || fmt.eq_ignore_ascii_case("gemini-live")
+    {
+        return Some(&json_generic::ADAPTER);
+    }
     if fmt.eq_ignore_ascii_case("text") || fmt.eq_ignore_ascii_case("text/plain") {
         return Some(&text::ADAPTER);
     }
     None
 }
 
+/// The adapter for a wire format (`S_WIRE_FORMAT`).
+pub fn for_format(wire_format: &str) -> Option<&'static dyn Adapter> {
+    for_format_with_path(wire_format, "")
+}
+
 /// The adapter for a wire format (`S_WIRE_FORMAT`) with request path disambiguation (e.g. OpenAI
 /// chat/compatible aliases on `/v1/responses` route to the Responses adapter).
 pub(crate) fn for_format_with_path(wire_format: &str, path: &str) -> Option<&'static dyn Adapter> {
     let fmt = normalize_format_token(wire_format);
-    if is_openai_chat_alias(fmt) && (path.ends_with("/responses") || path.contains("/responses/")) {
-        return Some(&openai_responses::ADAPTER);
+    if let Some(a) = for_dedicated_format(fmt, path) {
+        return Some(a);
     }
-    for_format(fmt)
+    if is_generic_json_token(fmt) {
+        return Some(&json_generic::ADAPTER);
+    }
+    None
+}
+
+/// Adapter selection incorporating `content_type` and plane-agnostic engine metadata hints
+/// (`P_FIELD` `plane`).
+///
+/// Precedence:
+/// 1. Explicit dedicated dialect `wire_format` (e.g. `openai`, `anthropic`, `mcp`, `a2a`, `jev`,
+///    `nanojev`, `gemini-decisions`, `openai-decisions`, `text/plain`).
+/// 2. When `wire_format` is empty, a generic MIME (`application/json`, `text/event-stream`, etc.),
+///    or matches the plane token and `plane_hint` is present: resolve `plane_hint` first (`tools`
+///    -> MCP, `agents` -> A2A, `decisions`/`streams` -> generic JSON, `pools`/`models`/`llm` ->
+///    generic JSON/SSE fallback, or plain text for `text/plain`) so dedicated plane adapters are
+///    never hijacked by generic JSON while non-textual/binary formats stay fail-closed.
+/// 3. Bare `application/json` (or empty `wire_format` with `application/json` / `text/plain`
+///    content type) fallback only when `plane_hint` did not select a dedicated adapter.
+pub(crate) fn for_format_with_context(
+    wire_format: &str,
+    path: &str,
+    content_type: &str,
+    plane_hint: &str,
+) -> Option<&'static dyn Adapter> {
+    let fmt = normalize_format_token(wire_format);
+    if let Some(a) = for_dedicated_format(fmt, path) {
+        return Some(a);
+    }
+    let ct = normalize_format_token(content_type);
+    let plane = normalize_format_token(plane_hint);
+    if !plane.is_empty() {
+        if plane.eq_ignore_ascii_case("tools") {
+            return Some(&mcp::ADAPTER);
+        }
+        if plane.eq_ignore_ascii_case("agents") {
+            return Some(&a2a::ADAPTER);
+        }
+        if plane.eq_ignore_ascii_case("decisions") || plane.eq_ignore_ascii_case("streams") {
+            return Some(&json_generic::ADAPTER);
+        }
+        if is_llm_plane(plane) {
+            let generic_or_plane_fmt = fmt.is_empty() || fmt.eq_ignore_ascii_case(plane);
+            if is_generic_mime_token(fmt)
+                || (generic_or_plane_fmt && (ct.is_empty() || is_generic_mime_token(ct)))
+            {
+                return Some(&json_generic::ADAPTER);
+            }
+            if generic_or_plane_fmt && ct.eq_ignore_ascii_case("text/plain") {
+                return Some(&text::ADAPTER);
+            }
+        }
+    }
+    if is_generic_json_token(fmt) {
+        return Some(&json_generic::ADAPTER);
+    }
+    if fmt.is_empty() {
+        if is_generic_json_token(ct) {
+            return Some(&json_generic::ADAPTER);
+        }
+        if ct.eq_ignore_ascii_case("text/plain") {
+            return Some(&text::ADAPTER);
+        }
+    }
+    None
 }
 
 /// Joins pieces that belong to one logical stream (deltas of one choice, one block) across events.
@@ -820,5 +924,169 @@ mod format_path_tests {
         assert!(ensure_sse_events(b"ret", true, false, "bad").is_err());
         assert!(ensure_sse_events(b"ret", false, false, "bad").is_ok());
         assert!(ensure_sse_events(b"{\"a\":1}", true, false, "bad").is_err());
+    }
+
+    #[test]
+    fn for_format_with_context_resolves_decisions_and_plane_precedence() {
+        let resolve = |wf: &str, ct: Option<&str>, plane: Option<&str>| {
+            for_format_with_context(wf, "", ct.unwrap_or_default(), plane.unwrap_or_default())
+                .map(Adapter::name)
+        };
+
+        // Decisions wire dialects resolve to json_generic.
+        for dialect in ["jev", "nanojev", "gemini-decisions", "openai-decisions"] {
+            assert_eq!(
+                for_format(dialect).map(Adapter::name),
+                Some("json"),
+                "for_format({dialect})"
+            );
+            assert_eq!(
+                resolve(dialect, Some("application/json"), Some("decisions")),
+                Some("json"),
+                "dialect {dialect} on decisions plane"
+            );
+        }
+
+        // Tools and agents planes are never hijacked by generic MIME/JSON or rejected on SSE.
+        assert_eq!(
+            resolve("", Some("application/json"), Some("tools")),
+            Some("mcp")
+        );
+        assert_eq!(
+            resolve("application/json", Some("application/json"), Some("tools")),
+            Some("mcp")
+        );
+        assert_eq!(
+            resolve("", Some("text/event-stream"), Some("agents")),
+            Some("a2a")
+        );
+        assert_eq!(
+            resolve(
+                "text/event-stream",
+                Some("text/event-stream"),
+                Some("tools")
+            ),
+            Some("mcp")
+        );
+        assert_eq!(
+            resolve(
+                "text/event-stream",
+                Some("text/event-stream"),
+                Some("decisions")
+            ),
+            Some("json")
+        );
+        assert_eq!(
+            resolve("", Some("text/event-stream"), Some("streams")),
+            Some("json")
+        );
+
+        // Models plane keeps generic JSON/SSE fallback cleanly while preserving dedicated dialects.
+        assert_eq!(
+            resolve("", Some("application/json"), Some("models")),
+            Some("json")
+        );
+        assert_eq!(
+            resolve("", Some("text/event-stream"), Some("models")),
+            Some("json")
+        );
+        assert_eq!(
+            resolve("openai", Some("application/json"), Some("models")),
+            Some("openai_chat")
+        );
+
+        // Bare application/json falls back to json_generic when plane_hint does not pick a dialect.
+        assert_eq!(
+            resolve("application/json", Some("application/json"), None),
+            Some("json")
+        );
+        assert_eq!(resolve("", Some("application/json"), None), Some("json"));
+        assert_eq!(resolve("", Some("text/plain"), None), Some("text"));
+
+        // Unknown wire format on an unknown plane returns None (never hijacked).
+        assert_eq!(
+            resolve("unknown-vpn", Some("application/octet-stream"), Some("vpn")),
+            None
+        );
+        assert_eq!(
+            resolve("future-plane-v9", Some("application/json"), Some("future")),
+            None
+        );
+    }
+
+    #[test]
+    fn for_format_with_context_resolves_llm_planes_and_fails_closed_on_binary() {
+        let resolve = |wf: &str, ct: &str, plane: &str| {
+            for_format_with_context(wf, "", ct, plane).map(Adapter::name)
+        };
+
+        // `pools` (plane-llm ROOT_TERM), `models`, and `llm` route generic/plane fallbacks cleanly.
+        for plane in ["pools", "POOLS", "models", "llm", "LLM"] {
+            assert_eq!(
+                resolve(plane, "application/json", plane),
+                Some("json"),
+                "plane token wire_format with JSON on {plane}"
+            );
+            assert_eq!(
+                resolve(plane, "application/json; charset=utf-8", plane),
+                Some("json"),
+                "plane token wire_format with JSON+charset on {plane}"
+            );
+            assert_eq!(
+                resolve(plane, "text/event-stream", plane),
+                Some("json"),
+                "plane token wire_format with SSE on {plane}"
+            );
+            assert_eq!(
+                resolve(plane, "", plane),
+                Some("json"),
+                "plane token wire_format with empty content-type on {plane}"
+            );
+            assert_eq!(
+                resolve(plane, "text/plain", plane),
+                Some("text"),
+                "plane token wire_format with text/plain on {plane}"
+            );
+            assert_eq!(
+                resolve("application/json", "application/json", plane),
+                Some("json"),
+                "application/json wire_format on {plane}"
+            );
+            assert_eq!(
+                resolve("application/json", "", plane),
+                Some("json"),
+                "application/json wire_format with empty content-type on {plane}"
+            );
+            assert_eq!(
+                resolve("", "application/json", plane),
+                Some("json"),
+                "empty wire_format with JSON on {plane}"
+            );
+            assert_eq!(
+                resolve("openai", "application/json", plane),
+                Some("openai_chat"),
+                "dedicated dialect keeps precedence on {plane}"
+            );
+        }
+
+        // Case-insensitive plane token match between wire_format and plane hint.
+        assert_eq!(resolve("POOLS", "application/json", "pools"), Some("json"));
+
+        // Non-textual/binary MIME and unknown wire formats remain fail-closed (None).
+        assert_eq!(resolve("pools", "application/octet-stream", "pools"), None);
+        assert_eq!(resolve("pools", "image/png", "pools"), None);
+        assert_eq!(resolve("", "application/octet-stream", "pools"), None);
+        assert_eq!(
+            resolve(
+                "application/octet-stream",
+                "application/octet-stream",
+                "pools"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve("unknown-dialect", "application/json", "pools"),
+            None
+        );
     }
 }

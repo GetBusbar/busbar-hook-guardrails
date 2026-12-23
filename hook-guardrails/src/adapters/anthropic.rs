@@ -865,6 +865,8 @@ pub(crate) fn test_gate(
         release_len: None,
         is_final: true,
         deadline: None,
+        message_kind: None,
+        meta: crate::EngineMeta::default(),
     };
     crate::Guardrails::open(settings.as_bytes())
         .expect("open")
@@ -923,7 +925,7 @@ mod tests {
 
         let body = r#"{"messages":[{"role":"user","content":"card 4111 1111 1111 1111"},{"role":"assistant","content":"Sure,"}]}"#;
         let d = test_gate(
-            r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+            r#"{"rules": {"pii.payment-card": {"action": "block"}}}"#,
             "anthropic_messages",
             Direction::Send,
             JSON,

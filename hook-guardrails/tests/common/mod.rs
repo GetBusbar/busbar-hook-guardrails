@@ -8,17 +8,17 @@ use busbar_hook_guardrails::adapters::{Adapter, Cx, ParseError, Parsed};
 use busbar_hook_guardrails::framing::crc32;
 use busbar_hook_guardrails::view::Stream;
 use busbar_hook_guardrails::{
-    Direction, Grant, Guardrails, Input, Metric, Role, SpanKind, Verdict,
+    Direction, EngineMeta, Grant, Guardrails, Input, Metric, Role, SpanKind, Verdict,
 };
 
 pub const JSON: &str = "application/json";
 pub const SSE: &str = "text/event-stream";
 pub const ES: &str = "application/vnd.amazon.eventstream";
 
-/// `pii.payment-card` enforced: its default action masks.
-pub const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
-/// `pii.payment-card` in monitor mode.
-pub const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#;
+/// `pii.payment-card` configured with `action: block` (explicit blocking gate/tap tests).
+pub const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"action": "block"}}}"#;
+/// `pii.payment-card` at its default action (`mask`); on a `tap`, counts `WouldMask`.
+pub const MONITOR_CARD: &str = r#"{"rules": {"pii.payment-card": {}}}"#;
 
 /// A `(kind, text)` span, as `kind_texts` lists them.
 pub fn s(kind: SpanKind, text: &str) -> (SpanKind, String) {
@@ -191,6 +191,8 @@ pub fn input<'a>(
         release_len: None,
         is_final: true,
         deadline: None,
+        message_kind: None,
+        meta: EngineMeta::default(),
     }
 }
 

@@ -4,15 +4,18 @@
 //! The `guardrails` hook as a droppable busbar plugin: the `cdylib` a signed tarball carries (`kind: hook`,
 //! alias `guardrails`).
 //!
-//! In 1.6.0 this plugin operates in **detect + block / shadow-audit** mode over Hook ABI revision 2
-//! (`M_ON` sync hot path, zero live stream redaction / `VERB_REWRITE`):
+//! This plugin operates over Hook ABI revision 2 (`M_ON` sync hot path) with the four-action policy model
+//! (`audit`, `block`, `mask`, `strip`), supporting inline redaction (`VERB_REWRITE`) under `Grant::Rw`:
 //!
 //! - **`STAGE_SEND` gate (`POINT_ROUTE`, `S_STAGE = STAGE_SEND`)**: screens upstream-bound wire bytes and
-//!   returns `ABSTAIN` or `REJECT` (pack/definition `mask`/`strip` defaults enforce as `block`).
+//!   executes rule actions (`audit` -> `ABSTAIN`, `mask`/`strip` -> `VERB_REWRITE` under `Grant::Rw`,
+//!   `block` -> `VERB_REJECT`), failing closed on error.
 //! - **`STAGE_OUTPUT` gate (`POINT_ROUTE`, `S_STAGE = STAGE_OUTPUT`)**: screens response wire bytes (with
-//!   optional `PRIOR_TAIL` and `S_RELEASE_LEN`) and returns `ABSTAIN` or `REJECT`.
-//! - **`POINT_NOTIFY` async tap (`STAGE_SEND` / `STAGE_OUTPUT`)**: shadow-audits traffic, always abstains,
-//!   and emits `METRIC` observations for every detected/would-block/logged/alerted/unscreened counter.
+//!   optional `PRIOR_TAIL` and `S_RELEASE_LEN`) and executes rule actions (`audit` -> `ABSTAIN`,
+//!   `mask`/`strip` -> `VERB_REWRITE` under `Grant::Rw`, `block` -> `VERB_REJECT`).
+//! - **`POINT_NOTIFY` async tap (`STAGE_SEND` / `STAGE_OUTPUT`)**: audit-only observer that always abstains
+//!   and emits `METRIC` observations (`detected`, `audited`, `would_mask`, `would_strip`, `would_block`,
+//!   and `unscreened` counters) without modifying or blocking traffic.
 //!
 //! With the `dropped-in` feature the crate exports [`PLUGIN`] as this image's ONE symbol, `busbar_plugin`,
 //! via `busbar_plugin_sdk::export!`. No `unsafe` exists in this crate.

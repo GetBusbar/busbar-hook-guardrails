@@ -1023,7 +1023,7 @@ fn anthropic_compaction_is_screened_outside_the_schema_reply() {
     assert!(!p.streams[1].meta);
 
     let g = common::open(
-        r#"{"rules":{"content.json-schema":{"mode":"enforce"}},"params":{"content.json-schema":{"default":{"type":"object"}}}}"#,
+        r#"{"rules":{"content.json-schema":{"action":"block"}},"params":{"content.json-schema":{"default":{"type":"object"}}}}"#,
     );
     let v = g.screen(
         &common::input(body, Direction::Output, Role::Gate, "anthropic", JSON),
@@ -1053,17 +1053,16 @@ fn anthropic_stream_unknown_delta_is_screened_and_stop_reason_ignored() {
 #[test]
 fn opaque_reject_and_pass_end_to_end_on_gate_and_tap() {
     let g_reject = Guardrails::open(
-        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"action": "block"}}}"#,
     )
     .expect("open");
     let g_pass = Guardrails::open(
-        br#"{"opaque": "pass", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        br#"{"opaque": "pass", "rules": {"pii.payment-card": {"action": "block"}}}"#,
     )
     .expect("open");
-    let g_tap = Guardrails::open(
-        br#"{"opaque": "reject", "rules": {"pii.email": {"mode": "monitor", "action": "log"}}}"#,
-    )
-    .expect("open");
+    let g_tap =
+        Guardrails::open(br#"{"opaque": "reject", "rules": {"pii.email": {"action": "audit"}}}"#)
+            .expect("open");
 
     let image_req = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
     let mut scratch = Scratch::default();

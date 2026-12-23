@@ -197,6 +197,15 @@ fn nibble(b: u8) -> Option<u8> {
 }
 
 /// A 64-digit hex string (either case) as 32 bytes.
+/// Constant-time 32-byte digest comparison (Shadow Crypto P1-3 fix; matches SDK `ct_eq` barrier).
+#[inline(never)]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| {
+        core::hint::black_box(acc | core::hint::black_box(x ^ y))
+    });
+    core::hint::black_box(diff) == 0
+}
+
 fn parse_digest(s: &str) -> Option<[u8; 32]> {
     let b = s.as_bytes();
     if b.len() != 64 {
@@ -857,7 +866,7 @@ impl Instance {
             let Some(digest) = sha256.and_then(|f| f(&buf)) else {
                 return false;
             };
-            if digest != *expected {
+            if !ct_eq_32(&digest, expected) {
                 return false;
             }
         }
@@ -891,9 +900,10 @@ impl ModuleInstance for Instance {
         // digest here, failing closed when no host SHA-256 digester is provided.
         if !from_structured_tool {
             if let Some(pins) = &self.pins {
-                let matched = sha256
-                    .and_then(|f| f(cx.decoded))
-                    .is_some_and(|digest| pins.values().any(|p| *p == digest));
+                let matched = sha256.and_then(|f| f(cx.decoded)).is_some_and(|digest| {
+                    pins.values()
+                        .fold(false, |found, p| found | ct_eq_32(&digest, p))
+                });
                 if !matched {
                     out.push(whole(text, cx.decoded, PINNING, 1.0));
                 }
@@ -1421,6 +1431,19 @@ mod tests {
                 "{doc}"
             );
             assert!(sse(&doc).is_empty(), "sse {doc}");
+        }
+    }
+
+    #[test]
+    fn ct_eq_32_checks_every_byte_and_bit() {
+        let base = [0xA5u8; 32];
+        assert!(ct_eq_32(&base, &base));
+        for i in 0..32 {
+            for bit in 0..8 {
+                let mut diff = base;
+                diff[i] ^= 1u8 << bit;
+                assert!(!ct_eq_32(&base, &diff), "byte {i} bit {bit}");
+            }
         }
     }
 }

@@ -1,28 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 id: coding-agents
 title: Coding agents
-summary: "Block secrets and server-side request forgery, and watch shell, path and injection risks."
+summary: "Block or mask secrets and server-side request forgery, and audit shell, path and injection risks."
 helps_with: [OWASP LLM02, OWASP LLM06]
-default_mode: enforce
 settings:
   split_finding: block
 does_not_cover:
-  - "No live redaction. Enforcing findings block even on signed output. Request history is logged by default."
   - "Semantic prompt injection, obfuscated shell commands and DNS rebinding."
-  - "Long streamed tool arguments without whole mode."
+  - "Long streamed tool arguments without whole delivery."
   - "A blocked user turn refuses the request until the user changes it."
 rules:
   secrets.gitleaks: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
-  secrets.gitleaks/freemius-secret-key: { action: log }
-  secrets.gitleaks/hashicorp-tf-password: { action: log }
-  secrets.gitleaks/kubernetes-secret-yaml: { action: log }
-  secrets.gitleaks/nuget-config-password: { action: log }
+  secrets.gitleaks/freemius-secret-key: { action: audit }
+  secrets.gitleaks/hashicorp-tf-password: { action: audit }
+  secrets.gitleaks/kubernetes-secret-yaml: { action: audit }
+  secrets.gitleaks/nuget-config-password: { action: audit }
   secrets.db-uri: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
   secrets.jwt-bearer: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
   secrets.private-key/full: { action: block, action_by_kind: { tool_result: mask, tool_args: mask, tool_call: mask, assistant: mask, reasoning: mask, tool_description: mask, agent_message: mask, transcript: mask, url: mask } }
   secrets.private-key/header: {}
   agent.ssrf: { action: block }
-  agent.shell: { action: log }
-  agent.path: { action: log }
-  injection.tool-result: { action: log }
-  injection.tool-description/heuristics: { action: log }
+  agent.shell: { action: audit }
+  agent.path: { action: audit }
+  injection.tool-result: { action: audit }
+  injection.tool-description/heuristics: { action: audit }

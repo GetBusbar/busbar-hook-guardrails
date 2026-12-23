@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The small shared vocabulary: directions, roles, span kinds, modes and actions.
+//! The small shared vocabulary: directions, roles, message kinds, span kinds, and actions.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,9 +18,9 @@ pub enum Direction {
 /// How this instance was attached (DESIGN §2.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// Inline, fail closed: may mask, strip or block.
+    /// Inline, fail closed: may audit, mask, strip, or block.
     Gate,
-    /// A copy after release: counts only, never changes traffic.
+    /// Off-path observer (default): audits only, never modifies or blocks traffic.
     Tap,
 }
 
@@ -29,8 +29,17 @@ pub enum Role {
 pub enum Grant {
     /// May read, may not rewrite.
     Ro,
-    /// May rewrite.
+    /// May read and rewrite (`mask` / `strip`).
     Rw,
+}
+
+/// Framed message kind reported by the engine via `S_MESSAGE_KIND`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MessageKind {
+    /// UTF-8 / textual message frame.
+    Text,
+    /// Opaque binary frame (e.g. WebRTC / realtime audio, binary WS).
+    Binary,
 }
 
 /// What a span of text is (GUARDRAILS §2).
@@ -91,28 +100,16 @@ impl SpanKind {
     }
 }
 
-/// Monitor counts only; enforce acts (GUARDRAILS §1.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// Count what would happen (`would_*`); never act.
-    #[default]
-    Monitor,
-    /// Act.
-    Enforce,
-}
-
-/// What to do with a finding. Ordered by strength: `Off < Log < Alert < Mask < Strip < Block`.
+/// What to do with a finding. Ordered by strength: `Off < Audit < Mask < Strip < Block`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     /// Not run.
     Off,
-    /// Counted.
-    Log,
-    /// Counted and raised as an alert.
-    Alert,
-    /// Replaced by the definition's placeholder.
+    /// Observe and record finding without modifying or blocking traffic.
+    #[serde(alias = "log", alias = "alert")]
+    Audit,
+    /// Replaced by the definition's placeholder or partial mask.
     Mask,
     /// Removed.
     Strip,
@@ -121,13 +118,13 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether this action changes traffic when enforced.
+    /// Whether this action changes or blocks traffic at a gate.
     #[inline]
     pub fn enforcing(self) -> bool {
         matches!(self, Action::Mask | Action::Strip | Action::Block)
     }
 
-    /// Whether this action edits bytes.
+    /// Whether this action edits wire bytes.
     #[inline]
     pub fn edits(self) -> bool {
         matches!(self, Action::Mask | Action::Strip)

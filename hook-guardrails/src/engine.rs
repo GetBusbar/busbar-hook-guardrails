@@ -9,21 +9,22 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::adapters::{self, Cx, Parsed};
-use crate::compile::{compile, resolved_mode, Compiled};
+use crate::compile::{compile, Compiled};
 use crate::def::{Definition, PackDef};
 use crate::framing::Framing;
 use crate::modules::{CallCx, ModuleOutcome, Sha256Fn};
 use crate::registry;
+use crate::rewrite::{self, Edits, Op};
 use crate::scan::{
     scan_stream_with_whole_and_modules, Finding, ModuleError, ModuleErrorKind,
     Scratch as ScanScratch, StreamJob,
 };
-use crate::settings::{BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding};
-use crate::types::{Action, Direction, Grant, Mode, Role, SpanKind};
+use crate::settings::{
+    BlockScope, Opaque, Scope, Settings, SignedFinding, SplitFinding, UnsupportedFormat,
+};
+use crate::types::{Action, Direction, Grant, MessageKind, Role, SpanKind};
 use crate::verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreened, Verdict};
-#[cfg(test)]
-use crate::view::RawPiece;
-use crate::view::{Enc, Stream};
+use crate::view::{Enc, RawPiece, Stream};
 
 /// Core retains this many released wire bytes in PRIOR_TAIL (GUARDRAILS §5, DESIGN D10).
 const PRIOR_TAIL_BYTES: usize = 16 * 1024;
@@ -38,6 +39,19 @@ pub enum DocumentReplay {
     Unavailable,
 }
 
+/// Plane-agnostic origin/destination metadata hints supplied by the engine (`P_FIELD`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineMeta<'a> {
+    /// Plane kind/term hint (e.g. `models`, `tools`, `agents`, `decisions`, `streams`).
+    pub plane: &'a str,
+    /// Upstream provider or member identifier, when known.
+    pub provider: &'a str,
+    /// Origin boundary hint (e.g. `client`, `plane:models`, `upstream:openai`).
+    pub origin: &'a str,
+    /// Destination boundary hint (e.g. `upstream:openai`, `client`).
+    pub destination: &'a str,
+}
+
 /// One call's input: the wire bytes and core's facts (DESIGN §2.2).
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
@@ -45,7 +59,7 @@ pub struct Input<'a> {
     pub bytes: &'a [u8],
     /// `send` or `output`.
     pub direction: Direction,
-    /// Gate (inline) or tap (copy after release).
+    /// Gate (inline) or tap (audit-only observer).
     pub role: Role,
     /// `S_GRANT`.
     pub grant: Grant,
@@ -67,6 +81,10 @@ pub struct Input<'a> {
     pub is_final: bool,
     /// From `S_DEADLINE_MS`.
     pub deadline: Option<Instant>,
+    /// Optional framed message kind from `S_MESSAGE_KIND` (`Text` or `Binary`).
+    pub message_kind: Option<MessageKind>,
+    /// Engine-supplied plane-agnostic origin/destination metadata hints (`P_FIELD`).
+    pub meta: EngineMeta<'a>,
 }
 
 impl Input<'_> {
@@ -92,42 +110,25 @@ pub struct Guardrails {
     settings: Settings,
     pack: Option<PackDef>,
     scope: Scope,
-    compiled: [OnceLock<Result<Compiled, String>>; 4],
+    compiled: [OnceLock<Result<Compiled, String>>; 2],
 }
 
-fn slot(role: Role, dir: Direction) -> usize {
-    match (role, dir) {
-        (Role::Gate, Direction::Send) => 0,
-        (Role::Gate, Direction::Output) => 1,
-        (Role::Tap, Direction::Send) => 2,
-        (Role::Tap, Direction::Output) => 3,
+fn slot(dir: Direction) -> usize {
+    match dir {
+        Direction::Send => 0,
+        Direction::Output => 1,
     }
 }
 
 impl Guardrails {
-    /// Open from the settings document in 1.6.0 detect + block / shadow-audit mode (zero live redaction /
-    /// `VERB_REWRITE` across both shipped artifacts).
+    /// Open from the settings document.
     ///
-    /// Every pattern, validator and module named is compiled here, so a bad setting fails at open, never on
-    /// traffic. Explicit operator `mask` / `strip` actions in `rules` are rejected at open so the settings
-    /// contract and runtime match; pack and definition `mask` / `strip` defaults enforce as `block` at a gate
-    /// and shadow-audit at a tap.
+    /// Every pattern, validator, and module named is compiled eagerly for both directions (`send` and `output`)
+    /// so a bad setting fails at open, never on traffic. Actions are `audit`, `mask`, `strip`, `block` (plus
+    /// `off` to disable); execution role (`tap` = audit-only vs `gate` = inline) comes from how Busbar mounts
+    /// the hook.
     pub fn open(settings_json: &[u8]) -> Result<Guardrails, String> {
         let settings = Settings::parse(settings_json)?;
-        for (key, rule) in &settings.rules {
-            if matches!(rule.action, Some(Action::Mask | Action::Strip)) {
-                return Err(format!(
-                    "settings: rules.{key}.action: mask/strip redaction is not enabled in 1.6.0 (use off, log, alert, or block)"
-                ));
-            }
-            for (kind, action) in &rule.action_by_kind {
-                if matches!(action, Action::Mask | Action::Strip) {
-                    return Err(format!(
-                        "settings: rules.{key}.action_by_kind.{kind:?}: mask/strip redaction is not enabled in 1.6.0 (use off, log, alert, or block)"
-                    ));
-                }
-            }
-        }
         let cat = registry::catalogue()?;
         settings.check(&cat.definitions)?;
         let pack = match &settings.pack {
@@ -140,7 +141,6 @@ impl Guardrails {
                     .ok_or_else(|| format!("settings: unknown pack {id}"))?,
             ),
         };
-        let mode = resolved_mode(&cat.definitions, &settings, pack.as_ref())?;
         let scope = Scope::resolve(&settings.scope, pack.as_ref().map(|p| &p.settings));
         let g = Guardrails {
             defs: &cat.definitions,
@@ -149,35 +149,20 @@ impl Guardrails {
             scope,
             compiled: Default::default(),
         };
-        // Compile only the matching role at open (enforce -> gate, monitor -> tap), cutting boot
-        // memory and compile time in half while failing closed if invoked under the opposite role.
-        let roles: &[Role] = match mode {
-            Some(Mode::Enforce) => &[Role::Gate],
-            Some(Mode::Monitor) => &[Role::Tap],
-            None => &[Role::Tap, Role::Gate],
-        };
-        for &role in roles {
-            for dir in [Direction::Send, Direction::Output] {
-                g.compiled_for(role, dir).map_err(Clone::clone)?;
-            }
+        for dir in [Direction::Send, Direction::Output] {
+            g.compiled_for(dir).map_err(Clone::clone)?;
         }
         Ok(g)
     }
 
-    /// Alias for [`Guardrails::open`]: 1.6.0 always runs in detect + block / shadow-audit mode.
-    pub fn open_block_only(settings_json: &[u8]) -> Result<Guardrails, String> {
-        Self::open(settings_json)
-    }
-
-    fn compiled_for(&self, role: Role, dir: Direction) -> Result<&Compiled, &String> {
-        self.compiled[slot(role, dir)]
+    fn compiled_for(&self, dir: Direction) -> Result<&Compiled, &String> {
+        self.compiled[slot(dir)]
             .get_or_init(|| {
                 compile(
                     self.defs,
                     &self.settings,
                     self.pack.as_ref(),
                     &self.scope,
-                    role,
                     dir,
                 )
             })
@@ -213,7 +198,7 @@ impl Guardrails {
         document_replay: DocumentReplay,
     ) -> Verdict {
         let mut counts = Vec::new();
-        let decision = match self.compiled_for(input.role, input.direction) {
+        let decision = match self.compiled_for(input.direction) {
             Ok(c) => self.screen_with(c, input, sha256, document_replay, scratch, &mut counts),
             Err(_) => {
                 counts.push(Count {
@@ -272,24 +257,48 @@ impl Guardrails {
             return Decision::Abstain;
         }
 
+        // Explicit binary frame (e.g. WebRTC audio, binary WS message): apply opaque policy without parsing.
+        if input.message_kind == Some(MessageKind::Binary) {
+            count(counts, Metric::Unscreened(Unscreened::Binary), None);
+            return if gate && self.scope.opaque == Opaque::Reject {
+                Decision::Reject(RejectReason::Opaque)
+            } else {
+                Decision::Abstain
+            };
+        }
+
         // Adapter.
-        let adapter = match adapters::for_format_with_path(input.wire_format, input.path) {
+        let adapter = match adapters::for_format_with_context(
+            input.wire_format,
+            input.path,
+            input.content_type,
+            input.meta.plane,
+        ) {
             Some(a) => a,
             None => {
-                if is_textual(input.content_type) {
-                    count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
-                    return if gate {
-                        Decision::Reject(RejectReason::UnknownFormat)
+                if !is_textual(input.content_type) {
+                    count(counts, Metric::Unscreened(Unscreened::Binary), None);
+                    return if gate && self.scope.opaque == Opaque::Reject {
+                        Decision::Reject(RejectReason::Opaque)
                     } else {
                         Decision::Abstain
                     };
                 }
-                count(counts, Metric::Unscreened(Unscreened::Binary), None);
-                return if gate && self.scope.opaque == Opaque::Reject {
-                    Decision::Reject(RejectReason::Opaque)
-                } else {
-                    Decision::Abstain
-                };
+                match self.scope.unsupported_format {
+                    UnsupportedFormat::Text => &adapters::text::ADAPTER,
+                    UnsupportedFormat::Pass => {
+                        count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
+                        return Decision::Abstain;
+                    }
+                    UnsupportedFormat::Reject => {
+                        count(counts, Metric::Unscreened(Unscreened::UnknownFormat), None);
+                        return if gate {
+                            Decision::Reject(RejectReason::UnknownFormat)
+                        } else {
+                            Decision::Abstain
+                        };
+                    }
+                }
             }
         };
 
@@ -668,28 +677,26 @@ impl Guardrails {
             None
         };
 
-        // Whole-call findings: no range to edit, so any enforcing action blocks. They belong to no single
-        // kind: the strongest action across the variant's kinds applies.
+        // Whole-call findings: no range to edit, so any enforcing action blocks at a gate. They belong to
+        // no single kind: the strongest action across the variant's kinds applies.
         for (vi, gid) in &whole {
             let v = &c.variants[*vi as usize];
-            let (mode, action) = v
+            let action = v
                 .resolved
                 .per_kind
                 .iter()
                 .copied()
-                .max_by_key(|(m, a)| (*a, *m == Mode::Enforce))
-                .unwrap_or((Mode::Monitor, Action::Off));
+                .max()
+                .unwrap_or(Action::Off);
             count(counts, Metric::Detected, Some(gid));
-            match (mode, action) {
-                (Mode::Enforce, a) if a.enforcing() => {
-                    if gate {
-                        count(counts, Metric::Blocked, Some(gid));
-                        return Decision::Reject(RejectReason::Blocked(gid.clone()));
-                    }
-                    // A tap never blocks (and carries no enforce-mode variant: compile).
-                    count(counts, Metric::WouldBlock, Some(gid));
+            if action.enforcing() {
+                if gate {
+                    count(counts, Metric::Blocked, Some(gid));
+                    return Decision::Reject(RejectReason::Blocked(gid.clone()));
                 }
-                (_, a) => count_soft(counts, dir, mode, a, gid),
+                count(counts, Metric::WouldBlock, Some(gid));
+            } else if action == Action::Audit {
+                count(counts, Metric::Audited, Some(gid));
             }
         }
 
@@ -707,6 +714,56 @@ impl Guardrails {
                 }
             }
             f.sort_by_key(|x| (x.stream, x.start, x.end));
+            // Drop duplicate findings for the same variant whose raw wire pieces are fully
+            // covered by a kept finding on a different stream (e.g. generic SSE emitting both
+            // a joined stream and per-event snapshots over the same wire bytes), preferring
+            // the widest span (and joined stream on ties) while preserving partial overlaps
+            // so `rewrite::collect` can union their edits without exposing any suffix.
+            if f.len() > 1 && parsed.streams.len() > 1 {
+                let pieces: Vec<_> = f
+                    .iter()
+                    .map(|x| parsed.streams[x.stream as usize].raw_pieces(x.start, x.end))
+                    .collect();
+                let widths: Vec<usize> = pieces
+                    .iter()
+                    .map(|ps| ps.iter().map(|p| (p.2 - p.1) as usize).sum())
+                    .collect();
+                let mut order: Vec<usize> = (0..f.len()).collect();
+                order.sort_by_key(|&i| {
+                    (
+                        std::cmp::Reverse(widths[i]),
+                        f[i].stream,
+                        f[i].start,
+                        f[i].end,
+                    )
+                });
+                let mut kept_by_var: HashMap<u32, Vec<usize>> = HashMap::new();
+                let mut keep = vec![false; f.len()];
+                for i in order {
+                    if pieces[i].is_empty() {
+                        keep[i] = true;
+                        continue;
+                    }
+                    let covered_by_other_stream = kept_by_var.get(&f[i].var).is_some_and(|list| {
+                        list.iter().any(|&j| {
+                            f[j].stream != f[i].stream
+                                && pieces[i]
+                                    .iter()
+                                    .all(|p| pieces[j].iter().any(|q| q.1 <= p.1 && p.2 <= q.2))
+                        })
+                    });
+                    if !covered_by_other_stream {
+                        keep[i] = true;
+                        kept_by_var.entry(f[i].var).or_default().push(i);
+                    }
+                }
+                let mut idx = 0usize;
+                f.retain(|_| {
+                    let k = keep[idx];
+                    idx += 1;
+                    k
+                });
+            }
             for (idx, x) in f.iter().enumerate() {
                 match groups.last_mut() {
                     Some(g) if g.stream == x.stream && x.start < g.end => {
@@ -730,6 +787,16 @@ impl Guardrails {
         } else {
             prefix_len
         };
+        // ... and nothing in a trailing frame cut off by the end of the window: it can't be rebuilt either.
+        let editable_to = if framing == Framing::EventStream && !groups.is_empty() {
+            crate::framing::whole_frames_end(buf, editable_from)
+        } else {
+            buf.len()
+        };
+        let mut edits = Edits::default();
+        // Where a degraded window's strings are, built on its first edit.
+        let mut raw_json: Option<RawJson> = None;
+
         for g in &groups {
             let st = &parsed.streams[g.stream as usize];
             let kind = st.kind;
@@ -808,36 +875,22 @@ impl Guardrails {
             let lv = &c.variants[label.var as usize];
             let gid = lv.gid.clone();
 
-            // Strongest enforcing action among enforce-mode members; monitor members only count.
+            // Strongest enforcing action (`mask` < `strip` < `block`) among members; `audit` only counts.
             let mut act: Option<(Action, u32)> = None;
             for m in members {
                 let v = &c.variants[m.var as usize];
-                let (mode, a) = v.resolved.per_kind[kind.idx()];
-                if mode == Mode::Enforce && a.enforcing() && act.is_none_or(|(x, _)| a > x) {
+                let a = v.resolved.per_kind[kind.idx()];
+                if a.enforcing() && act.is_none_or(|(x, _)| a > x) {
                     act = Some((a, m.var));
                 }
             }
 
             let Some((action, avar)) = act else {
-                // Nothing enforce-mode enforcing. Monitor-mode findings count what enforcing would do (GUARDRAILS
-                // §3 rule 4): the strongest monitor-mode action among the members, for that member's guardrail.
-                // A label that only logs or alerts counts its own outcome too.
+                // Audit-only finding (`Action::Audit`): record without modifying or blocking traffic.
                 if counted && !held {
                     count(counts, Metric::Detected, Some(&gid));
-                    let mut mon: Option<(Action, u32)> = None;
-                    for m in members {
-                        let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
-                        if mode == Mode::Monitor && a.enforcing() && mon.is_none_or(|(x, _)| a > x)
-                        {
-                            mon = Some((a, m.var));
-                        }
-                    }
-                    let (mode, a) = lv.resolved.per_kind[kind.idx()];
-                    if let Some((ma, mv)) = mon {
-                        count(counts, would(ma), Some(&c.variants[mv as usize].gid));
-                    }
-                    if mon.is_none() || !a.enforcing() {
-                        count_soft(counts, dir, mode, a, &gid);
+                    if lv.resolved.per_kind[kind.idx()] == Action::Audit {
+                        count(counts, Metric::Audited, Some(&gid));
                     }
                 }
                 continue;
@@ -846,23 +899,18 @@ impl Guardrails {
             let agid = av.gid.clone();
 
             if !gate {
-                // Taps never act. Taps carry no enforce-mode variant (compile), so this only guards against one.
+                // Taps are strictly audit-only observers: never modify or block traffic.
                 if counted && !held {
                     count(counts, Metric::Detected, Some(&gid));
                     count(counts, would(action), Some(&agid));
+                    if lv.resolved.per_kind[kind.idx()] == Action::Audit {
+                        count(counts, Metric::Audited, Some(&gid));
+                    }
                 }
                 continue;
             }
-            // 1.6.0 ships detect + block / shadow-audit only: pack/definition mask & strip defaults
-            // enforce as block at a gate (never emitting VERB_REWRITE).
-            let action = if matches!(action, Action::Mask | Action::Strip) {
-                Action::Block
-            } else {
-                action
-            };
             // Evaluate `block_scope` before signed-span handling so `block_scope: all` blocks on signed
-            // history spans too (a block edits nothing), while `block_scope: new` shadow-audits history
-            // spans and emits shadow counts cleanly.
+            // history spans too (a block edits nothing), while `block_scope: new` audits history spans.
             let block_applies =
                 st.new || dir != Direction::Send || self.scope.block_scope == BlockScope::All;
             if action == Action::Block && !block_applies {
@@ -871,23 +919,46 @@ impl Guardrails {
                     if st.signed {
                         count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
                     }
-                    count(counts, Metric::Logged, Some(&agid));
+                    count(counts, Metric::Audited, Some(&agid));
                 }
                 continue;
             }
-            if st.signed && self.scope.signed_finding == SignedFinding::Block {
-                count(counts, Metric::Detected, Some(&gid));
-                count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
-                count(counts, Metric::Blocked, Some(&agid));
-                return Decision::Reject(RejectReason::Signed(agid));
+            // Signed spans cannot be edited without invalidating provider signatures.
+            // - Under `signed_finding: block`, an enforcing finding in a signed span rejects with `Signed`
+            //   when `block_scope` applies (`block_applies`), and audits otherwise (signed request history
+            //   under `block_scope: new`).
+            // - Under `signed_finding: audit` (default), `block` still blocks (it edits nothing), while
+            //   `mask`/`strip` audit the finding and leave the signed bytes untouched.
+            if st.signed {
+                if self.scope.signed_finding == SignedFinding::Block {
+                    if block_applies {
+                        count(counts, Metric::Detected, Some(&gid));
+                        count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                        count(counts, Metric::Blocked, Some(&agid));
+                        return Decision::Reject(RejectReason::Signed(agid));
+                    }
+                    if counted && !held {
+                        count(counts, Metric::Detected, Some(&gid));
+                        count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                        count(counts, Metric::Audited, Some(&agid));
+                    }
+                    continue;
+                }
+                if action.edits() {
+                    if counted && !held {
+                        count(counts, Metric::Detected, Some(&gid));
+                        count(counts, Metric::Unscreened(Unscreened::Signed), Some(&agid));
+                        count(counts, Metric::Audited, Some(&agid));
+                    }
+                    continue;
+                }
             }
             // The action applies over the union of the enforcing members' spans (GUARDRAILS §3 rule 3), never over
-            // text only a logging or monitor-mode member widened the group to, so those spans alone decide whether
-            // the finding straddles released context.
+            // text only an audit-only member widened the group to.
             let mut ranges: Vec<(usize, usize)> = Vec::new();
             for m in members {
-                let (mode, a) = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
-                if mode != Mode::Enforce || !a.enforcing() {
+                let a = c.variants[m.var as usize].resolved.per_kind[kind.idx()];
+                if !a.enforcing() {
                     continue;
                 }
                 match ranges.last_mut() {
@@ -895,13 +966,22 @@ impl Guardrails {
                     _ => ranges.push((m.start, m.end)),
                 }
             }
-            let mut lo = usize::MAX;
+            let (mut lo, mut hi) = (usize::MAX, 0usize);
             for &(s, e) in &ranges {
                 for p in st.raw_pieces(s, e) {
                     lo = lo.min(p.1 as usize);
+                    hi = hi.max(p.2 as usize);
                 }
             }
-            let straddles = lo < editable_from;
+            // An AWS event-stream frame cut off by the end of the window can't be rebuilt, so no edit can reach
+            // into it. A finding in the held-back tail whose cut frame starts there too leads the next window, where
+            // that frame is whole, and is handled there; otherwise the part in it is handled as split.
+            let cut = action.edits() && hi > editable_to;
+            let release_end = prefix_len + release_len;
+            if cut && holdback_follows && lo >= release_end && editable_to >= release_end {
+                continue;
+            }
+            let straddles = lo < editable_from || cut;
             if straddles && self.scope.split_finding == SplitFinding::Block {
                 count(counts, Metric::Detected, Some(&gid));
                 count(
@@ -912,25 +992,112 @@ impl Guardrails {
                 count(counts, Metric::Blocked, Some(&agid));
                 return Decision::Reject(RejectReason::Split(agid));
             }
-            if action == Action::Block {
-                count(counts, Metric::Detected, Some(&gid));
-                if straddles {
-                    // Part of the value was already released before the block.
-                    count(
-                        counts,
-                        Metric::Unscreened(Unscreened::SplitUnmasked),
-                        Some(&agid),
-                    );
+            match action {
+                Action::Block => {
+                    count(counts, Metric::Detected, Some(&gid));
+                    if straddles {
+                        // Part of the value was already released before the block.
+                        count(
+                            counts,
+                            Metric::Unscreened(Unscreened::SplitUnmasked),
+                            Some(&agid),
+                        );
+                    }
+                    count(counts, Metric::Blocked, Some(&agid));
+                    return Decision::Reject(RejectReason::Blocked(agid));
                 }
-                count(counts, Metric::Blocked, Some(&agid));
-                return Decision::Reject(RejectReason::Blocked(agid));
+                Action::Mask | Action::Strip => {
+                    if input.grant == Grant::Ro {
+                        return Decision::Fail(FailReason::Grant);
+                    }
+                    // A raw-scanned (degraded) JSON window: an edit that cuts an escape, covers a quote or lies
+                    // outside a string would leave invalid JSON, so the gate fails closed instead.
+                    if parsed.degraded {
+                        let json: &RawJson = raw_json.get_or_insert_with(|| RawJson::new(buf));
+                        if !ranges.iter().all(|&(s, e)| {
+                            raw_edit_safe(buf, &st.raw_pieces(s, e), prefix_len, json)
+                        }) {
+                            return Decision::Fail(FailReason::Malformed);
+                        }
+                    }
+                    let op = if action == Action::Mask {
+                        Op::Mask(&av.mask)
+                    } else {
+                        Op::Strip
+                    };
+                    let mut edited = false;
+                    for &(s, e) in &ranges {
+                        edited |= rewrite::add(
+                            &mut edits,
+                            buf,
+                            st,
+                            g.stream,
+                            s..e,
+                            op,
+                            editable_from..editable_to,
+                        );
+                    }
+                    // Prevent masked/stripped output values from leaking through unedited logprob tokens.
+                    // Check before recording Masked/Stripped so metrics report Blocked for the rejection.
+                    if edited && dir == Direction::Output && parsed.has_logprobs {
+                        count(counts, Metric::Detected, Some(&gid));
+                        if straddles {
+                            count(
+                                counts,
+                                Metric::Unscreened(Unscreened::SplitUnmasked),
+                                Some(&agid),
+                            );
+                        }
+                        count(counts, Metric::Blocked, Some(&agid));
+                        return Decision::Reject(RejectReason::Logprobs);
+                    }
+                    // Edited now, so never seen again: counted now, the holdback included. Masked (stripped) is
+                    // counted only when a piece was actually edited.
+                    if counted {
+                        count(counts, Metric::Detected, Some(&gid));
+                        if straddles {
+                            count(
+                                counts,
+                                Metric::Unscreened(Unscreened::SplitUnmasked),
+                                Some(&agid),
+                            );
+                        }
+                        if edited {
+                            count(
+                                counts,
+                                if action == Action::Mask {
+                                    Metric::Masked
+                                } else {
+                                    Metric::Stripped
+                                },
+                                Some(&agid),
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
         if let Some(gid) = budget_exhausted_gid {
             return Decision::Fail(FailReason::BudgetExhausted(gid));
         }
-        Decision::Abstain
+        if edits.is_empty() {
+            return Decision::Abstain;
+        }
+        // Prevent masked/stripped output values from leaking through unedited logprob tokens.
+        if dir == Direction::Output && parsed.has_logprobs {
+            return Decision::Reject(RejectReason::Logprobs);
+        }
+        let list = rewrite::collect(editable_from, edits, &parsed.streams);
+        if framing == Framing::EventStream {
+            // Edited frames carry new lengths and CRCs; an edit that can't be reframed fails closed.
+            return match crate::framing::rebuild_event_stream(buf, prefix_len, &list) {
+                Ok(x) => Decision::Rewrite(x),
+                Err(_) => Decision::Fail(FailReason::Malformed),
+            };
+        }
+        Decision::Rewrite(rewrite::splice(buf, prefix_len, list))
     }
 }
 
@@ -1042,7 +1209,7 @@ fn degraded_blocks_enforcing(
                     .resolved
                     .per_kind
                     .iter()
-                    .any(|&(mode, act)| mode == Mode::Enforce && act.enforcing())
+                    .any(|&act| act.enforcing())
             })
     });
     if structured_module_enforcing {
@@ -1052,13 +1219,8 @@ fn degraded_blocks_enforcing(
     // `ToolDescription`, `ToolResult`) and does not enforce on the degraded fallback kind would be
     // silently skipped when `parsed.streams` degrades to raw `User`/`Assistant` text.
     c.variants.iter().any(|v| {
-        let enforces_any = v
-            .resolved
-            .per_kind
-            .iter()
-            .any(|&(mode, act)| mode == Mode::Enforce && act.enforcing());
-        let (fb_mode, fb_act) = v.resolved.per_kind[fallback_kind.idx()];
-        let enforces_fallback = fb_mode == Mode::Enforce && fb_act.enforcing();
+        let enforces_any = v.resolved.per_kind.iter().any(|&act| act.enforcing());
+        let enforces_fallback = v.resolved.per_kind[fallback_kind.idx()].enforcing();
         enforces_any && !enforces_fallback
     })
 }
@@ -1069,21 +1231,6 @@ fn would(a: Action) -> Metric {
         Action::Strip => Metric::WouldStrip,
         _ => Metric::WouldMask,
     }
-}
-
-fn count_soft(counts: &mut Vec<Count>, dir: Direction, mode: Mode, a: Action, gid: &Arc<str>) {
-    let metric = match (mode, a) {
-        (_, Action::Off) => return,
-        (_, Action::Log) => Metric::Logged,
-        (Mode::Monitor, Action::Alert) => Metric::WouldAlert,
-        (Mode::Enforce, Action::Alert) => Metric::Alerted,
-        (_, a) => would(a),
-    };
-    counts.push(Count {
-        metric,
-        guardrail: Some(gid.clone()),
-        direction: dir,
-    });
 }
 
 fn is_textual(ct: &str) -> bool {
@@ -1135,7 +1282,6 @@ fn raw_window(buf: &[u8], prefix_len: usize, kind: SpanKind, open: bool) -> Stre
 /// Where the strings of a raw-scanned JSON window are. The window starts mid-document, so whether its first byte
 /// is inside a string is inferred: outside strings, JSON holds only structure, numbers and literals. When both
 /// readings (or neither) fit, it is unknown.
-#[cfg(test)]
 struct RawJson {
     /// Offsets of the unescaped quotes.
     quotes: Vec<usize>,
@@ -1143,7 +1289,6 @@ struct RawJson {
     starts_inside: Option<bool>,
 }
 
-#[cfg(test)]
 impl RawJson {
     fn new(buf: &[u8]) -> RawJson {
         let mut quotes = Vec::new();
@@ -1206,7 +1351,6 @@ impl RawJson {
 
 /// Whether reading `quotes` as the window's unescaped quotes fits JSON. Region k runs between quote k-1 and quote
 /// k; if the first byte is outside a string, even regions are outside, and must hold only bytes JSON allows there.
-#[cfg(test)]
 fn fits(buf: &[u8], quotes: &[usize], first_outside: bool) -> bool {
     let mut start = 0;
     for k in 0..=quotes.len() {
@@ -1221,7 +1365,6 @@ fn fits(buf: &[u8], quotes: &[usize], first_outside: bool) -> bool {
 }
 
 /// A byte JSON allows outside strings: whitespace, structure, numbers and the letters of `true`, `false`, `null`.
-#[cfg(test)]
 fn json_outside(b: u8) -> bool {
     b.is_ascii_digit() || b" \t\n\r{}[],:-+.eEtrufalsn".contains(&b)
 }
@@ -1230,7 +1373,6 @@ fn json_outside(b: u8) -> bool {
 /// released context and never edited. No edited piece may start or end inside an escape, contain an unescaped
 /// quote (it could cover structure), or lie outside a string (a bare number or literal). Whole escapes inside a
 /// piece are replaced with it and are safe.
-#[cfg(test)]
 fn raw_edit_safe(buf: &[u8], pieces: &[RawPiece], from: usize, json: &RawJson) -> bool {
     pieces
         .iter()
@@ -1245,14 +1387,12 @@ fn raw_edit_safe(buf: &[u8], pieces: &[RawPiece], from: usize, json: &RawJson) -
 }
 
 /// The number of consecutive backslashes right before `at`.
-#[cfg(test)]
 fn backslashes_before(buf: &[u8], at: usize) -> usize {
     buf[..at].iter().rev().take_while(|&&b| b == b'\\').count()
 }
 
 /// Whether offset `at` falls strictly inside a JSON escape: right after an escaping backslash, or inside the
 /// `u` and four hex digits of a `\uXXXX` escape.
-#[cfg(test)]
 fn inside_escape(buf: &[u8], at: usize) -> bool {
     if at == 0 {
         return false;
@@ -1298,24 +1438,10 @@ mod tests {
 
     #[test]
     fn open_compiles_every_slot() {
-        let g = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
+        let g = Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#)
             .expect("open");
-        assert!(g.compiled[slot(Role::Gate, Direction::Send)]
-            .get()
-            .is_some());
-        assert!(g.compiled[slot(Role::Gate, Direction::Output)]
-            .get()
-            .is_some());
-        assert!(g.compiled[slot(Role::Tap, Direction::Send)].get().is_none());
-        let t = Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#)
-            .expect("open");
-        assert!(t.compiled[slot(Role::Tap, Direction::Send)].get().is_some());
-        assert!(t.compiled[slot(Role::Tap, Direction::Output)]
-            .get()
-            .is_some());
-        assert!(t.compiled[slot(Role::Gate, Direction::Send)]
-            .get()
-            .is_none());
+        assert!(g.compiled[slot(Direction::Send)].get().is_some());
+        assert!(g.compiled[slot(Direction::Output)].get().is_some());
     }
 
     #[test]

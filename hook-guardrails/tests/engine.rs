@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use busbar_hook_guardrails::framing::crc32;
 use busbar_hook_guardrails::{
-    Decision, Direction, FailReason, Grant, Guardrails, Input, Metric, RejectReason, Role, Scratch,
-    Unscreened, Verdict,
+    Decision, Direction, EngineMeta, FailReason, Grant, Guardrails, Input, MessageKind, Metric,
+    RejectReason, Role, Scratch, Unscreened, Verdict,
 };
 use common::{has_metric as has, input, ENFORCE_CARD, JSON, MONITOR_CARD, SSE};
 
@@ -224,17 +224,18 @@ fn tap_never_changes_traffic_and_counts_would_mask() {
     assert!(v.counts.iter().any(|c| c.metric == Metric::WouldMask));
 }
 
-/// Strict 1:1 rule: monitor is tap, enforce is gate. Mixing monitor and enforce in one hook
-/// instance is refused at open, and calling an enforce instance at Role::Tap (or a monitor
-/// instance at Role::Gate) fails closed instead of silently dropping rules.
+/// Role (`tap` vs `gate`) is determined strictly by the host hook attachment, not by a per-rule
+/// `mode` setting. Legacy `mode` / `default_mode` keys are refused at open, and one compiled
+/// instance serves both `Role::Gate` (enforcing actions inline) and `Role::Tap` (audit-only).
 #[test]
-fn strict_tap_monitor_and_gate_enforce_rejects_mixed_and_mismatched_roles() {
-    let mixed = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce"}, "pii.email": {"mode": "monitor", "action": "log"}}}"#,
+fn same_instance_serves_both_tap_and_gate_roles() {
+    assert!(
+        Guardrails::open(br#"{"default_mode": "enforce"}"#).is_err(),
+        "legacy default_mode must be refused at open"
     );
     assert!(
-        mixed.is_err(),
-        "mixed monitor+enforce config must be refused at open"
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).is_err(),
+        "legacy per-rule mode must be refused at open"
     );
 
     let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
@@ -254,7 +255,13 @@ fn strict_tap_monitor_and_gate_enforce_rejects_mixed_and_mismatched_roles() {
         ),
         &mut Scratch::default(),
     );
+    assert!(matches!(
+        gate.decision,
+        Decision::Reject(RejectReason::Blocked(_))
+    ));
     assert!(card(&gate, Metric::Detected), "{:?}", gate.counts);
+    assert!(card(&gate, Metric::Blocked), "{:?}", gate.counts);
+
     let tap = g.screen(
         &input(
             body,
@@ -266,38 +273,14 @@ fn strict_tap_monitor_and_gate_enforce_rejects_mixed_and_mismatched_roles() {
         &mut Scratch::default(),
     );
     assert_eq!(tap.decision, Decision::Abstain);
-    assert!(
-        tap.counts
-            .iter()
-            .any(|c| c.metric == Metric::Unscreened(Unscreened::ModuleError)),
-        "calling an enforce-only instance at Role::Tap must record Unscreened::ModuleError: {:?}",
-        tap.counts
-    );
-
-    let mon = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
-    let mismatched_gate = mon.screen(
-        &input(
-            body,
-            Direction::Send,
-            Role::Gate,
-            "openai_chat",
-            "application/json",
-        ),
-        &mut Scratch::default(),
-    );
-    assert!(
-        matches!(mismatched_gate.decision, Decision::Fail(_)),
-        "calling a monitor-only instance at Role::Gate must fail closed: {:?}",
-        mismatched_gate.decision
-    );
+    assert!(card(&tap, Metric::Detected), "{:?}", tap.counts);
+    assert!(card(&tap, Metric::WouldBlock), "{:?}", tap.counts);
 }
 
 #[test]
 fn block_in_history_shadow_audits_block_in_new_turn_refuses() {
-    let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
-    )
-    .expect("open");
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "block"}}}"#).expect("open");
     let history = br#"{"messages":[{"role":"user","content":"4111111111111111"},{"role":"assistant","content":"ok"},{"role":"user","content":"thanks"}]}"#;
     let v = g.screen(
         &input(
@@ -311,7 +294,7 @@ fn block_in_history_shadow_audits_block_in_new_turn_refuses() {
     );
     assert_eq!(v.decision, Decision::Abstain);
     assert!(v.counts.iter().any(|c| c.metric == Metric::Detected));
-    assert!(v.counts.iter().any(|c| c.metric == Metric::Logged));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Audited));
     let new = br#"{"messages":[{"role":"assistant","content":"ok"},{"role":"user","content":"4111111111111111"}]}"#;
     let v = g.screen(
         &input(
@@ -331,10 +314,8 @@ fn block_in_history_shadow_audits_block_in_new_turn_refuses() {
 
 #[test]
 fn logprobs_request_is_refused_when_configured() {
-    let g = Guardrails::open(
-        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
-    )
-    .expect("open");
+    let g = Guardrails::open(br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {}}}"#)
+        .expect("open");
     let body = br#"{"logprobs":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let v = g.screen(
         &input(
@@ -350,8 +331,8 @@ fn logprobs_request_is_refused_when_configured() {
 }
 
 #[test]
-fn ro_grant_blocks_cleanly_without_needing_rw() {
-    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+fn ro_grant_blocks_cleanly_and_mask_requires_rw_grant() {
+    let g_block = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
     let body = br#"{"messages":[{"role":"user","content":"4111111111111111"}]}"#;
     let mut i = input(
         body,
@@ -361,11 +342,28 @@ fn ro_grant_blocks_cleanly_without_needing_rw() {
         "application/json",
     );
     i.grant = Grant::Ro;
-    let v = g.screen(&i, &mut Scratch::default());
+    let v = g_block.screen(&i, &mut Scratch::default());
     assert!(matches!(
         v.decision,
         Decision::Reject(RejectReason::Blocked(_))
     ));
+
+    let g_mask =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#).expect("open");
+    let v_ro = g_mask.screen(&i, &mut Scratch::default());
+    assert_eq!(v_ro.decision, Decision::Fail(FailReason::Grant));
+
+    i.grant = Grant::Rw;
+    let v_rw = g_mask.screen(&i, &mut Scratch::default());
+    match v_rw.decision {
+        Decision::Rewrite(ref bytes) => {
+            let text = std::str::from_utf8(bytes).expect("utf8");
+            assert!(text.contains("************1111"), "{text}");
+            assert!(!text.contains("4111111111111111"), "{text}");
+        }
+        other => panic!("expected Rewrite under Grant::Rw, got {other:?}"),
+    }
+    assert!(has(&v_rw, Metric::Masked), "{:?}", v_rw.counts);
 }
 
 #[test]
@@ -414,7 +412,7 @@ fn anthropic_thinking_is_signed_and_blocked_without_editing() {
 #[test]
 fn tap_counts_a_whole_call_finding_as_would_block() {
     let g = Guardrails::open(
-        br#"{"rules": {"content.size": {"mode": "monitor"}}, "params": {"content.size": {"max_body_bytes": 10}}}"#,
+        br#"{"rules": {"content.size": {}}, "params": {"content.size": {"max_body_bytes": 10}}}"#,
     )
     .expect("open");
     let body = br#"{"messages":[{"role":"user","content":"hello there"}]}"#;
@@ -439,8 +437,8 @@ fn history_findings_are_shadow_audited_under_block_scope_new() {
     assert!(!has(&v, Metric::Masked), "{:?}", v.counts);
     assert!(!has(&v, Metric::Blocked), "{:?}", v.counts);
     assert!(has(&v, Metric::Detected), "{:?}", v.counts);
-    assert!(has(&v, Metric::Logged), "{:?}", v.counts);
-    // A tap carries the card only in monitor mode (R7), and counts no history finding either.
+    assert!(has(&v, Metric::Audited), "{:?}", v.counts);
+    // A tap counts no history finding either.
     let g = Guardrails::open(MONITOR_CARD.as_bytes()).expect("open");
     let v = g.screen(
         &chat_input(body, Direction::Send, Role::Tap, "application/json"),
@@ -500,10 +498,8 @@ fn gate_blocks_an_open_stream_match_that_is_released_now() {
 
 #[test]
 fn degraded_window_blocks_secret_without_json_splice() {
-    let g = Guardrails::open(
-        br#"{"rules": {"secrets.db-uri/keyvalue": {"mode": "enforce", "action": "block"}}}"#,
-    )
-    .expect("open");
+    let g = Guardrails::open(br#"{"rules": {"secrets.db-uri/keyvalue": {"action": "block"}}}"#)
+        .expect("open");
     let mut i = chat_input(
         br#"jdbc url password=abc\"x and more"}}]}"#,
         Direction::Output,
@@ -521,7 +517,7 @@ fn degraded_window_blocks_secret_without_json_splice() {
 #[test]
 fn unedited_finding_in_the_holdback_is_counted_once_by_the_window_that_releases_it() {
     let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block", "action_by_kind": {"reasoning": "log"}}}}"#,
+        br#"{"rules": {"pii.payment-card": {"action": "block", "action_by_kind": {"reasoning": "audit"}}}}"#,
     )
     .expect("open");
     let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"card 4111 1111 1111 1111 ok\"}}]}\n\n";
@@ -535,21 +531,22 @@ fn unedited_finding_in_the_holdback_is_counted_once_by_the_window_that_releases_
     i.release_len = Some(5);
     let v = g.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Abstain);
-    assert!(!has(&v, Metric::Logged), "{:?}", v.counts);
+    assert!(!has(&v, Metric::Audited), "{:?}", v.counts);
     // The held-back bytes lead the next (here: final) window, which counts the finding.
     i.is_final = true;
     i.release_len = None;
     let v = g.screen(&i, &mut Scratch::default());
-    assert!(has(&v, Metric::Logged), "{:?}", v.counts);
+    assert!(has(&v, Metric::Audited), "{:?}", v.counts);
 }
 
 #[test]
 fn bad_settings_fail_at_open() {
     for bad in [
-        r#"{"rulez": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        r#"{"rulez": {"pii.payment-card": {}}}"#,
         r#"{"split_findng": "block"}"#,
-        r#"{"rules": {"pii.payment_card": {"mode": "enforce"}}}"#,
-        r#"{"rules": {"pii.payment-card": {"mode": "enforce", "threshold": 2.0}}}"#,
+        r#"{"rules": {"pii.payment_card": {}}}"#,
+        r#"{"rules": {"pii.payment-card": {"threshold": 2.0}}}"#,
+        r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
         r#"{"params": {"no.such-guardrail": {}}}"#,
     ] {
         assert!(Guardrails::open(bad.as_bytes()).is_err(), "{bad}");
@@ -558,10 +555,8 @@ fn bad_settings_fail_at_open() {
 
 #[test]
 fn guardrail_scoped_family_key_enforces_its_rules() {
-    let g = Guardrails::open(
-        br#"{"rules": {"secrets.gitleaks/@cloud": {"mode": "enforce", "action": "block"}}}"#,
-    )
-    .expect("open");
+    let g = Guardrails::open(br#"{"rules": {"secrets.gitleaks/@cloud": {"action": "block"}}}"#)
+        .expect("open");
     let key = "AKIA{-}Z7VRSQ5TJN2XMPLQ".replace("{-}", "");
     let body = format!(r#"{{"messages":[{{"role":"user","content":"my key {key} here"}}]}}"#);
     let v = g.screen(
@@ -583,7 +578,7 @@ fn guardrail_scoped_family_key_enforces_its_rules() {
 #[test]
 fn glob_threshold_override_applies() {
     let g =
-        Guardrails::open(br#"{"rules": {"pii.ca-sin/*": {"mode": "enforce", "threshold": 0.4}}}"#)
+        Guardrails::open(br#"{"rules": {"pii.ca-sin/*": {"action": "block", "threshold": 0.4}}}"#)
             .expect("open");
     // No context word: base confidence 0.5, below the definition's 0.8 but above the override.
     let body = br#"{"messages":[{"role":"user","content":"ref 193 456 787 ok"}]}"#;
@@ -598,19 +593,22 @@ fn glob_threshold_override_applies() {
     );
 }
 
-/// R11: a monitor-mode variant whose action is `alert` counts `would_alert`, never `alerted`.
+/// `action: audit` abstains on both tap and gate while counting `detected` and `audited`.
 #[test]
-fn monitor_alert_counts_would_alert() {
-    let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "monitor", "action": "alert"}}}"#,
-    )
-    .expect("open");
+fn audit_action_audits_without_blocking_on_tap_and_gate() {
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "audit"}}}"#).expect("open");
     let body = br#"{"messages":[{"role":"user","content":"card 4111 1111 1111 1111"}]}"#;
-    let mut i = out_input(body, Role::Tap, "openai_chat", "application/json");
-    i.direction = Direction::Send;
-    let v = g.screen(&i, &mut Scratch::default());
-    assert!(has(&v, Metric::WouldAlert), "{:?}", v.counts);
-    assert!(!has(&v, Metric::Alerted), "{:?}", v.counts);
+    for role in [Role::Tap, Role::Gate] {
+        let mut i = out_input(body, role, "openai_chat", "application/json");
+        i.direction = Direction::Send;
+        let v = g.screen(&i, &mut Scratch::default());
+        assert_eq!(v.decision, Decision::Abstain, "{role:?}");
+        assert!(has(&v, Metric::Detected), "{role:?} {:?}", v.counts);
+        assert!(has(&v, Metric::Audited), "{role:?} {:?}", v.counts);
+        assert!(!has(&v, Metric::Blocked), "{role:?} {:?}", v.counts);
+        assert!(!has(&v, Metric::WouldBlock), "{role:?} {:?}", v.counts);
+    }
 }
 
 /// R12: a tap on a plain-text unit sees a value split across two windows whole through PRIOR_TAIL.
@@ -776,12 +774,12 @@ fn tap_windows(
 
 #[test]
 fn plain_tap_settles_a_trailing_domain_dot_on_empty_final() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     for tail_at_start in [false, true] {
         for (body, expected) in [("john@acme.co.", (0, 1)), ("john@acme.co. ", (1, 0))] {
             let (before, after) =
                 tap_windows(&g, "text", "text/plain", body, body.len(), tail_at_start);
-            for metric in [Metric::Detected, Metric::Logged] {
+            for metric in [Metric::Detected, Metric::Audited] {
                 assert_eq!(
                     (n(&before, metric), n(&after, metric)),
                     expected,
@@ -794,7 +792,7 @@ fn plain_tap_settles_a_trailing_domain_dot_on_empty_final() {
 
 #[test]
 fn plain_tap_waits_for_a_complete_utf8_domain_separator_or_delimiter() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     let first = "john@acme.co";
     for (ch, rest) in [('．', "uk now"), ('－', "uk.org now"), ('！', " now")] {
         let body = format!("{first}{ch}{rest}");
@@ -802,7 +800,7 @@ fn plain_tap_waits_for_a_complete_utf8_domain_separator_or_delimiter() {
             for tail_at_start in [false, true] {
                 let (before, after) =
                     tap_windows(&g, "text", "text/plain", &body, cut, tail_at_start);
-                for metric in [Metric::Detected, Metric::Logged] {
+                for metric in [Metric::Detected, Metric::Audited] {
                     assert_eq!(
                         (n(&before, metric), n(&after, metric)),
                         (0, 1),
@@ -816,13 +814,13 @@ fn plain_tap_waits_for_a_complete_utf8_domain_separator_or_delimiter() {
 
 #[test]
 fn chat_tap_settles_a_snapshot_email_at_the_content_quote() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     let body = r#"{"choices":[{"message":{"content":"john@acme.co."}}]}"#;
     let quote = body.rfind('"').unwrap();
     for cut in quote..=body.len() {
         let (before, after) = tap_windows(&g, "openai_chat", JSON, body, cut, true);
         let expected = if cut == quote { (0, 1) } else { (1, 0) };
-        for metric in [Metric::Detected, Metric::Logged] {
+        for metric in [Metric::Detected, Metric::Audited] {
             assert_eq!(
                 (n(&before, metric), n(&after, metric)),
                 expected,
@@ -834,7 +832,7 @@ fn chat_tap_settles_a_snapshot_email_at_the_content_quote() {
 
 #[test]
 fn responses_tap_settles_an_email_when_an_escaped_delimiter_finishes() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     let first = r#"data: {"type":"response.output_text.done","text":"john@acme.co."#;
     for escape in [r"\u0020", r"\n", r"\u3000"] {
         let body = format!("{first}{escape}\"}}\n\n");
@@ -842,7 +840,7 @@ fn responses_tap_settles_an_email_when_an_escaped_delimiter_finishes() {
         for cut in first.len()..=end {
             let (before, after) = tap_windows(&g, "openai_responses", SSE, &body, cut, true);
             let expected = if cut < end { (0, 1) } else { (1, 0) };
-            for metric in [Metric::Detected, Metric::Logged] {
+            for metric in [Metric::Detected, Metric::Audited] {
                 assert_eq!(
                     (n(&before, metric), n(&after, metric)),
                     expected,
@@ -855,7 +853,7 @@ fn responses_tap_settles_an_email_when_an_escaped_delimiter_finishes() {
 
 #[test]
 fn responses_tap_counts_a_delta_email_once_across_completion_type_splits() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     let first = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"john@acme.co.\"}\n\n";
     let body = format!("{first}data: {{\"type\":\"response.completed\"}}\n\n");
     let end = body.rfind('"').unwrap();
@@ -863,7 +861,7 @@ fn responses_tap_counts_a_delta_email_once_across_completion_type_splits() {
         for tail_at_start in [false, true] {
             let (before, after) =
                 tap_windows(&g, "openai_responses", SSE, &body, cut, tail_at_start);
-            for metric in [Metric::Detected, Metric::Logged] {
+            for metric in [Metric::Detected, Metric::Audited] {
                 assert_eq!(n(&before, metric) + n(&after, metric), 1, "cut {cut}");
                 if cut < end {
                     assert_eq!(n(&before, metric), 0, "cut {cut}");
@@ -875,7 +873,7 @@ fn responses_tap_counts_a_delta_email_once_across_completion_type_splits() {
 
 #[test]
 fn responses_tap_counts_a_deferred_email_when_the_snapshot_string_closes() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     let first = r#"data: {"type":"response.output_text.done","text":"john@acme.co."#;
     let body = format!("{first}\"}}\n\n");
     for cut in first.len()..=body.len() {
@@ -883,7 +881,7 @@ fn responses_tap_counts_a_deferred_email_when_the_snapshot_string_closes() {
             let (before, after) =
                 tap_windows(&g, "openai_responses", SSE, &body, cut, tail_at_start);
             let expected = if cut == first.len() { (0, 1) } else { (1, 0) };
-            for metric in [Metric::Detected, Metric::Logged] {
+            for metric in [Metric::Detected, Metric::Audited] {
                 assert_eq!(
                     (n(&before, metric), n(&after, metric)),
                     expected,
@@ -1050,7 +1048,7 @@ fn anthropic_tap_counts_a_card_joined_only_when_the_trailing_index_arrives() {
 fn anthropic_tap_waits_for_the_left_word_boundary_of_a_pending_delta() {
     let g = Guardrails::open(
         br#"{
-            "rules": {"content.keywords": {"mode": "monitor"}},
+            "rules": {"content.keywords": {}},
             "params": {"content.keywords": {"lists": {"words": ["art"]}}}
         }"#,
     )
@@ -1074,7 +1072,7 @@ fn anthropic_tap_waits_for_the_left_word_boundary_of_a_pending_delta() {
 
 #[test]
 fn anthropic_tap_counts_only_the_assembled_email_after_a_late_index() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     let first = concat!(
         "data: {\"index\":0,\"delta\":{\"text\":\"contact john\"}}\n\n",
         "data: {\"delta\":{\"text\":\"doe@acme.io now\"},",
@@ -1082,7 +1080,7 @@ fn anthropic_tap_counts_only_the_assembled_email_after_a_late_index() {
     let body = format!("{first}\"index\":0}}\n\n");
     for tail_at_start in [false, true] {
         let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
-        for metric in [Metric::Detected, Metric::Logged] {
+        for metric in [Metric::Detected, Metric::Audited] {
             assert_eq!((n(&before, metric), n(&after, metric)), (0, 1));
         }
     }
@@ -1090,7 +1088,7 @@ fn anthropic_tap_counts_only_the_assembled_email_after_a_late_index() {
 
 #[test]
 fn anthropic_tap_counts_an_email_once_across_a_pending_domain_label() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     let prefix = "data: {\"index\":0,\"delta\":{\"text\":\"john@acme.co.\"}}\n\n";
     let first = format!("{prefix}data: {{\"delta\":{{\"text\":\"uk now\"}},");
     for index in [0, 1] {
@@ -1098,7 +1096,7 @@ fn anthropic_tap_counts_an_email_once_across_a_pending_domain_label() {
         for cut in prefix.len()..=first.len() {
             for tail_at_start in [false, true] {
                 let (before, after) = anthropic_tap_windows(&g, &body, cut, tail_at_start);
-                for metric in [Metric::Detected, Metric::Logged] {
+                for metric in [Metric::Detected, Metric::Audited] {
                     assert_eq!(
                         (n(&before, metric), n(&after, metric)),
                         (0, 1),
@@ -1112,7 +1110,7 @@ fn anthropic_tap_counts_an_email_once_across_a_pending_domain_label() {
 
 #[test]
 fn anthropic_tap_defers_normalised_domain_separators() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     for (separator, extension) in [("．", "uk now"), ("－", "uk.org now")] {
         let first =
             format!("data: {{\"index\":0,\"delta\":{{\"text\":\"john@acme.co{separator}\"}}}}\n\n");
@@ -1120,7 +1118,7 @@ fn anthropic_tap_defers_normalised_domain_separators() {
             let body =
                 format!("{first}data: {{\"index\":0,\"delta\":{{\"text\":\"{suffix}\"}}}}\n\n");
             let (before, after) = anthropic_tap_windows(&g, &body, first.len(), false);
-            for metric in [Metric::Detected, Metric::Logged] {
+            for metric in [Metric::Detected, Metric::Audited] {
                 assert_eq!(
                     (n(&before, metric), n(&after, metric)),
                     (0, 1),
@@ -1133,7 +1131,7 @@ fn anthropic_tap_defers_normalised_domain_separators() {
 
 #[test]
 fn anthropic_tap_waits_for_an_email_after_a_leading_separator() {
-    let g = Guardrails::open(br#"{"rules":{"pii.email":{"mode":"monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules":{"pii.email":{}}}"#).expect("open");
     for sep in [".", "+", "-", "%"] {
         let first = format!(
             "data: {{\"index\":0,\"delta\":{{\"text\":\"contact john\"}}}}\n\n\
@@ -1143,7 +1141,7 @@ fn anthropic_tap_waits_for_an_email_after_a_leading_separator() {
             let body = format!("{first}\"index\":{index}}}\n\n");
             for tail_at_start in [false, true] {
                 let (before, after) = anthropic_tap_windows(&g, &body, first.len(), tail_at_start);
-                for metric in [Metric::Detected, Metric::Logged] {
+                for metric in [Metric::Detected, Metric::Audited] {
                     assert_eq!(
                         (n(&before, metric), n(&after, metric)),
                         (0, 1),
@@ -1158,7 +1156,7 @@ fn anthropic_tap_waits_for_an_email_after_a_leading_separator() {
 fn assert_anthropic_word_replay(data: &str, suffix: &str, expected: usize) {
     let g = Guardrails::open(
         br#"{
-            "rules": {"content.keywords": {"mode": "monitor"}},
+            "rules": {"content.keywords": {}},
             "params": {"content.keywords": {"lists": {"words": ["art", "other"]}}}
         }"#,
     )
@@ -1217,7 +1215,7 @@ fn anthropic_tap_counts_a_later_metadata_field_once_after_reclassification() {
 fn anthropic_gate_screens_a_partial_delta_in_context_before_release() {
     let g = Guardrails::open(
         br#"{
-            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "rules": {"content.keywords": {"action": "block"}},
             "params": {"content.keywords": {"lists": {"words": ["art"]}}}
         }"#,
     )
@@ -1255,7 +1253,7 @@ fn anthropic_gate_screens_a_partial_delta_in_context_before_release() {
 fn anthropic_gate_blocks_a_settled_word_before_a_held_pending_delta() {
     let g = Guardrails::open(
         br#"{
-            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "rules": {"content.keywords": {"action": "block"}},
             "params": {"content.keywords": {"lists": {"words": ["art"]}}}
         }"#,
     )
@@ -1374,19 +1372,19 @@ fn monitor_member_that_is_not_the_label_counts_would() {
         v.counts
     );
     assert_eq!(
-        n_for(&v, Metric::Logged, "content.custom-regex"),
+        n_for(&v, Metric::Audited, "content.custom-regex"),
         1,
         "{:?}",
         v.counts
     );
 }
 
-/// R104: enforcing member blocks with its own guardrail id even when a logging member overlaps it.
+/// R104: enforcing member blocks with its own guardrail id even when an auditing member overlaps it.
 #[test]
 fn block_uses_enforcing_member() {
     let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce"},
-            "content.code": {"mode": "enforce", "action": "log", "action_by_kind": {"tool_result": "block"}}}}"#,
+        br#"{"rules": {"pii.payment-card": {"action": "block"},
+            "content.code": {"action": "audit", "action_by_kind": {"tool_result": "block"}}}}"#,
     )
     .expect("open");
     let body = b"here:\n```rust\nlet card = \"4111 1111 1111 1111\";\n```\nbye";
@@ -1406,7 +1404,7 @@ fn block_uses_enforcing_member() {
 #[test]
 fn whole_call_modules_honour_the_deadline() {
     let g = Guardrails::open(
-        br#"{"rules": {"content.size": {"mode": "enforce"}}, "params": {"content.size": {"max_body_bytes": 100000}}}"#,
+        br#"{"rules": {"content.size": {}}, "params": {"content.size": {"max_body_bytes": 100000}}}"#,
     )
     .expect("open");
     let mut i = out_input(
@@ -1421,11 +1419,6 @@ fn whole_call_modules_honour_the_deadline() {
     assert_eq!(v.decision, Decision::Fail(FailReason::Deadline));
     assert_eq!(n(&v, Metric::Unscreened(Unscreened::Deadline)), 1);
 
-    // A tap carries content.size only in monitor mode (R7).
-    let g = Guardrails::open(
-        br#"{"rules": {"content.size": {"mode": "monitor"}}, "params": {"content.size": {"max_body_bytes": 100000}}}"#,
-    )
-    .expect("open");
     i.role = Role::Tap;
     let v = g.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Abstain);
@@ -1481,8 +1474,8 @@ fn event_stream_value_in_a_released_frame_is_split_not_malformed() {
 fn a_logging_member_in_released_context_does_not_make_a_finding_split() {
     let settings = |split: &str| {
         format!(
-            r#"{{"split_finding": "{split}", "rules": {{"pii.payment-card": {{"mode": "enforce"}},
-                "content.custom-regex": {{"mode": "enforce", "action": "log", "action_by_kind": {{"tool_result": "block"}}}}}},
+            r#"{{"split_finding": "{split}", "rules": {{"pii.payment-card": {{"action": "block"}},
+                "content.custom-regex": {{"action": "audit", "action_by_kind": {{"tool_result": "block"}}}}}},
                 "params": {{"content.custom-regex": {{"patterns": [{{"id": "pay", "regex": "pay [0-9 ]{{19}}"}}]}}}}}}"#
         )
     };
@@ -1592,7 +1585,7 @@ fn event_stream_card_in_a_released_cut_frame_blocks_not_malformed() {
 
     for settings in [
         ENFORCE_CARD,
-        r#"{"split_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        r#"{"split_finding": "block", "rules": {"pii.payment-card": {"action": "block"}}}"#,
     ] {
         let v = screen(settings);
         assert!(
@@ -1609,7 +1602,7 @@ fn event_stream_card_in_a_released_cut_frame_blocks_not_malformed() {
 /// `signed_finding: log`; a block edits nothing, so it isn't only logged.
 #[test]
 fn a_block_in_new_signed_output_is_enforced() {
-    let g = Guardrails::open(br#"{"rules": {"secrets.private-key": {"mode": "enforce"}}}"#)
+    let g = Guardrails::open(br#"{"rules": {"secrets.private-key": {"action": "block"}}}"#)
         .expect("open");
     let header = concat!("-----BEGIN OPENSSH PRIV", "ATE KEY-----");
     let body = format!(
@@ -1790,7 +1783,7 @@ fn masked_is_not_counted_when_nothing_was_edited() {
 #[test]
 fn signed_history_is_not_blocked_under_signed_finding_block() {
     let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}, "signed_finding": "block"}"#,
+        br#"{"rules": {"pii.payment-card": {"action": "mask"}}, "signed_finding": "block"}"#,
     )
     .expect("open");
     let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"card 4111 1111 1111 1111","signature":"c2ln"},{"type":"text","text":"ok"}]},{"role":"user","content":"thanks"}]}"#;
@@ -1833,7 +1826,7 @@ fn signed_history_is_not_blocked_under_signed_finding_block() {
 #[test]
 fn content_size_counts_messages_not_parts() {
     let g = Guardrails::open(
-        br#"{"rules": {"content.size": {"mode": "enforce"}}, "params": {"content.size": {"max_messages": 1}}}"#,
+        br#"{"rules": {"content.size": {}}, "params": {"content.size": {"max_messages": 1}}}"#,
     )
     .expect("open");
     let body = br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"},{"type":"text","text":"three"}]}]}"#;
@@ -1849,12 +1842,10 @@ fn content_size_counts_messages_not_parts() {
     assert_eq!(v.decision, Decision::Abstain, "{:?}", v.counts);
 }
 
-const DENY_DELETE: &str = r#"{"rules": {"agent.tool-acl": {"mode": "enforce"}},
+const DENY_DELETE: &str = r#"{"rules": {"agent.tool-acl": {"action": "block"}},
     "params": {"agent.tool-acl": {"deny": ["delete_*"]}}}"#;
 
-/// The same deny list in monitor mode: the variant a tap carries (R7).
-const DENY_DELETE_MONITOR: &str = r#"{"rules": {"agent.tool-acl": {"mode": "monitor"}},
-    "params": {"agent.tool-acl": {"deny": ["delete_*"]}}}"#;
+const DENY_DELETE_MONITOR: &str = DENY_DELETE;
 
 fn tool_call(name: &str) -> String {
     format!(
@@ -1915,8 +1906,7 @@ fn tool_acl_does_not_recount_an_event_in_the_released_context() {
 /// the opening of the answer, so it is not a refusal. The same text opening a response is.
 #[test]
 fn refusal_is_not_looked_for_at_a_resync_point() {
-    let g =
-        Guardrails::open(br#"{"rules": {"content.refusal": {"mode": "monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules": {"content.refusal": {}}}"#).expect("open");
     let bytes = delta("I am unable to verify this figure, so treat it as an estimate.");
     let first = g.screen(
         &sse_tail_input(bytes.as_bytes(), Role::Tap, b""),
@@ -1953,13 +1943,12 @@ fn action_by_kind_opts_in_a_kind_the_definition_does_not_list() {
         "/mcp",
     );
 
-    let off =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+    let off = Guardrails::open(br#"{"rules": {"pii.payment-card": {}}}"#).expect("open");
     let v = off.screen(&i, &mut Scratch::default());
     assert_eq!(v.decision, Decision::Abstain, "{:?}", v.counts);
 
     let on = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action_by_kind": {"tool_args": "block"}}}}"#,
+        br#"{"rules": {"pii.payment-card": {"action_by_kind": {"tool_args": "block"}}}}"#,
     )
     .expect("open");
     let v = on.screen(&i, &mut Scratch::default());
@@ -1997,10 +1986,8 @@ fn documented_settings_keys_are_accepted_or_refused_clearly() {
 /// `split_finding: count`.
 #[test]
 fn a_straddling_block_counts_split_unmasked() {
-    let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
-    )
-    .expect("open");
+    let g =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "block"}}}"#).expect("open");
     let e = delta("card 4111 1111 1111 1111 thanks");
     let cut = e.find("1111 1111 1111").expect("cut");
     let (part, rest) = e.split_at(cut);
@@ -2029,10 +2016,8 @@ fn a_straddling_block_counts_split_unmasked() {
 
 #[test]
 fn output_gate_refuses_logprobs_across_adapters_when_configured() {
-    let g = Guardrails::open(
-        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
-    )
-    .expect("open");
+    let g = Guardrails::open(br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {}}}"#)
+        .expect("open");
     let cases: &[(&str, &[u8])] = &[
         (
             "gemini",
@@ -2100,7 +2085,7 @@ fn sse_done_prefix_with_trailing_payload_fails_closed_across_adapters() {
 #[test]
 fn mcp_utf8_bom_prefixed_sse_and_json_are_screened() {
     let g = Guardrails::open(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action_by_kind": {"tool_result": "block"}}}}"#,
+        br#"{"rules": {"pii.payment-card": {"action_by_kind": {"tool_result": "block"}}}}"#,
     )
     .expect("open");
     let sse = b"data: \xEF\xBB\xBF{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"4111 1111 1111 1111\"}]}}\n\n";
@@ -2152,7 +2137,7 @@ fn mcp_tool_pinning_end_to_end_rejects_renamed_and_altered_schema_tools() {
         .collect();
     let cfg = serde_json::json!({
         "rules": {
-            "injection.tool-description": {"mode": "enforce", "action": "block"}
+            "injection.tool-description": {"action": "block"}
         },
         "params": {
             "injection.tool-description": {
@@ -2211,9 +2196,7 @@ fn mcp_tool_pinning_end_to_end_rejects_renamed_and_altered_schema_tools() {
 
 #[test]
 fn large_nfkc_stable_cjk_stream_normalises_and_detects_accurately() {
-    let g =
-        Guardrails::open(br#"{"rules": {"pii.email": {"mode": "enforce", "action": "block"}}}"#)
-            .expect("open");
+    let g = Guardrails::open(br#"{"rules": {"pii.email": {"action": "block"}}}"#).expect("open");
     let mut text = "中".repeat(128 * 1024);
     text.push_str(" bob@example.com");
     let v = g.screen(
@@ -2231,4 +2214,218 @@ fn large_nfkc_stable_cjk_stream_normalises_and_detects_accurately() {
         "expected pii.email block after CJK prefix, got {:?}",
         v.decision
     );
+}
+
+#[test]
+fn mask_and_strip_rewrite_json_sse_and_event_stream_under_rw_grant() {
+    let g_mask =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#).expect("open");
+    let json_body =
+        br#"{"model":"m","messages":[{"role":"user","content":"card 4111 1111 1111 1111 ok"}]}"#;
+    let v = g_mask.screen(
+        &input(json_body, Direction::Send, Role::Gate, "openai_chat", JSON),
+        &mut Scratch::default(),
+    );
+    match &v.decision {
+        Decision::Rewrite(bytes) => {
+            let parsed: serde_json::Value = serde_json::from_slice(bytes).expect("valid json");
+            let content = parsed["messages"][0]["content"].as_str().expect("content");
+            assert_eq!(content, "card **** **** **** 1111 ok");
+        }
+        other => panic!("expected Rewrite, got {other:?}"),
+    }
+    assert!(has(&v, Metric::Masked), "{:?}", v.counts);
+
+    let sse_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"card 4111 1111\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" 1111 1111 ok\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let v_sse = g_mask.screen(
+        &out_gate_input(sse_body.as_bytes(), "openai_chat", SSE),
+        &mut Scratch::default(),
+    );
+    match &v_sse.decision {
+        Decision::Rewrite(bytes) => {
+            let s = std::str::from_utf8(bytes).expect("utf8");
+            assert!(s.contains("card **** ****"), "{s}");
+            assert!(s.contains(" **** 1111 ok"), "{s}");
+            assert!(!s.contains("4111"), "{s}");
+        }
+        other => panic!("expected SSE Rewrite, got {other:?}"),
+    }
+    assert!(has(&v_sse, Metric::Masked), "{:?}", v_sse.counts);
+
+    let (mut es_bytes, es_rest) = converse_stream();
+    es_bytes.extend_from_slice(&es_rest);
+    let mut i_es = gate_input(
+        &es_bytes,
+        Direction::Output,
+        "bedrock_converse",
+        "application/vnd.amazon.eventstream",
+    );
+    i_es.path = "/model/m/converse-stream";
+    let v_es = g_mask.screen(&i_es, &mut Scratch::default());
+    match &v_es.decision {
+        Decision::Rewrite(bytes) => {
+            assert!(
+                frames_valid(bytes),
+                "rebuilt event-stream CRCs must be valid"
+            );
+            assert!(
+                bytes
+                    .windows(b"**** **** **** 1111".len())
+                    .any(|w| w == b"**** **** **** 1111"),
+                "expected partial-masked card in rebuilt event stream"
+            );
+            assert!(
+                !bytes.windows(b"4111".len()).any(|w| w == b"4111"),
+                "expected raw PAN prefix removed from rebuilt event stream"
+            );
+        }
+        other => panic!("expected EventStream Rewrite, got {other:?}"),
+    }
+
+    let g_strip =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "strip"}}}"#).expect("open");
+    let v_strip = g_strip.screen(
+        &input(json_body, Direction::Send, Role::Gate, "openai_chat", JSON),
+        &mut Scratch::default(),
+    );
+    match &v_strip.decision {
+        Decision::Rewrite(bytes) => {
+            let parsed: serde_json::Value = serde_json::from_slice(bytes).expect("valid json");
+            let content = parsed["messages"][0]["content"].as_str().expect("content");
+            assert_eq!(content, "card  ok");
+        }
+        other => panic!("expected Strip Rewrite, got {other:?}"),
+    }
+    assert!(has(&v_strip, Metric::Stripped), "{:?}", v_strip.counts);
+}
+
+#[test]
+fn binary_message_kind_and_engine_metadata_and_unsupported_format_policies() {
+    // Binary payloads follow `opaque` (pass by default, reject when configured).
+    let g_pass = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+    let mut bin_in = input(
+        &[0x00, 0xFF, 0x10, 0x42],
+        Direction::Output,
+        Role::Gate,
+        "openai_realtime",
+        "application/octet-stream",
+    );
+    bin_in.message_kind = Some(MessageKind::Binary);
+    let v_bin_pass = g_pass.screen(&bin_in, &mut Scratch::default());
+    assert_eq!(v_bin_pass.decision, Decision::Abstain);
+    assert!(has(&v_bin_pass, Metric::Unscreened(Unscreened::Binary)));
+
+    let g_reject_opaque = Guardrails::open(
+        br#"{"opaque": "reject", "rules": {"pii.payment-card": {"action": "block"}}}"#,
+    )
+    .expect("open");
+    let v_bin_reject = g_reject_opaque.screen(&bin_in, &mut Scratch::default());
+    assert_eq!(
+        v_bin_reject.decision,
+        Decision::Reject(RejectReason::Opaque)
+    );
+    assert!(has(&v_bin_reject, Metric::Unscreened(Unscreened::Binary)));
+
+    // Plane-agnostic engine metadata selects generic JSON screening for Decisions / Streams planes.
+    let decisions_body = br#"{"input":{"card":"4111 1111 1111 1111","customer":"alice"}}"#;
+    let mut dec_in = input(decisions_body, Direction::Send, Role::Gate, "", JSON);
+    dec_in.meta = EngineMeta {
+        plane: "decisions",
+        provider: "opa",
+        origin: "client",
+        destination: "decisions",
+    };
+    let v_dec = g_pass.screen(&dec_in, &mut Scratch::default());
+    assert!(
+        matches!(v_dec.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"),
+        "expected decisions plane JSON to be screened via generic JSON adapter, got {v_dec:?}"
+    );
+
+    // Unsupported format policies: `reject` (default), `pass`, and `text`.
+    let custom_wire = b"card 4111 1111 1111 1111";
+    let custom_in = input(
+        custom_wire,
+        Direction::Send,
+        Role::Gate,
+        "future-proto",
+        "text/x-custom",
+    );
+    let v_reject = g_pass.screen(&custom_in, &mut Scratch::default());
+    assert_eq!(
+        v_reject.decision,
+        Decision::Reject(RejectReason::UnknownFormat)
+    );
+
+    let g_uf_pass = Guardrails::open(
+        br#"{"unsupported_format": "pass", "rules": {"pii.payment-card": {"action": "block"}}}"#,
+    )
+    .expect("open");
+    let v_uf_pass = g_uf_pass.screen(&custom_in, &mut Scratch::default());
+    assert_eq!(v_uf_pass.decision, Decision::Abstain);
+    assert!(has(
+        &v_uf_pass,
+        Metric::Unscreened(Unscreened::UnknownFormat)
+    ));
+
+    let g_uf_text = Guardrails::open(
+        br#"{"unsupported_format": "text", "rules": {"pii.payment-card": {"action": "block"}}}"#,
+    )
+    .expect("open");
+    let v_uf_text = g_uf_text.screen(&custom_in, &mut Scratch::default());
+    assert!(
+        matches!(v_uf_text.decision, Decision::Reject(RejectReason::Blocked(ref id)) if id.as_ref() == "pii.payment-card"),
+        "expected unsupported_format: text to fall back to plain text screening, got {v_uf_text:?}"
+    );
+}
+
+#[test]
+fn logprobs_rejection_on_mask_or_strip_emits_blocked_not_masked_or_stripped() {
+    // Mask on output with logprobs must reject with Logprobs and emit Blocked (not Masked).
+    let g_mask =
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#).expect("open");
+    let card_lp = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"card 4111 1111 1111 1111"},"logprobs":{"content":[{"token":"4111","logprob":-0.1}]}}]}"#;
+    let mut i_mask = out_gate_input(card_lp, "openai_chat", JSON);
+    i_mask.grant = Grant::Rw;
+    let v_mask = g_mask.screen(&i_mask, &mut Scratch::default());
+    assert_eq!(v_mask.decision, Decision::Reject(RejectReason::Logprobs));
+    assert!(counted(&v_mask, Metric::Detected, "pii.payment-card"));
+    assert!(counted(&v_mask, Metric::Blocked, "pii.payment-card"));
+    assert!(!has(&v_mask, Metric::Masked), "{:?}", v_mask.counts);
+    assert!(!has(&v_mask, Metric::Stripped), "{:?}", v_mask.counts);
+
+    // Strip on output with logprobs must reject with Logprobs and emit Blocked (not Stripped).
+    let g_strip = Guardrails::open(br#"{"rules": {"injection.hidden-text": {"action": "strip"}}}"#)
+        .expect("open");
+    let hidden_text = "ab\u{E0041}\u{E0042}cd";
+    let hidden_lp = format!(
+        r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"{hidden_text}"}},"logprobs":{{"content":[{{"token":"ab","logprob":-0.1}}]}}}}]}}"#
+    );
+    let mut i_strip = out_gate_input(hidden_lp.as_bytes(), "openai_chat", JSON);
+    i_strip.grant = Grant::Rw;
+    let v_strip = g_strip.screen(&i_strip, &mut Scratch::default());
+    assert_eq!(v_strip.decision, Decision::Reject(RejectReason::Logprobs));
+    assert!(counted(&v_strip, Metric::Detected, "injection.hidden-text"));
+    assert!(counted(&v_strip, Metric::Blocked, "injection.hidden-text"));
+    assert!(!has(&v_strip, Metric::Stripped), "{:?}", v_strip.counts);
+    assert!(!has(&v_strip, Metric::Masked), "{:?}", v_strip.counts);
+}
+
+#[test]
+fn decisions_sse_mislabelled_body_fails_closed_and_split_done_passes_non_final() {
+    let g = Guardrails::open(ENFORCE_CARD.as_bytes()).expect("open");
+
+    // Mislabelled text/event-stream carrying raw JSON without data: lines fails closed at a gate.
+    let raw = br#"{"card":"4111 1111 1111 1111"}"#;
+    let v_bad = g.screen(&out_gate_input(raw, "jev", SSE), &mut Scratch::default());
+    assert_eq!(v_bad.decision, Decision::Fail(FailReason::Malformed));
+
+    // Non-final SSE window ending mid-[DONE] does not falsely fail closed.
+    let mut split_done = out_gate_input(b"data: {\"ok\":\"hi\"}\n\ndata: [DO", "jev", SSE);
+    split_done.is_final = false;
+    let v_split = g.screen(&split_done, &mut Scratch::default());
+    assert_eq!(v_split.decision, Decision::Abstain);
 }

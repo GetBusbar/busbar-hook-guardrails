@@ -360,7 +360,7 @@ fn unknown_request_is_malformed() {
 #[test]
 fn converse_request_card_is_masked_end_to_end() {
     let g =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#).expect("open");
     let body = br#"{"messages":[{"role":"user","content":[{"text":"card 4111 1111 1111 1111"}]}]}"#;
     let v = g.screen(
         &Input {
@@ -376,10 +376,17 @@ fn converse_request_card_is_masked_end_to_end() {
         &mut Scratch::default(),
     );
     match v.decision {
-        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.payment-card"),
-        other => panic!("expected block, got {other:?}"),
+        Decision::Rewrite(out) => {
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(!text.contains("4111 1111 1111 1111"), "{text}");
+            assert!(
+                text.contains("**** **** **** 1111") || text.contains("[CARD]"),
+                "{text}"
+            );
+        }
+        other => panic!("expected mask rewrite, got {other:?}"),
     }
-    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Masked));
 }
 
 /// F11 / F213: an Amazon Nova InvokeModel request (Converse-shaped blocks, no `type`) is screened, not handed

@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 id: payment-cards
 title: Payment cards
-summary: "Block card numbers, track data, IBANs and secrets in prompts, answers and tool results."
+summary: "Mask card numbers, track data, IBANs and bearer tokens, and block secrets in prompts, answers and tool results."
 helps_with: [PCI DSS]
-default_mode: enforce
 does_not_cover:
-  - "No live redaction. Enforcing findings block even on signed output. Request history is logged by default."
   - "Cardholder names and PIN blocks."
   - "Tool calls and tool arguments (PII guardrails skip them by default)."
-  - "Non-text channels."
-  - "Images, PDFs and other opaque parts, unless the scope sets opaque to reject."
+  - "Non-text binary payloads, unless opaque is set to reject."
   - "A block on a streamed answer may come after a prefix was already released."
 rules:
   pii.payment-card: { action: mask }
@@ -17,10 +14,10 @@ rules:
   pii.card-aux/cvv: { action: mask }
   pii.bank/iban: { action: mask }
   secrets.gitleaks: { action: block }
-  secrets.gitleaks/freemius-secret-key: { action: log }
-  secrets.gitleaks/hashicorp-tf-password: { action: log }
-  secrets.gitleaks/kubernetes-secret-yaml: { action: log }
-  secrets.gitleaks/nuget-config-password: { action: log }
+  secrets.gitleaks/freemius-secret-key: { action: audit }
+  secrets.gitleaks/hashicorp-tf-password: { action: audit }
+  secrets.gitleaks/kubernetes-secret-yaml: { action: audit }
+  secrets.gitleaks/nuget-config-password: { action: audit }
   secrets.private-key/full: { action: block }
   secrets.private-key/header: {}
   secrets.db-uri: { action: block }

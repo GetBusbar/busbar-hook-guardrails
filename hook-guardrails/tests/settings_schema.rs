@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Contract tests for `settings.schema.json`: validates all 7 packs and 1.6.0 block / shadow-audit actions.
+//! Contract tests for `settings.schema.json`: validates all 7 packs, the 4 canonical actions
+//! (`audit`, `mask`, `strip`, `block`, plus `off`), and absence of `enforce`/`monitor` mode fields.
 
 use busbar_hook_guardrails::{registry, Guardrails, SCHEMA};
 use serde_json::Value;
@@ -24,18 +25,18 @@ fn settings_schema_is_valid_json_and_lists_every_pack() {
 }
 
 #[test]
-fn split_finding_description_distinguishes_the_two_block_reasons() {
+fn split_finding_description_distinguishes_the_two_behaviors() {
     let schema: Value = serde_json::from_str(SCHEMA).expect("settings schema");
     let description = schema["properties"]["split_finding"]["description"]
         .as_str()
         .expect("split_finding description");
     assert!(description.contains("`split_unmasked`"));
-    assert!(description.contains("`count`") && description.contains("blocks"));
+    assert!(description.contains("`count`"));
     assert!(description.contains("`block`") && description.contains("split-specific"));
 }
 
 #[test]
-fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
+fn settings_schema_exposes_four_actions_and_no_mode_fields() {
     let schema: Value = serde_json::from_str(SCHEMA).expect("settings.schema.json is valid JSON");
     let actions: Vec<&str> = schema["$defs"]["action"]["enum"]
         .as_array()
@@ -43,10 +44,17 @@ fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
         .iter()
         .map(|v| v.as_str().expect("action string"))
         .collect();
-    assert_eq!(actions, vec!["off", "log", "alert", "block"]);
+    assert_eq!(actions, vec!["off", "audit", "mask", "strip", "block"]);
+    assert!(schema["properties"].get("default_mode").is_none());
+    assert!(schema["$defs"].get("mode").is_none());
+    assert!(schema["$defs"]["rule"]["properties"].get("mode").is_none());
     assert_eq!(
         schema["properties"]["count"]["enum"],
         serde_json::json!(["new"])
+    );
+    assert_eq!(
+        schema["properties"]["unsupported_format"]["enum"],
+        serde_json::json!(["reject", "pass", "text"])
     );
     assert_eq!(
         schema["$defs"]["rule"]["properties"]["threshold"]["minimum"],
@@ -57,29 +65,15 @@ fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
         1
     );
     assert!(Guardrails::open(
-        br#"{"count":"new","rules":{"pii.payment-card":{"mode":"enforce","action":"block","threshold":0.5}}}"#
+        br#"{"count":"new","rules":{"pii.payment-card":{"action":"block","threshold":0.5}}}"#
     )
     .is_ok());
-    assert!(Guardrails::open(
-        br#"{"rules":{"pii.payment-card":{"mode":"enforce","action":"mask"}}}"#
-    )
-    .is_err());
-    assert!(Guardrails::open(
-        br#"{"rules":{"injection.hidden-text":{"mode":"enforce","action":"strip"}}}"#
-    )
-    .is_err());
-    assert!(Guardrails::open_block_only(
-        br#"{"rules":{"pii.payment-card":{"mode":"enforce","action":"block"}}}"#
-    )
-    .is_ok());
-    assert!(Guardrails::open_block_only(
-        br#"{"rules":{"pii.payment-card":{"mode":"enforce","action":"mask"}}}"#
-    )
-    .is_err());
-    assert!(Guardrails::open_block_only(
-        br#"{"rules":{"injection.hidden-text":{"mode":"enforce","action":"strip"}}}"#
-    )
-    .is_err());
+    assert!(Guardrails::open(br#"{"rules":{"pii.payment-card":{"action":"mask"}}}"#).is_ok());
+    assert!(Guardrails::open(br#"{"rules":{"injection.hidden-text":{"action":"strip"}}}"#).is_ok());
+    assert!(Guardrails::open(br#"{"rules":{"pii.email":{"action":"audit"}}}"#).is_ok());
+    // Legacy monitor/enforce keys are rejected as unknown.
+    assert!(Guardrails::open(br#"{"default_mode":"enforce"}"#).is_err());
+    assert!(Guardrails::open(br#"{"rules":{"pii.payment-card":{"mode":"monitor"}}}"#).is_err());
 }
 
 /// L2: the schema has no nullable setting, so an explicit `null` is refused at open like a schema violation.
@@ -87,11 +81,11 @@ fn settings_schema_actions_match_160_block_and_shadow_audit_only() {
 fn explicit_null_settings_are_refused_like_the_schema() {
     for doc in [
         br#"{"pack":null}"#.as_slice(),
-        br#"{"default_mode":null}"#,
         br#"{"rules":null}"#,
         br#"{"opaque":null}"#,
+        br#"{"unsupported_format":null}"#,
         br#"{"refuse_logprobs":null}"#,
-        br#"{"rules":{"pii.payment-card":{"mode":null}}}"#,
+        br#"{"rules":{"pii.payment-card":{"action":null}}}"#,
         br#"{"rules":{"pii.payment-card":{"threshold":null}}}"#,
     ] {
         assert!(
@@ -130,18 +124,11 @@ fn settings_schema_enforces_conditional_params_for_explicitly_enabled_modules() 
         });
         assert!(found, "missing conditional params requirement for {id}");
     }
-    let default_mode_desc = schema["properties"]["default_mode"]["description"]
-        .as_str()
-        .expect("default_mode description");
-    assert!(
-        default_mode_desc.contains("pack"),
-        "default_mode description should document pack inheritance: {default_mode_desc}"
-    );
     let count_desc = schema["properties"]["count"]["description"]
         .as_str()
         .expect("count description");
     assert!(
         count_desc.contains("block_scope"),
-        "count description should document block_scope history shadow counts: {count_desc}"
+        "count description should document block_scope history audit counts: {count_desc}"
     );
 }

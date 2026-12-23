@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 
 use busbar_hook_guardrails::{
-    registry, Decision, Direction, Grant, Guardrails, Input, Role, Scratch,
+    registry, Decision, Direction, EngineMeta, Grant, Guardrails, Input, Role, Scratch,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -25,7 +25,7 @@ fn engine() -> &'static Guardrails {
                         | "content.tool-args-schema"
                 )
             })
-            .map(|d| format!("\"{}\": {{\"mode\": \"enforce\"}}", d.id))
+            .map(|d| format!("\"{}\": {{}}", d.id))
             .collect();
         Guardrails::open(format!("{{\"rules\": {{{}}}}}", rules.join(",")).as_bytes())
             .expect("open")
@@ -45,7 +45,7 @@ fuzz_target!(|data: &[u8]| {
             bytes: data,
             direction: Direction::Output,
             role: Role::Gate,
-            grant: Grant::Ro,
+            grant: Grant::Rw,
             wire_format: fmt,
             content_type: ct,
             path: "/v1/chat/completions",
@@ -54,14 +54,18 @@ fuzz_target!(|data: &[u8]| {
             release_len: None,
             is_final: true,
             deadline: None,
+            message_kind: None,
+            meta: EngineMeta::default(),
         };
         let d1 = g.screen(&gate_input, &mut s).decision;
         let d2 = g.screen(&gate_input, &mut s).decision;
         assert_eq!(d1, d2, "gate decision must be deterministic");
-        assert!(
-            !matches!(d1, Decision::Rewrite(_)),
-            "1.6.0 never emits Decision::Rewrite"
-        );
+        if let Decision::Rewrite(ref out) = d1 {
+            assert!(
+                core::str::from_utf8(out).is_ok() || core::str::from_utf8(data).is_err(),
+                "rewrite of valid UTF-8 input must remain valid UTF-8"
+            );
+        }
 
         let tap_input = Input {
             role: Role::Tap,

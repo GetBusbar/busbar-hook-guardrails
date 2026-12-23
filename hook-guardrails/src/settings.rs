@@ -15,16 +15,13 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::def::{Definition, PackDef, VariantDef};
-use crate::types::{Action, Direction, Mode, SpanKind};
+use crate::types::{Action, Direction, SpanKind};
 
 /// One rule key's settings.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSettings {
-    /// Monitor or enforce.
-    #[serde(default)]
-    pub mode: Option<Mode>,
-    /// The action.
+    /// The action (`off`, `audit`, `mask`, `strip`, `block`).
     #[serde(default)]
     pub action: Option<Action>,
     /// Per-kind actions.
@@ -39,9 +36,10 @@ pub struct RuleSettings {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SignedFinding {
-    /// No special signed-span rejection; a `block` action still blocks (default).
+    /// No special signed-span rejection; a `block` action still blocks, edits are audited (default).
     #[default]
-    Log,
+    #[serde(alias = "log")]
+    Audit,
     /// Refuse.
     Block,
 }
@@ -50,29 +48,42 @@ pub enum SignedFinding {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitFinding {
-    /// Count `split_unmasked` and still block the match (default).
+    /// Count `split_unmasked` and act on the editable portion (default).
     #[default]
     Count,
     /// Count `split_unmasked` and reject with a split-specific reason.
     Block,
 }
 
-/// What happens to parts no detector can read (images, PDFs, audio).
+/// What happens to parts no detector can read (images, PDFs, audio, binary frames).
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Opaque {
-    /// Pass and count as `binary` (default, owner decision 1).
+    /// Pass and count as `binary` (default).
     #[default]
     Pass,
     /// A gate refuses.
     Reject,
 }
 
-/// Whether to block or log enforcing findings in request history.
+/// What a gate does when an unknown textual wire format / future plane arrives.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedFormat {
+    /// Fail closed: reject with `UnknownFormat` and count `unknown_format` (default).
+    #[default]
+    Reject,
+    /// Count `unknown_format` and pass unchanged.
+    Pass,
+    /// Fall back to screening the raw bytes as plain text.
+    Text,
+}
+
+/// Whether to block or audit enforcing findings in request history.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockScope {
-    /// Block only new spans and log history findings (default).
+    /// Block only new spans and audit history findings (default).
     #[default]
     New,
     /// Block any span.
@@ -83,9 +94,12 @@ pub enum BlockScope {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeSettings {
-    /// Opaque parts.
+    /// Opaque / binary parts.
     #[serde(default)]
     pub opaque: Option<Opaque>,
+    /// Unsupported textual wire formats / future planes.
+    #[serde(default)]
+    pub unsupported_format: Option<UnsupportedFormat>,
     /// Signed spans.
     #[serde(default)]
     pub signed_finding: Option<SignedFinding>,
@@ -103,13 +117,10 @@ pub struct ScopeSettings {
     pub refuse_logprobs: Option<bool>,
 }
 
-/// The instance settings document Console writes. (`flatten` rules out `deny_unknown_fields`, so
+/// The instance settings document. (`flatten` rules out `deny_unknown_fields`, so
 /// `Settings::parse` refuses unknown top-level keys itself.)
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Settings {
-    /// The default mode for guardrails no key names.
-    #[serde(default)]
-    pub default_mode: Option<Mode>,
     /// The pack, if any.
     #[serde(default)]
     pub pack: Option<String>,
@@ -126,11 +137,11 @@ pub struct Settings {
 
 /// Every top-level key the settings document may carry.
 const KEYS: [&str; 10] = [
-    "default_mode",
     "pack",
     "rules",
     "params",
     "opaque",
+    "unsupported_format",
     "signed_finding",
     "split_finding",
     "block_scope",
@@ -242,8 +253,10 @@ impl Settings {
 /// Resolved scope settings.
 #[derive(Clone, Debug)]
 pub struct Scope {
-    /// Opaque parts.
+    /// Opaque / binary parts.
     pub opaque: Opaque,
+    /// Unsupported textual wire formats / future planes.
+    pub unsupported_format: UnsupportedFormat,
     /// Signed spans.
     pub signed_finding: SignedFinding,
     /// Split values.
@@ -262,6 +275,10 @@ impl Scope {
         let p = pack.cloned().unwrap_or_default();
         Scope {
             opaque: op.opaque.or(p.opaque).unwrap_or_default(),
+            unsupported_format: op
+                .unsupported_format
+                .or(p.unsupported_format)
+                .unwrap_or_default(),
             signed_finding: op.signed_finding.or(p.signed_finding).unwrap_or_default(),
             split_finding: op.split_finding.or(p.split_finding).unwrap_or_default(),
             block_scope: op.block_scope.or(p.block_scope).unwrap_or_default(),
@@ -388,32 +405,29 @@ pub fn threshold(
         .unwrap_or(def.threshold)
 }
 
-/// The resolved behaviour of one variant for one direction: a mode and an action per span kind.
+/// The resolved behaviour of one variant for one direction: an action per span kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolved {
-    /// Per kind: (mode, action). `Action::Off` means not run for that kind.
-    pub per_kind: [(Mode, Action); SpanKind::ALL.len()],
+    /// Per kind: action. `Action::Off` means not run for that kind.
+    pub per_kind: [Action; SpanKind::ALL.len()],
 }
 
 impl Resolved {
     /// Any kind active at all.
     pub fn any_active(&self) -> bool {
-        self.per_kind.iter().any(|(_, a)| *a != Action::Off)
+        self.per_kind.iter().any(|&a| a != Action::Off)
     }
 
     /// Any kind enforcing a traffic-changing action.
     #[cfg(test)]
     fn any_enforcing(&self) -> bool {
-        self.per_kind
-            .iter()
-            .any(|(m, a)| *m == Mode::Enforce && a.enforcing())
+        self.per_kind.iter().any(|&a| a.enforcing())
     }
 }
 
 /// Resolve one variant for one direction.
 pub fn resolve(
     op: &BTreeMap<String, RuleSettings>,
-    op_default_mode: Option<Mode>,
     pack: Option<&PackDef>,
     def: &Definition,
     v: &VariantDef,
@@ -430,29 +444,15 @@ pub fn resolve(
         (Some(b), Direction::Output) => b.output,
         (None, _) => v.default_action,
     };
-    let default_mode = op_default_mode
-        .or(pack.map(|p| p.default_mode))
-        .unwrap_or(Mode::Monitor);
 
-    // A protected variant's mode can only be weakened (to monitor) by its exact key; broader keys may only
-    // strengthen it (GUARDRAILS §3).
-    let mode = op_keys
-        .iter()
-        .chain(pack_keys.iter())
-        .find_map(|(spec, r)| {
-            r.mode
-                .filter(|m| !v.protected || *spec == Specificity::Variant || *m == Mode::Enforce)
-        })
-        .unwrap_or(default_mode);
-
-    let mut per_kind = [(mode, Action::Off); SpanKind::ALL.len()];
+    let mut per_kind = [Action::Off; SpanKind::ALL.len()];
     for k in SpanKind::ALL {
         if kinds_allowed & k.bit() == 0 {
             // A kind the definition does not list stays off unless the operator opts it in with an explicit
             // `action_by_kind` entry (GUARDRAILS §4.1: tool calls and arguments are opt-in per guardrail).
             // Once opted in, resolve the winning operator action in normal specificity order across both
             // `action_by_kind` and plain `action` so a more-specific rule (for example `pii.email: { action: off }`)
-            // still overrides a broader opt-in (`pii.*: { action_by_kind: { tool_args: log } }`).
+            // still overrides a broader opt-in (`pii.*: { action_by_kind: { tool_args: audit } }`).
             let opted_in = op_keys
                 .iter()
                 .any(|(_, r)| r.action_by_kind.get(&k).is_some_and(|&a| a != Action::Off));
@@ -461,7 +461,7 @@ pub fn resolve(
                     .iter()
                     .find_map(|(_, r)| r.action_by_kind.get(&k).copied().or(r.action))
                 {
-                    per_kind[k.idx()] = (mode, a);
+                    per_kind[k.idx()] = a;
                 }
             }
             continue;
@@ -486,7 +486,7 @@ pub fn resolve(
             }
             Some((_, a)) => a,
         };
-        per_kind[k.idx()] = (mode, action);
+        per_kind[k.idx()] = action;
     }
     Resolved { per_kind }
 }
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn broad_monitor_key_cannot_weaken_the_protected_header() {
+    fn broad_action_key_cannot_weaken_the_protected_header() {
         let cat = registry::catalogue().expect("catalogue");
         let def = cat
             .definitions
@@ -519,51 +519,16 @@ mod tests {
             .iter()
             .find(|p| p.id == "coding-agents")
             .expect("coding-agents");
-        for key in [
-            r#"{"secrets.*": {"mode": "monitor"}}"#,
-            r#"{"secrets.private-key": {"mode": "monitor"}}"#,
-        ] {
-            let r = resolve(
-                &rules(key),
-                None,
-                Some(pack),
-                def,
-                v,
-                Direction::Output,
-                u16::MAX,
-            );
-            assert!(r.any_enforcing(), "{key} weakened the header");
-        }
-        // The exact key may weaken it.
-        let r = resolve(
-            &rules(r#"{"secrets.private-key/header": {"mode": "monitor"}}"#),
-            None,
-            Some(pack),
-            def,
-            v,
-            Direction::Output,
-            u16::MAX,
-        );
-        assert!(!r.any_enforcing());
 
-        // Action half of `protected` resolution on Output (def_action = block):
-        // Broad `action: log` falls back to the definition default (`block`).
+        // Broad `action: audit` falls back to the definition default (`block`).
         for key in [
-            r#"{"secrets.*": {"action": "log"}}"#,
-            r#"{"secrets.private-key": {"action": "log"}}"#,
+            r#"{"secrets.*": {"action": "audit"}}"#,
+            r#"{"secrets.private-key": {"action": "audit"}}"#,
         ] {
-            let r = resolve(
-                &rules(key),
-                None,
-                Some(pack),
-                def,
-                v,
-                Direction::Output,
-                u16::MAX,
-            );
+            let r = resolve(&rules(key), Some(pack), def, v, Direction::Output, u16::MAX);
             assert_eq!(
                 r.per_kind[SpanKind::Assistant.idx()],
-                (Mode::Enforce, Action::Block),
+                Action::Block,
                 "{key} weakened protected header action"
             );
         }
@@ -571,33 +536,25 @@ mod tests {
         // Broad `action: off` still disables the protected variant.
         let r_off = resolve(
             &rules(r#"{"secrets.*": {"action": "off"}}"#),
-            None,
             Some(pack),
             def,
             v,
             Direction::Output,
             u16::MAX,
         );
-        assert_eq!(
-            r_off.per_kind[SpanKind::Assistant.idx()],
-            (Mode::Enforce, Action::Off)
-        );
+        assert_eq!(r_off.per_kind[SpanKind::Assistant.idx()], Action::Off);
         assert!(!r_off.any_enforcing());
 
-        // Exact key `action: log` weakens the protected variant.
+        // Exact key `action: audit` weakens the protected variant.
         let r_exact = resolve(
-            &rules(r#"{"secrets.private-key/header": {"action": "log"}}"#),
-            None,
+            &rules(r#"{"secrets.private-key/header": {"action": "audit"}}"#),
             Some(pack),
             def,
             v,
             Direction::Output,
             u16::MAX,
         );
-        assert_eq!(
-            r_exact.per_kind[SpanKind::Assistant.idx()],
-            (Mode::Enforce, Action::Log)
-        );
+        assert_eq!(r_exact.per_kind[SpanKind::Assistant.idx()], Action::Audit);
         assert!(!r_exact.any_enforcing());
     }
 
@@ -669,7 +626,7 @@ mod tests {
             .expect("parse");
         assert!(ok.check(&cat.definitions).is_ok());
         for bad in [
-            r#"{"rules": {"pii.payment_card": {"mode": "enforce"}}}"#,
+            r#"{"rules": {"pii.payment_card": {"action": "block"}}}"#,
             r#"{"rules": {"@nope": {}}}"#,
             r#"{"rules": {"pii.payment-card": {"threshold": 1.5}}}"#,
             r#"{"rules": {"pii.payment-card": {"threshold": 1.00000001}}}"#,
@@ -700,18 +657,17 @@ mod tests {
         let r = resolve(
             &rules(
                 r#"{
-                    "pii.*": {"action_by_kind": {"tool_args": "log"}},
+                    "pii.*": {"action_by_kind": {"tool_args": "audit"}},
                     "pii.email": {"action": "off"}
                 }"#,
             ),
-            None,
             None,
             def,
             v,
             Direction::Send,
             allowed,
         );
-        assert_eq!(r.per_kind[SpanKind::ToolArgs.idx()].1, Action::Off);
+        assert_eq!(r.per_kind[SpanKind::ToolArgs.idx()], Action::Off);
 
         // Without any opt-in, a plain action does not enable a non-default kind.
         let r2 = resolve(
@@ -722,13 +678,12 @@ mod tests {
                 }"#,
             ),
             None,
-            None,
             def,
             v,
             Direction::Send,
             allowed,
         );
-        assert_eq!(r2.per_kind[SpanKind::ToolArgs.idx()].1, Action::Off);
+        assert_eq!(r2.per_kind[SpanKind::ToolArgs.idx()], Action::Off);
     }
 
     /// A variant of the shipped catalogue and its definition.
@@ -743,29 +698,21 @@ mod tests {
     fn guardrail_scoped_family_key_outranks_the_global_family_key() {
         let (def, v) = variant("secrets.gitleaks", "aws-access-token");
         let user = |json: &str| {
-            resolve(&rules(json), None, None, def, v, Direction::Send, u16::MAX).per_kind
+            resolve(&rules(json), None, def, v, Direction::Send, u16::MAX).per_kind
                 [SpanKind::User.idx()]
         };
         assert_eq!(
             user(
-                r#"{"@cloud": {"action": "log"}, "secrets.gitleaks/@cloud": {"action": "block"}}"#
-            )
-            .1,
+                r#"{"@cloud": {"action": "audit"}, "secrets.gitleaks/@cloud": {"action": "block"}}"#
+            ),
             Action::Block
-        );
-        assert_eq!(
-            user(
-                r#"{"@cloud": {"mode": "monitor"}, "secrets.gitleaks/@cloud": {"mode": "enforce"}}"#
-            )
-            .0,
-            Mode::Enforce
         );
         // A field only the global key sets still applies.
         assert_eq!(
             user(
-                r#"{"@cloud": {"action": "log"}, "secrets.gitleaks/@cloud": {"mode": "enforce"}}"#
+                r#"{"@cloud": {"action": "audit"}, "secrets.gitleaks/@cloud": {"threshold": 0.5}}"#
             ),
-            (Mode::Enforce, Action::Log)
+            Action::Audit
         );
         let t = threshold(
             &rules(

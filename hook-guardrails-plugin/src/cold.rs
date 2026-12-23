@@ -6,9 +6,6 @@
 
 use busbar_hook_guardrails::RejectReason;
 
-pub(crate) const REDACT_DISABLED: &str =
-    "guardrails: blocked by policy (redaction is disabled in 1.6.0)";
-
 /// The operator's reason for a refusal (never carries a `BUSBAR-` error code).
 #[cold]
 #[inline(never)]

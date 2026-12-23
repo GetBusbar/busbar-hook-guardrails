@@ -76,7 +76,7 @@ fn blocked_out(g: &Guardrails, wire: &str, ct: &str, body: &str) {
 #[test]
 fn masking_output_gate_rejects_responses_carrying_logprobs() {
     let g = Guardrails::open(
-        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"action": "block"}}}"#,
     )
     .expect("open");
     let chat = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":{"content":[{"token":"hello","logprob":-0.1}]}}]}"#;
@@ -127,7 +127,7 @@ fn logprobs_are_refused_only_where_a_mask_could_leak() {
 
     // An output gate whose variants only block has nothing to leak.
     let schema = Guardrails::open(
-        br#"{"rules": {"content.json-schema": {"mode": "enforce"}}, "params": {"content.json-schema": {"default": {"type": "object"}}}}"#,
+        br#"{"rules": {"content.json-schema": {"action": "block"}}, "params": {"content.json-schema": {"default": {"type": "object"}}}}"#,
     )
     .expect("open");
     let d = out_gate(&schema, "openai_chat", JSON, lp);

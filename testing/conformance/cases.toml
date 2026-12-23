@@ -12,14 +12,14 @@ former_names = ["guardrails"]
 name = "busbar-hook-guardrails"
 schema = true
 
-# The hook suite over every point the plugin serves (ROUTE and NOTIFY), with an enforcing payment-card pack.
+# The hook suite over every point the plugin serves (ROUTE and NOTIFY), with the payment-cards pack.
 [[hook]]
 name = "the hook suite holds"
-settings = '{"pack":"payment-cards","default_mode":"enforce"}'
+settings = '{"pack":"payment-cards"}'
 
 [[open]]
-name = "an enforcing payment-card pack opens"
-settings = { pack = "payment-cards", default_mode = "enforce" }
+name = "payment-cards pack opens"
+settings = { pack = "payment-cards" }
 expect = "ok"
 
 [[open]]
@@ -41,10 +41,9 @@ expect = "config"
 code = "R_CONFIG"
 
 [[open]]
-name = "live redaction action mask is refused in 1.6.0"
-settings = { rules = { "pii.payment-card" = { mode = "enforce", action = "mask" } } }
-expect = "config"
-code = "R_CONFIG"
+name = "mask and strip actions open cleanly"
+settings = { rules = { "pii.payment-card" = { action = "mask" }, "injection.hidden-text" = { action = "strip" } } }
+expect = "ok"
 
 [[open]]
 name = "a malformed bag is refused"
@@ -52,10 +51,10 @@ settings = "{ not json"
 expect = "config"
 code = "R_CONFIG"
 
-# The settings shape is new in 1.6.0, so `open` is its own migration: no CONFIG and no core fragment.
+# `open` is its own migration: no CONFIG and no core fragment.
 [[migrate]]
 name = "open is its own migration"
-bag = '{"pack":"payment-cards","default_mode":"enforce"}'
+bag = '{"pack":"payment-cards"}'
 expect = { settled = {} }
 
 [[migrate]]

@@ -706,7 +706,7 @@ mod tests {
     use crate::compile::compile;
     use crate::registry;
     use crate::settings::{Scope, Settings};
-    use crate::types::{Role, SpanKind};
+    use crate::types::SpanKind;
     use crate::view::Enc;
 
     #[test]
@@ -722,18 +722,10 @@ mod tests {
     fn an_expired_deadline_stops_the_scan() {
         let cat = registry::catalogue().expect("catalogue");
         let settings: Settings =
-            serde_json::from_str(r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
-                .expect("settings");
+            serde_json::from_str(r#"{"rules": {"pii.payment-card": {}}}"#).expect("settings");
         let scope = Scope::resolve(&settings.scope, None);
-        let c = compile(
-            &cat.definitions,
-            &settings,
-            None,
-            &scope,
-            Role::Gate,
-            Direction::Send,
-        )
-        .expect("compile");
+        let c =
+            compile(&cat.definitions, &settings, None, &scope, Direction::Send).expect("compile");
         let text = b"card 4111 1111 1111 1111";
         let mut st = Stream::new(SpanKind::User, true, false);
         st.push(0, text.len(), Enc::Raw, text, None);
@@ -762,18 +754,10 @@ mod tests {
     fn unescaped_tool_call_dedup_aligns_decoded_coordinates_across_non_ascii() {
         let cat = registry::catalogue().expect("catalogue");
         let settings: Settings =
-            serde_json::from_str(r#"{"rules": {"secrets.gitleaks": {"mode": "enforce"}}}"#)
-                .expect("settings");
+            serde_json::from_str(r#"{"rules": {"secrets.gitleaks": {}}}"#).expect("settings");
         let scope = Scope::resolve(&settings.scope, None);
-        let c = compile(
-            &cat.definitions,
-            &settings,
-            None,
-            &scope,
-            Role::Gate,
-            Direction::Send,
-        )
-        .expect("compile");
+        let c =
+            compile(&cat.definitions, &settings, None, &scope, Direction::Send).expect("compile");
 
         // Zero-width padding shifts raw normalised coordinates left relative to decoded coordinates.
         // An escaped key before a raw key must still be emitted distinctly (2 findings, not collapsed),
@@ -852,8 +836,7 @@ mod tests {
         let cat = registry::catalogue().expect("catalogue");
         let settings: Settings = serde_json::from_str(rules).expect("settings");
         let scope = Scope::resolve(&settings.scope, None);
-        let c =
-            compile(&cat.definitions, &settings, None, &scope, Role::Gate, dir).expect("compile");
+        let c = compile(&cat.definitions, &settings, None, &scope, dir).expect("compile");
         let mut st = Stream::new(SpanKind::ToolCall, true, false);
         st.push(0, args.len(), Enc::Raw, args.as_bytes(), None);
         st.normalise();
@@ -887,7 +870,7 @@ mod tests {
         let start = args.find(token).expect("token");
         assert_eq!(
             tool_call_cover(
-                r#"{"rules": {"secrets.gitleaks": {"mode": "enforce", "action": "block"}}}"#,
+                r#"{"rules": {"secrets.gitleaks": {"action": "block"}}}"#,
                 Direction::Send,
                 &args,
                 "slack-bot-token",
@@ -908,7 +891,7 @@ mod tests {
         let start = args.find(&url).expect("url");
         assert_eq!(
             tool_call_cover(
-                r#"{"rules": {"url.exfil-shape": {"mode": "enforce", "action": "block"}}}"#,
+                r#"{"rules": {"url.exfil-shape": {"action": "block"}}}"#,
                 Direction::Output,
                 &args,
                 "encoded-segment",
