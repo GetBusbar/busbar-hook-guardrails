@@ -54,29 +54,25 @@ pub enum FailReason {
     Malformed,
 }
 
-/// The counters (GUARDRAILS §6).
+/// The counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Metric {
     /// `guardrail_detected_total`.
     Detected,
+    /// `guardrail_audited_total`.
+    Audited,
     /// `guardrail_masked_total`.
     Masked,
     /// `guardrail_stripped_total`.
     Stripped,
     /// `guardrail_blocked_total`.
     Blocked,
-    /// `guardrail_logged_total`.
-    Logged,
-    /// `guardrail_alerted_total`.
-    Alerted,
     /// `guardrail_would_mask_total`.
     WouldMask,
     /// `guardrail_would_strip_total`.
     WouldStrip,
     /// `guardrail_would_block_total`.
     WouldBlock,
-    /// `guardrail_would_alert_total`: a monitor-mode variant whose action is `alert`.
-    WouldAlert,
     /// `guardrail_unscreened_total{reason}`.
     Unscreened(Unscreened),
 }

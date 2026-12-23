@@ -272,9 +272,6 @@ pub struct PackDef {
     /// What it doesn't cover (always shown).
     #[serde(default)]
     pub does_not_cover: Vec<String>,
-    /// The pack's default mode.
-    #[serde(default)]
-    pub default_mode: crate::types::Mode,
     /// Rules by key.
     #[serde(default)]
     pub rules: std::collections::BTreeMap<String, crate::settings::RuleSettings>,

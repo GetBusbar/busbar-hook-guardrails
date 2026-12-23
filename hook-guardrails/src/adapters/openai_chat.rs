@@ -819,7 +819,7 @@ mod tests {
 
     const JSON: &str = "application/json";
     const SSE: &str = "text/event-stream";
-    const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#;
+    const ENFORCE_CARD: &str = r#"{"rules": {"pii.payment-card": {"action": "block"}}}"#;
 
     fn send(body: &str) -> Parsed {
         super::super::test_parse(
@@ -885,7 +885,7 @@ mod tests {
             let body = format!(r#"{{"prompt":"hi","logprobs":{value}}}"#);
             assert_eq!(send(&body).wants_logprobs, asks, "{value}");
             let d = test_gate(
-                r#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+                r#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {}}}"#,
                 "openai_chat",
                 Direction::Send,
                 JSON,

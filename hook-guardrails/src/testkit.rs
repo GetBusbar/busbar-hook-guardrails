@@ -27,7 +27,7 @@ use crate::modules::Sha256Fn;
 use crate::registry;
 use crate::scan::{scan_stream, ModuleErrorKind, Scratch, StreamJob};
 use crate::settings::{RuleSettings, Scope, Settings};
-use crate::types::{Action, Direction, Mode, Role, SpanKind};
+use crate::types::{Action, Direction, SpanKind};
 use crate::view::{Enc, Stream};
 
 /// A fixtures file.
@@ -73,7 +73,7 @@ pub struct Expect {
     pub matched: String,
 }
 
-/// One guardrail compiled for a tap in `dir`, every variant enabled at `log`.
+/// One guardrail compiled for `dir`, every variant enabled at `audit`.
 fn compile_definition(
     id: &str,
     dir: Direction,
@@ -84,8 +84,7 @@ fn compile_definition(
     rules.insert(
         id.to_owned(),
         RuleSettings {
-            mode: Some(Mode::Monitor),
-            action: Some(Action::Log),
+            action: Some(Action::Audit),
             ..RuleSettings::default()
         },
     );
@@ -97,7 +96,7 @@ fn compile_definition(
         settings.params.insert(id.to_owned(), p);
     }
     let scope = Scope::resolve(&settings.scope, None);
-    compile(&cat.definitions, &settings, None, &scope, Role::Tap, dir)
+    compile(&cat.definitions, &settings, None, &scope, dir)
 }
 
 /// The findings of a compiled guardrail on `text`, as (variant, matched text).
@@ -247,11 +246,10 @@ impl CorpusScanner {
             .collect();
         let settings = Settings {
             rules,
-            default_mode: Some(Mode::Enforce),
             ..Settings::default()
         };
         let scope = Scope::resolve(&settings.scope, None);
-        let compiled = compile(&cat.definitions, &settings, None, &scope, Role::Gate, dir)?;
+        let compiled = compile(&cat.definitions, &settings, None, &scope, dir)?;
         Ok(CorpusScanner { compiled, dir })
     }
 
@@ -287,8 +285,7 @@ impl CorpusScanner {
             .iter()
             .filter(|f| {
                 let v = &self.compiled.variants[f.var as usize];
-                let (mode, action) = v.resolved.per_kind[kind.idx()];
-                mode == Mode::Enforce && action.enforcing()
+                v.resolved.per_kind[kind.idx()].enforcing()
             })
             .map(|f| {
                 let v = &self.compiled.variants[f.var as usize];

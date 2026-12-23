@@ -1889,7 +1889,7 @@ mod tests {
     fn single_object_embed_requests_are_screened() {
         let body = br#"{"requests":{"content":{"parts":[{"text":"card 4111 1111 1111 1111"}]}}}"#;
         let d = super::super::anthropic::test_gate(
-            r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+            r#"{"rules": {"pii.payment-card": {"action": "block"}}}"#,
             "gemini",
             Direction::Send,
             "application/json",

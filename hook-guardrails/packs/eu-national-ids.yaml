@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 id: eu-national-ids
 title: EU national IDs
-summary: "Block German, French, Spanish, Italian and Dutch national identifiers, IBANs, email and phone numbers."
+summary: "Mask German, French, Spanish, Italian and Dutch national identifiers, IBANs, email and phone numbers."
 helps_with: [GDPR]
-default_mode: enforce
 settings:
   default_region: [DE, FR, ES, IT, NL]
 does_not_cover:
-  - "No live redaction. Enforcing findings block even on signed output. Request history is logged by default."
   - "Names and addresses."
   - "National identifiers of other EU countries."
   - "Tool calls and tool arguments."

@@ -62,8 +62,8 @@ pub mod validators;
 pub mod verdict;
 pub mod view;
 
-pub use engine::{Guardrails, Input, Scratch};
-pub use types::{Action, Direction, Grant, Mode, Role, SpanKind};
+pub use engine::{EngineMeta, Guardrails, Input, Scratch};
+pub use types::{Action, Direction, Grant, MessageKind, Role, SpanKind};
 pub use verdict::{Count, Decision, FailReason, Metric, RejectReason, Unscreened, Verdict};
 
 /// The package name a signed tarball of this plugin states.

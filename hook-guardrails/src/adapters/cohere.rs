@@ -1028,7 +1028,7 @@ mod tests {
         let out = parse(body.as_bytes(), Direction::Output, "text/event-stream");
         assert!(out.has_logprobs);
         let d = super::super::anthropic::test_gate(
-            r#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+            r#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {}}}"#,
             "cohere",
             Direction::Output,
             "text/event-stream",

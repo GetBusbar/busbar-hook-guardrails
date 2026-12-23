@@ -1279,7 +1279,7 @@ mod tests {
         assert_eq!(out.opaque_parts, 1);
         assert_eq!(test_span(&out, "l").kind, SpanKind::ToolResult);
         let d = test_gate(
-            r#"{"opaque": "reject", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+            r#"{"opaque": "reject", "rules": {"pii.payment-card": {}}}"#,
             "openai_responses",
             Direction::Output,
             "application/json",

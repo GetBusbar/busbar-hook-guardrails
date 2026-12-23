@@ -1343,7 +1343,7 @@ mod tests {
             let buf = chunk(event);
             assert!(parse_chunks(&buf, 0).malformed_text, "{event}");
             let d = test_gate(
-                r#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+                r#"{"rules": {"pii.payment-card": {}}}"#,
                 "bedrock_invoke",
                 Direction::Output,
                 ES,
@@ -1422,9 +1422,11 @@ mod tests {
                 release_len: None,
                 is_final: true,
                 deadline: None,
+                message_kind: None,
+                meta: crate::EngineMeta::default(),
             };
             let d =
-                crate::Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#)
+                crate::Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "block"}}}"#)
                     .expect("open")
                     .screen(&input, &mut crate::Scratch::default())
                     .decision;

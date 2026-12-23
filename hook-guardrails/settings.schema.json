@@ -4,7 +4,7 @@
   "properties": {
     "pack": {
       "type": "string",
-      "description": "The pack this instance starts from (GUARDRAILS §8). Operator keys in `rules` always win over the pack. In 1.6.0 (detect + block / shadow-audit only), pack defaults that request masking or stripping enforce as `block` at a gate and shadow-audit at a tap.",
+      "description": "The pack this instance starts from. Operator keys in `rules` always win over the pack. Execution role (`tap` = audit-only observer vs `gate` = inline enforcement) is controlled by the hook binding's `kind`.",
       "enum": [
         "agent-safety",
         "coding-agents",
@@ -15,10 +15,6 @@
         "payment-cards"
       ]
     },
-    "default_mode": {
-      "$ref": "#/$defs/mode",
-      "description": "Fallback mode for enabled guardrail variants with no applicable rule mode: inherits this operator default, then the pack default, then monitor."
-    },
     "rules": {
       "type": "object",
       "description": "Operator keys: a guardrail id, `id/variant`, `id/prefix*`, `@family` or `category.*`. The most specific key wins.",
@@ -27,27 +23,32 @@
     "opaque": {
       "type": "string",
       "enum": ["pass", "reject"],
-      "description": "Parts no detector can read (images, PDFs, audio): pass and count as `binary` (default), or a gate refuses."
+      "description": "Parts no detector can read (images, PDFs, audio, binary frames): pass and count as `binary` (default), or a gate refuses."
+    },
+    "unsupported_format": {
+      "type": "string",
+      "enum": ["reject", "pass", "text"],
+      "description": "What a gate does for an unknown textual wire format or future plane without an adapter: `reject` (default, fail closed), `pass` (count `unknown_format` and pass through), or `text` (screen raw bytes as plain text)."
     },
     "signed_finding": {
       "type": "string",
-      "enum": ["log", "block"],
-      "description": "An enforcing finding inside a signed span, which is never edited: no special handling (`log`, default — a `block` action still blocks) or refuse as signed (`block`)."
+      "enum": ["audit", "block"],
+      "description": "An enforcing finding inside a signed span, which cannot be edited: `audit` (default — `block` still blocks, `mask`/`strip` audit without editing) or `block` (refuse as signed)."
     },
     "split_finding": {
       "type": "string",
       "enum": ["count", "block"],
-      "description": "When an enforcing match straddles already-released bytes, the gate counts `split_unmasked` and blocks. The default `count` uses the normal block reason. Choose `block` for a split-specific rejection."
+      "description": "When an enforcing match straddles already-released bytes, the gate counts `split_unmasked`. The default `count` acts on the editable portion (blocking for `block`, editing the unreleased bytes for `mask`/`strip`). Choose `block` for a split-specific rejection."
     },
     "block_scope": {
       "type": "string",
       "enum": ["new", "all"],
-      "description": "`new` (default): a block applies to new spans only and history findings are shadow-audited. `all`: any span blocks."
+      "description": "`new` (default): a block applies to new spans only and history findings are audited. `all`: any span blocks."
     },
     "count": {
       "type": "string",
       "enum": ["new"],
-      "description": "Which spans increment counters: `new` (the only implemented value; historical block findings downgraded by `block_scope: new` still record detected and logged shadow counts)."
+      "description": "Which spans increment counters: `new` (the only implemented value; historical block findings downgraded by `block_scope: new` still record detected and audited counts)."
     },
     "default_region": {
       "type": "array",
@@ -56,7 +57,7 @@
     },
     "refuse_logprobs": {
       "type": "boolean",
-      "description": "Refuse requests that ask for logprobs (Console sets it when a windowed output gate enforces)."
+      "description": "Refuse requests that ask for logprobs and output that carries logprobs."
     },
     "params": {
       "type": "object",
@@ -186,20 +187,15 @@
     }
   ],
   "$defs": {
-    "mode": {
-      "type": "string",
-      "enum": ["monitor", "enforce"]
-    },
     "action": {
       "type": "string",
-      "enum": ["off", "log", "alert", "block"],
-      "description": "1.6.0 ships detect + block / shadow-audit only (no live redaction / rewrite)."
+      "enum": ["off", "audit", "mask", "strip", "block"],
+      "description": "What a gate does on a match: `audit` (count only), `mask` (replace with placeholder/partial mask; requires `prompt: rw`), `strip` (remove matched bytes; requires `prompt: rw`), `block` (reject call), or `off` (disable). A `tap` always audits without altering or blocking traffic."
     },
     "rule": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "mode": { "$ref": "#/$defs/mode" },
         "action": { "$ref": "#/$defs/action" },
         "action_by_kind": {
           "type": "object",

@@ -561,12 +561,13 @@ custom: [ ...at most 20... ]   # not implemented yet
   - A rotated value takes effect when the hook is reopened.
 
 **Metrics.**
-- The plugin exports six counters with labels `{guardrail,direction}`. The direction is `send` or `output`.
+- The plugin exports eight guardrail counters with labels `{guardrail,direction}`. The direction is `send` or `output`.
   - `guardrail_detected_total` counts findings across all actions.
-  - `guardrail_blocked_total` includes blocks, masks and strips.
-  - `guardrail_would_block_total` includes would-block, would-mask and would-strip findings.
-  - `guardrail_logged_total` counts logged findings in either mode.
-  - `guardrail_alerted_total` and `guardrail_would_alert_total` count alerts and monitor-mode alerts respectively.
+  - `guardrail_audited_total` counts findings audited without modifying or blocking traffic.
+  - `guardrail_masked_total` counts findings masked inline at a gate.
+  - `guardrail_stripped_total` counts findings stripped inline at a gate.
+  - `guardrail_blocked_total` counts findings blocked inline at a gate.
+  - `guardrail_would_mask_total`, `guardrail_would_strip_total` and `guardrail_would_block_total` count findings observed on a `tap` that would mask, strip or block on a `gate`.
 - `guardrail_unscreened_total{reason,direction}` counts events by reason and direction only. The reasons are `binary`, `unknown_format`, `deadline`, `module_error`, `budget_exhausted`, `needs_whole`, `short_tail`, `split_unmasked`, `signed` and `degraded`.
 - For 73 guardrail ids and two directions, the six guardrail counters have up to 876 series per instance (6 × 73 × 2). The ten unscreened reasons add up to 20 series.
 
