@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Unit tests for the 1.6.0 `guardrails` plugin door (`STAGE_SEND`, `STAGE_OUTPUT`, `POINT_NOTIFY`).
+//! Unit tests for the `guardrails` plugin door (`STAGE_SEND`, `STAGE_OUTPUT`, `POINT_NOTIFY`).
 
 use super::*;
 
-const PACK_PAYMENT_ENFORCE: &[u8] = br#"{"pack": "payment-cards", "default_mode": "enforce"}"#;
-const PACK_PAYMENT_MONITOR: &[u8] = br#"{"pack": "payment-cards", "default_mode": "monitor"}"#;
-const BLOCK_CARD: &[u8] =
-    br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#;
+const PACK_PAYMENT: &[u8] = br#"{"pack": "payment-cards"}"#;
+const BLOCK_CARD: &[u8] = br#"{"rules": {"pii.payment-card": {"action": "block"}}}"#;
+const MASK_CARD: &[u8] = br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#;
+const STRIP_HIDDEN: &[u8] = br#"{"rules": {"injection.hidden-text": {"action": "strip"}}}"#;
+const AUDIT_CARD: &[u8] = br#"{"rules": {"pii.payment-card": {"action": "audit"}}}"#;
 const OPENAI_CHAT_CARD: &[u8] =
     br#"{"model":"gpt-4o","messages":[{"role":"user","content":"card 4111 1111 1111 1111"}]}"#;
 const OPENAI_CHAT_CLEAN: &[u8] =
@@ -19,12 +20,14 @@ const OPENAI_RESPONSES_CARD: &[u8] =
     br#"{"model":"gpt-4.1","input":[{"role":"user","content":"card 4111 1111 1111 1111"}]}"#;
 
 fn open(settings: &[u8]) -> Guardrails {
-    Guardrails::open_block_only(settings).expect("open_block_only")
+    Guardrails::open(settings).expect("open")
 }
 
 fn send_call<'a>(wire_format: &'a str, content: &'a [u8]) -> Call<'a> {
     Call {
         stage: Some(stage::SEND),
+        grant: Some(grant::RW),
+        message_kind: None,
         wire_format: Some(wire_format),
         content_type: Some("application/json"),
         path: Some("/v1/chat/completions"),
@@ -34,12 +37,15 @@ fn send_call<'a>(wire_format: &'a str, content: &'a [u8]) -> Call<'a> {
         resend: false,
         content: Some(content),
         prior_tail: b"",
+        meta: EngineMeta::default(),
     }
 }
 
 fn output_call<'a>(wire_format: &'a str, content: &'a [u8]) -> Call<'a> {
     Call {
         stage: Some(stage::OUTPUT),
+        grant: Some(grant::RW),
+        message_kind: None,
         wire_format: Some(wire_format),
         content_type: Some("application/json"),
         path: Some("/v1/chat/completions"),
@@ -49,20 +55,21 @@ fn output_call<'a>(wire_format: &'a str, content: &'a [u8]) -> Call<'a> {
         resend: false,
         content: Some(content),
         prior_tail: b"",
+        meta: EngineMeta::default(),
     }
 }
 
 #[test]
-fn explicit_mask_or_strip_in_plugin_settings_is_refused() {
-    assert!(Guardrails::open_block_only(
-        br#"{"rules": {"pii.payment-card": {"mode": "enforce", "action": "mask"}}}"#
-    )
-    .is_err());
-    assert!(Guardrails::open_block_only(
-        br#"{"rules": {"injection.hidden-text": {"mode": "enforce", "action": "strip"}}}"#
-    )
-    .is_err());
-    // All 7 packs open cleanly in 1.6.0 block-only mode.
+fn all_four_actions_and_all_seven_packs_open_cleanly() {
+    for cfg in [
+        AUDIT_CARD,
+        BLOCK_CARD,
+        MASK_CARD,
+        STRIP_HIDDEN,
+        br#"{"rules": {"pii.payment-card": {"action": "off"}}}"#,
+    ] {
+        assert!(Guardrails::open(cfg).is_ok(), "failed to open {:?}", cfg);
+    }
     for pack in [
         "agent-safety",
         "coding-agents",
@@ -72,26 +79,88 @@ fn explicit_mask_or_strip_in_plugin_settings_is_refused() {
         "owasp-llm-top-10",
         "payment-cards",
     ] {
-        let cfg = format!(r#"{{"pack":"{pack}","default_mode":"enforce"}}"#);
+        let cfg = format!(r#"{{"pack":"{pack}"}}"#);
         assert!(
-            Guardrails::open_block_only(cfg.as_bytes()).is_ok(),
+            Guardrails::open(cfg.as_bytes()).is_ok(),
             "pack {pack} failed to open"
         );
     }
+    // Legacy monitor/enforce mode keys are rejected.
+    assert!(Guardrails::open(br#"{"default_mode": "enforce"}"#).is_err());
+    assert!(Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#).is_err());
 }
 
 #[test]
-fn stage_send_gate_blocks_on_live_plane_protocol_words() {
-    let g = open(PACK_PAYMENT_ENFORCE);
-    // Live plane word `"openai"` (Chat Completions) enforces payment-cards pack as block (no rewrite!).
-    let ans = decide(
-        &g,
+fn stage_send_and_output_mask_strip_block_audit_work_end_to_end() {
+    // 1. Mask on send + output under GRANT_RW emits Answer::Rewrite and Metric::Masked.
+    let g_mask = open(MASK_CARD);
+    let send_ans = decide(
+        &g_mask,
         Point::ROUTE,
         &send_call("openai", OPENAI_CHAT_CARD),
         None,
         &mut Scratch::default(),
     );
-    match ans {
+    match send_ans {
+        Answer::Rewrite(bytes, counts) => {
+            let text = String::from_utf8(bytes).expect("utf8");
+            assert!(!text.contains("4111 1111 1111 1111"), "{text}");
+            assert!(counts.iter().any(|c| c.metric == Metric::Masked));
+        }
+        other => panic!("expected Rewrite on send mask, got {other:?}"),
+    }
+    let out_ans = decide(
+        &g_mask,
+        Point::ROUTE,
+        &output_call("openai", OPENAI_CHAT_OUTPUT_CARD),
+        None,
+        &mut Scratch::default(),
+    );
+    match out_ans {
+        Answer::Rewrite(bytes, counts) => {
+            let text = String::from_utf8(bytes).expect("utf8");
+            assert!(!text.contains("4111 1111 1111 1111"), "{text}");
+            assert!(counts.iter().any(|c| c.metric == Metric::Masked));
+        }
+        other => panic!("expected Rewrite on output mask, got {other:?}"),
+    }
+    // Mask under GRANT_RO fails closed (requires prompt: rw).
+    let mut ro_call = send_call("openai", OPENAI_CHAT_CARD);
+    ro_call.grant = Some(grant::RO);
+    assert!(matches!(
+        decide(&g_mask, Point::ROUTE, &ro_call, None, &mut Scratch::default()),
+        Answer::Fail(msg, _) if msg.contains("prompt: rw")
+    ));
+
+    // 2. Strip removes hidden characters under GRANT_RW.
+    let g_strip = open(STRIP_HIDDEN);
+    let hidden_text = "ab\u{E0041}\u{E0042}cd";
+    let hidden =
+        format!(r#"{{"model":"gpt-4o","messages":[{{"role":"user","content":"{hidden_text}"}}]}}"#);
+    match decide(
+        &g_strip,
+        Point::ROUTE,
+        &send_call("openai", hidden.as_bytes()),
+        None,
+        &mut Scratch::default(),
+    ) {
+        Answer::Rewrite(bytes, counts) => {
+            let text = String::from_utf8(bytes).expect("utf8");
+            assert!(text.contains(r#""content":"abcd""#), "{text}");
+            assert!(counts.iter().any(|c| c.metric == Metric::Stripped));
+        }
+        other => panic!("expected Rewrite on strip, got {other:?}"),
+    }
+
+    // 3. Block rejects with operator message (no BUSBAR- code).
+    let g_block = open(BLOCK_CARD);
+    match decide(
+        &g_block,
+        Point::ROUTE,
+        &send_call("responses", OPENAI_RESPONSES_CARD),
+        None,
+        &mut Scratch::default(),
+    ) {
         Answer::Reject(msg, counts) => {
             assert!(msg.contains("pii.payment-card"), "unexpected msg: {msg}");
             assert!(!msg.contains("BUSBAR-"), "msg must not carry error code");
@@ -99,19 +168,26 @@ fn stage_send_gate_blocks_on_live_plane_protocol_words() {
         }
         other => panic!("expected Reject, got {other:?}"),
     }
-    // Live plane word `"responses"` (OpenAI Responses).
-    let ans = decide(
-        &g,
+
+    // 4. Audit abstains and records Detected + Audited.
+    let g_audit = open(AUDIT_CARD);
+    match decide(
+        &g_audit,
         Point::ROUTE,
-        &send_call("responses", OPENAI_RESPONSES_CARD),
+        &send_call("openai", OPENAI_CHAT_CARD),
         None,
         &mut Scratch::default(),
-    );
-    assert!(matches!(ans, Answer::Reject(m, _) if m.contains("pii.payment-card")));
+    ) {
+        Answer::Abstain(counts) => {
+            assert!(counts.iter().any(|c| c.metric == Metric::Detected));
+            assert!(counts.iter().any(|c| c.metric == Metric::Audited));
+        }
+        other => panic!("expected Abstain on audit, got {other:?}"),
+    }
 
-    // Clean traffic abstains.
+    // 5. Clean traffic abstains.
     let clean = decide(
-        &g,
+        &g_block,
         Point::ROUTE,
         &send_call("openai", OPENAI_CHAT_CLEAN),
         None,
@@ -121,16 +197,99 @@ fn stage_send_gate_blocks_on_live_plane_protocol_words() {
 }
 
 #[test]
-fn stage_output_gate_blocks_and_never_rewrites() {
-    let g = open(BLOCK_CARD);
-    let ans = decide(
-        &g,
+fn engine_metadata_plane_hints_binary_frames_and_unsupported_formats_work_gracefully() {
+    let g = open(MASK_CARD);
+
+    // Binary frame (`S_MESSAGE_KIND = BINARY`): gracefully passes under default `opaque: pass`
+    // and counts `Unscreened::Binary` instead of attempting JSON parsing.
+    let mut bin = send_call("openai_realtime", &[0x00, 0xFF, 0xFE, 0x01]);
+    bin.message_kind = Some(message_kind::BINARY);
+    bin.content_type = Some("application/octet-stream");
+    match decide(&g, Point::ROUTE, &bin, None, &mut Scratch::default()) {
+        Answer::Abstain(counts) => {
+            assert!(counts
+                .iter()
+                .any(|c| c.metric == Metric::Unscreened(Unscreened::Binary)));
+        }
+        other => panic!("expected Abstain for binary under opaque:pass, got {other:?}"),
+    }
+
+    // Decisions plane output (`wire_format: "decisions"` or engine `meta.plane: "decisions"`)
+    // masks sensitive fields inside generic JSON cleanly.
+    let dec_body = br#"{"results":[{"index":0,"document":{"text":"card 4111 1111 1111 1111"}}]}"#;
+    let mut dec_call = output_call("", dec_body);
+    dec_call.wire_format = None;
+    dec_call.meta = EngineMeta {
+        plane: "decisions",
+        provider: "cohere-rerank",
+        origin: "upstream:cohere-rerank",
+        destination: "client",
+    };
+    match decide(&g, Point::ROUTE, &dec_call, None, &mut Scratch::default()) {
+        Answer::Rewrite(bytes, counts) => {
+            let text = String::from_utf8(bytes).expect("utf8");
+            assert!(!text.contains("4111 1111 1111 1111"), "{text}");
+            assert!(counts.iter().any(|c| c.metric == Metric::Masked));
+        }
+        other => panic!("expected Rewrite on decisions plane output, got {other:?}"),
+    }
+
+    // Future unknown textual plane under `unsupported_format: pass` gracefully abstains.
+    let g_pass = open(
+        br#"{"unsupported_format": "pass", "rules": {"pii.payment-card": {"action": "block"}}}"#,
+    );
+    let mut future = send_call("future-plane-v9", br#"{"x":"hello"}"#);
+    future.meta.plane = "future";
+    match decide(
+        &g_pass,
         Point::ROUTE,
-        &output_call("openai", OPENAI_CHAT_OUTPUT_CARD),
+        &future,
         None,
         &mut Scratch::default(),
+    ) {
+        Answer::Abstain(counts) => {
+            assert!(counts
+                .iter()
+                .any(|c| c.metric == Metric::Unscreened(Unscreened::UnknownFormat)));
+        }
+        other => panic!("expected Abstain under unsupported_format:pass, got {other:?}"),
+    }
+
+    // Tools plane with absent wire_format and application/json content_type must route to MCP
+    // (preserving ToolArgs span kind) rather than being hijacked by json_generic.
+    let g_tool_args = open(
+        br#"{"rules": {"pii.payment-card": {"action_by_kind": {"user": "off", "tool_args": "block"}}}}"#,
     );
-    assert!(matches!(ans, Answer::Reject(m, _) if m.contains("pii.payment-card")));
+    let mcp_call_body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","arguments":{"q":"card 4111 1111 1111 1111"}}}"#;
+    let mut tools_call = send_call("", mcp_call_body);
+    tools_call.wire_format = None;
+    tools_call.content_type = Some("application/json");
+    tools_call.meta.plane = "tools";
+    match decide(
+        &g_tool_args,
+        Point::ROUTE,
+        &tools_call,
+        None,
+        &mut Scratch::default(),
+    ) {
+        Answer::Reject(msg, counts) => {
+            assert!(msg.contains("pii.payment-card"), "{msg}");
+            assert!(counts.iter().any(|c| c.metric == Metric::Blocked));
+        }
+        other => panic!("expected MCP tool_args Reject on tools plane, got {other:?}"),
+    }
+
+    // Real decisions wire_format (`jev`) masks sensitive fields cleanly.
+    let mut jev_call = output_call("jev", dec_body);
+    jev_call.meta.plane = "decisions";
+    match decide(&g, Point::ROUTE, &jev_call, None, &mut Scratch::default()) {
+        Answer::Rewrite(bytes, counts) => {
+            let text = String::from_utf8(bytes).expect("utf8");
+            assert!(!text.contains("4111 1111 1111 1111"), "{text}");
+            assert!(counts.iter().any(|c| c.metric == Metric::Masked));
+        }
+        other => panic!("expected Rewrite on jev decisions output, got {other:?}"),
+    }
 }
 
 #[test]
@@ -141,12 +300,10 @@ fn output_gate_counts_held_json_media_before_the_tail_degrades() {
     let mut scratch = Scratch::default();
     let mut call = output_call("openai", body);
     call.is_final = false;
-    // With no release, the next call still sees the entire document.
     call.release_len = Some(0);
     let answer = decide(&g, Point::ROUTE, &call, None, &mut scratch);
     assert!(matches!(answer, Answer::Abstain(c) if c.is_empty()));
 
-    // Releasing even the header leaves the door unable to reparse the held audio.
     call.release_len = Some(head.len());
     let mut next = output_call("openai", &body[head.len()..]);
     next.prior_tail = &body[..head.len()];
@@ -167,8 +324,8 @@ fn output_gate_counts_held_json_media_before_the_tail_degrades() {
 }
 
 #[test]
-fn point_notify_tap_shadow_audits_and_always_abstains() {
-    let g = open(PACK_PAYMENT_MONITOR);
+fn point_notify_tap_audits_and_always_abstains() {
+    let g = open(PACK_PAYMENT);
     let ans = decide(
         &g,
         Point::NOTIFY,
@@ -179,6 +336,7 @@ fn point_notify_tap_shadow_audits_and_always_abstains() {
     match ans {
         Answer::Abstain(counts) => {
             assert!(counts.iter().any(|c| c.metric == Metric::Detected));
+            assert!(counts.iter().any(|c| c.metric == Metric::WouldMask));
         }
         other => panic!("tap must abstain, got {other:?}"),
     }
@@ -186,7 +344,7 @@ fn point_notify_tap_shadow_audits_and_always_abstains() {
 
 #[test]
 fn resend_suppresses_duplicate_metric_counts() {
-    let g = open(PACK_PAYMENT_MONITOR);
+    let g = open(PACK_PAYMENT);
     let mut call = send_call("openai", OPENAI_CHAT_CARD);
     call.resend = true;
     let ans = decide(&g, Point::NOTIFY, &call, None, &mut Scratch::default());
@@ -195,7 +353,7 @@ fn resend_suppresses_duplicate_metric_counts() {
 
 #[test]
 fn unrelated_route_stage_abstains_cleanly() {
-    let g = open(PACK_PAYMENT_ENFORCE);
+    let g = open(PACK_PAYMENT);
     let call = Call::default();
     let ans = decide(&g, Point::ROUTE, &call, None, &mut Scratch::default());
     assert!(matches!(ans, Answer::Abstain(counts) if counts.is_empty()));
@@ -203,7 +361,6 @@ fn unrelated_route_stage_abstains_cleanly() {
 
 #[test]
 fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
-    // 1. Deadline failure carries Unscreened::Deadline.
     let g = open(BLOCK_CARD);
     let mut call = send_call("openai", OPENAI_CHAT_CARD);
     call.deadline_ms = Some(0);
@@ -219,7 +376,6 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         other => panic!("expected Fail(Deadline), got {other:?}"),
     }
 
-    // 2. Malformed JSON failure carries Unscreened::UnknownFormat.
     let bad_json = send_call("openai", b"{not valid json");
     match decide(&g, Point::ROUTE, &bad_json, None, &mut Scratch::default()) {
         Answer::Fail(_, counts) => {
@@ -233,7 +389,6 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         other => panic!("expected Fail(Malformed), got {other:?}"),
     }
 
-    // 3. Missing content at a gate or tap carries Unscreened::ModuleError.
     let mut no_content = send_call("openai", OPENAI_CHAT_CLEAN);
     no_content.content = None;
     match decide(&g, Point::ROUTE, &no_content, None, &mut Scratch::default()) {
@@ -265,10 +420,8 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         other => panic!("expected Abstain with ModuleError at tap, got {other:?}"),
     }
 
-    // 4. Signed reject under `signed_finding: block` carries Metric::Blocked AND Unscreened::Signed.
-    let g_signed = open(
-        br#"{"signed_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
-    );
+    let g_signed =
+        open(br#"{"signed_finding": "block", "rules": {"pii.payment-card": {"action": "block"}}}"#);
     let thinking = br#"{"content":[{"type":"thinking","thinking":"card 4111 1111 1111 1111","signature":"abc"},{"type":"text","text":"done"}]}"#;
     let mut signed_call = output_call("anthropic", thinking);
     signed_call.path = Some("/v1/messages");
@@ -280,24 +433,16 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         &mut Scratch::default(),
     ) {
         Answer::Reject(_, counts) => {
-            assert!(
-                counts.iter().any(|c| c.metric == Metric::Blocked),
-                "expected Blocked count on signed reject: {counts:?}"
-            );
-            assert!(
-                counts
-                    .iter()
-                    .any(|c| c.metric == Metric::Unscreened(Unscreened::Signed)),
-                "expected Signed count on signed reject: {counts:?}"
-            );
+            assert!(counts.iter().any(|c| c.metric == Metric::Blocked));
+            assert!(counts
+                .iter()
+                .any(|c| c.metric == Metric::Unscreened(Unscreened::Signed)));
         }
         other => panic!("expected Reject(Signed), got {other:?}"),
     }
 
-    // 5. Split reject under `split_finding: block` carries Metric::Blocked AND Unscreened::SplitUnmasked.
-    let g_split = open(
-        br#"{"split_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce", "action": "block"}}}"#,
-    );
+    let g_split =
+        open(br#"{"split_finding": "block", "rules": {"pii.payment-card": {"action": "block"}}}"#);
     let mut split_call = output_call("text", b" 1111 1111 thanks");
     split_call.content_type = Some("text/plain");
     split_call.prior_tail = b"hello card 4111 1111";
@@ -309,23 +454,16 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         &mut Scratch::default(),
     ) {
         Answer::Reject(_, counts) => {
-            assert!(
-                counts.iter().any(|c| c.metric == Metric::Blocked),
-                "expected Blocked count on split reject: {counts:?}"
-            );
-            assert!(
-                counts
-                    .iter()
-                    .any(|c| c.metric == Metric::Unscreened(Unscreened::SplitUnmasked)),
-                "expected SplitUnmasked count on split reject: {counts:?}"
-            );
+            assert!(counts.iter().any(|c| c.metric == Metric::Blocked));
+            assert!(counts
+                .iter()
+                .any(|c| c.metric == Metric::Unscreened(Unscreened::SplitUnmasked)));
         }
         other => panic!("expected Reject(Split), got {other:?}"),
     }
 
-    // 6. Windowed call with active `content.tool-args-schema` fails closed with Unscreened::NeedsWhole.
     let g_tools = open(
-        br#"{"rules": {"content.tool-args-schema": {"mode": "enforce"}}, "params": {"content.tool-args-schema": {"tools": {"get_weather": {"type": "object", "required": ["city"]}}}}}"#,
+        br#"{"rules": {"content.tool-args-schema": {"action": "block"}}, "params": {"content.tool-args-schema": {"tools": {"get_weather": {"type": "object", "required": ["city"]}}}}}"#,
     );
     let mut windowed = output_call(
         "openai",
@@ -341,12 +479,9 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
         &mut Scratch::default(),
     ) {
         Answer::Fail(_, counts) => {
-            assert!(
-                counts
-                    .iter()
-                    .any(|c| c.metric == Metric::Unscreened(Unscreened::NeedsWhole)),
-                "expected NeedsWhole count, got {counts:?}"
-            );
+            assert!(counts
+                .iter()
+                .any(|c| c.metric == Metric::Unscreened(Unscreened::NeedsWhole)));
         }
         other => panic!("expected Fail(NeedsWhole), got {other:?}"),
     }
@@ -354,7 +489,7 @@ fn failure_answers_and_signed_or_split_rejects_carry_telemetry_counts() {
 
 #[test]
 fn extreme_deadline_ms_does_not_panic_across_ffi() {
-    let g = open(PACK_PAYMENT_ENFORCE);
+    let g = open(PACK_PAYMENT);
     let mut call = send_call("openai", OPENAI_CHAT_CLEAN);
     call.deadline_ms = Some(u64::MAX);
     let ans = decide(&g, Point::ROUTE, &call, None, &mut Scratch::default());

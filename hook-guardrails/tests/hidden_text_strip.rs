@@ -6,14 +6,12 @@
 
 pub mod common;
 
-use busbar_hook_guardrails::{
-    Decision, Direction, Guardrails, Metric, RejectReason, Role, Scratch,
-};
+use busbar_hook_guardrails::{Decision, Direction, Guardrails, Metric, Role, Scratch};
 
-const ENFORCE: &str = r#"{"rules": {"injection.hidden-text": {"mode": "enforce"}}}"#;
+const HIDDEN_TEXT: &str = r#"{"rules": {"injection.hidden-text": {}}}"#;
 
 fn screen(content: &str) -> busbar_hook_guardrails::Verdict {
-    let g = Guardrails::open(ENFORCE.as_bytes()).expect("open");
+    let g = Guardrails::open(HIDDEN_TEXT.as_bytes()).expect("open");
     let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{content}"}}]}}"#);
     g.screen(
         &common::input(
@@ -28,26 +26,28 @@ fn screen(content: &str) -> busbar_hook_guardrails::Verdict {
 }
 
 #[test]
-fn tag_characters_are_blocked_in_160_block_only_mode() {
+fn tag_characters_are_stripped_end_to_end() {
     let v = screen("ab\u{E0041}\u{E0042}\u{E0043}cd");
-    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Stripped));
     match v.decision {
-        Decision::Reject(RejectReason::Blocked(id)) => {
-            assert_eq!(id.as_ref(), "injection.hidden-text")
+        Decision::Rewrite(out) => {
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(text.contains(r#""content":"abcd""#), "{text}");
         }
-        other => panic!("expected a block, got {other:?}"),
+        other => panic!("expected a strip rewrite, got {other:?}"),
     }
 }
 
 #[test]
-fn bidi_overrides_are_blocked_in_160_block_only_mode() {
+fn bidi_overrides_are_stripped_end_to_end() {
     let v = screen("if \u{202E}admin\u{202C} ok");
-    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Stripped));
     match v.decision {
-        Decision::Reject(RejectReason::Blocked(id)) => {
-            assert_eq!(id.as_ref(), "injection.hidden-text")
+        Decision::Rewrite(out) => {
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(text.contains(r#""content":"if admin ok""#), "{text}");
         }
-        other => panic!("expected a block, got {other:?}"),
+        other => panic!("expected a strip rewrite, got {other:?}"),
     }
 }
 
@@ -58,6 +58,8 @@ fn a_valid_emoji_flag_tag_sequence_is_left_alone() {
 }
 
 #[test]
-fn a_bidi_isolate_is_logged_not_stripped() {
-    assert_eq!(screen("a\u{2066}b\u{2069}c").decision, Decision::Abstain);
+fn a_bidi_isolate_is_audited_not_stripped() {
+    let v = screen("a\u{2066}b\u{2069}c");
+    assert_eq!(v.decision, Decision::Abstain);
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Audited));
 }

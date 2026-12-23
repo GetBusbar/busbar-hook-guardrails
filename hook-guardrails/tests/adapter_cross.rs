@@ -561,7 +561,7 @@ fn gemini_prefix_without_continuation_is_not_signed() {
 #[test]
 fn gemini_tail_at_start_window_blocks_without_signed_flag() {
     let g = Guardrails::open(
-        br#"{"signed_finding": "block", "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        br#"{"signed_finding": "block", "rules": {"pii.payment-card": {"action": "block"}}}"#,
     )
     .expect("open");
     let tail = gemini_event("hello ");
@@ -815,8 +815,7 @@ fn responses_hostile_stream_index_fails() {
 
 #[test]
 fn a2a_tap_counts_finding_when_non_text_last_chunk_closes_artifact() {
-    let g =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules": {"pii.payment-card": {}}}"#).expect("open");
     let body = concat!(
         "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"card 4111 1111 1111 1111\"}]},\"append\":false,\"lastChunk\":false}}\n\n",
         "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"file\",\"file\":{\"mimeType\":\"image/png\",\"bytes\":\"iVBORw0KGgo=\"}}]},\"append\":true,\"lastChunk\":true}}\n\n",
@@ -882,7 +881,7 @@ fn unfinished_sse_counts_only_new_media_even_within_one_event() {
 #[test]
 fn openai_chat_schema_blocks_explicit_empty_reply_and_allows_multipart_json() {
     let settings = br#"{
-        "rules": {"content.json-schema": {"mode": "enforce"}},
+        "rules": {"content.json-schema": {"action": "block"}},
         "params": {
             "content.json-schema": {
                 "default": {"type": "object", "required": ["ok"]}
@@ -1002,8 +1001,7 @@ fn openai_chat_schema_blocks_explicit_empty_reply_and_allows_multipart_json() {
 
 #[test]
 fn openai_chat_output_tap_counts_logprob_token_findings() {
-    let tap_guard =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#).expect("open");
+    let tap_guard = Guardrails::open(br#"{"rules": {"pii.payment-card": {}}}"#).expect("open");
     let body = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":{"content":[{"token":"hello","logprob":-0.1,"top_logprobs":[{"token":"hello","logprob":-0.1},{"token":"4111 1111 1111 1111","logprob":-3.2}]}]}}]}"#;
 
     let v = tap_guard.screen(
@@ -1043,7 +1041,7 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
     // Without `refuse_logprobs`, an output gate scans the response normally (mask defaults enforce as block,
     // never editing). A clean reply with logprobs abstains; a card in the reply blocks.
     let gate_card =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "block"}}}"#).expect("open");
     let clean_with_logprobs = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"logprobs":{"content":[{"token":"hello","logprob":-0.1}]}}]}"#;
     let v = gate_card.screen(
         &output_input(
@@ -1059,7 +1057,7 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
 
     // Under `refuse_logprobs: true`, output gates explicitly reject any response carrying logprobs.
     let gate_refuse = Guardrails::open(
-        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"mode": "enforce"}}}"#,
+        br#"{"refuse_logprobs": true, "rules": {"pii.payment-card": {"action": "block"}}}"#,
     )
     .expect("open");
     let v = gate_refuse.screen(
@@ -1100,7 +1098,7 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
     assert_eq!(v.decision, Decision::Abstain);
 
     let gate_schema = Guardrails::open(
-        br#"{"rules": {"content.json-schema": {"mode": "enforce"}}, "params": {"content.json-schema": {"default": {"type": "object"}}}}"#,
+        br#"{"rules": {"content.json-schema": {"action": "block"}}, "params": {"content.json-schema": {"default": {"type": "object"}}}}"#,
     )
     .expect("open");
     let valid_with_logprobs = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"{\"ok\":true}"},"logprobs":{"content":[{"token":"{\"ok\":true}","logprob":-0.1,"top_logprobs":[{"token":"not json","logprob":-2.0}]}]}}]}"#;
@@ -1119,8 +1117,7 @@ fn openai_chat_output_tap_counts_logprob_token_findings() {
 
 #[test]
 fn a2a_tap_counts_deferred_finding_once_when_next_window_closes_without_text() {
-    let g =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "monitor"}}}"#).expect("open");
+    let g = Guardrails::open(br#"{"rules": {"pii.payment-card": {}}}"#).expect("open");
     let win1 = "data: {\"result\":{\"kind\":\"artifact-update\",\"taskId\":\"t1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"kind\":\"text\",\"text\":\"card 4111 1111 1111 1111\"}]},\"append\":false,\"lastChunk\":false}}\n\n";
     let win3 = "data: {\"result\":{\"kind\":\"status-update\",\"taskId\":\"t1\",\"status\":{\"state\":\"completed\"},\"final\":true}}\n\n";
 
@@ -1217,7 +1214,7 @@ fn a2a_tap_counts_deferred_finding_once_when_next_window_closes_without_text() {
 #[test]
 fn openai_chat_rejects_duplicate_content_members_instead_of_concatenating() {
     let settings = br#"{
-        "rules": {"content.json-schema": {"mode": "enforce"}},
+        "rules": {"content.json-schema": {"action": "block"}},
         "params": {
             "content.json-schema": {
                 "default": {"type": "object", "required": ["ok"]}
@@ -1317,7 +1314,7 @@ fn tap_only_logprobs_are_skipped_at_gates_and_scanned_at_taps() {
     let g = Guardrails::open(
         br#"{
             "refuse_logprobs": false,
-            "rules": {"content.keywords": {"mode": "enforce", "action": "block"}},
+            "rules": {"content.keywords": {"action": "block"}},
             "params": {"content.keywords": {"lists": {"blocked": ["forbidden_alt"]}}}
         }"#,
     )
@@ -1332,7 +1329,7 @@ fn tap_only_logprobs_are_skipped_at_gates_and_scanned_at_taps() {
 
     let tap_g = Guardrails::open(
         br#"{
-            "rules": {"content.keywords": {"mode": "monitor"}},
+            "rules": {"content.keywords": {}},
             "params": {"content.keywords": {"lists": {"blocked": ["forbidden_alt"]}}}
         }"#,
     )

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use busbar_hook_guardrails::testkit::{self, Fixtures, SPLIT};
 use busbar_hook_guardrails::{
-    gitleaks, registry, Decision, Direction, Guardrails, RejectReason, Role, Scratch,
+    gitleaks, registry, Decision, Direction, Guardrails, Metric, Role, Scratch,
 };
 use regex_automata::meta::Regex;
 use regex_automata::nfa::thompson::{Compiler, Config, WhichCaptures};
@@ -52,10 +52,7 @@ fn every_definition_compiles_alone_in_both_directions() {
                 }
                 _ => String::new(),
             });
-        let settings = format!(
-            r#"{{"rules": {{"{}": {{"mode": "enforce"}}}}{params}}}"#,
-            d.id
-        );
+        let settings = format!(r#"{{"rules": {{"{}": {{}}}}{params}}}"#, d.id);
         if let Err(e) = Guardrails::open(settings.as_bytes()) {
             panic!("{}: {e}", d.id);
         }
@@ -274,9 +271,14 @@ fn health_identifiers_masks_a_bare_ssn_next_to_its_label() {
         &mut Scratch::default(),
     );
     match v.decision {
-        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.us-ssn"),
-        other => panic!("expected a block, got {other:?}"),
+        Decision::Rewrite(out) => {
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(!text.contains("123456789"), "{text}");
+            assert!(text.contains("[SSN]") || text.contains("****"), "{text}");
+        }
+        other => panic!("expected a mask rewrite, got {other:?}"),
     }
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Masked));
 }
 
 #[test]

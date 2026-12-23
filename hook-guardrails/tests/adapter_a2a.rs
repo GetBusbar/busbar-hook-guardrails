@@ -218,7 +218,7 @@ fn v10_stream_wrappers() {
 #[test]
 fn request_card_is_masked_end_to_end() {
     let g =
-        Guardrails::open(br#"{"rules": {"pii.payment-card": {"mode": "enforce"}}}"#).expect("open");
+        Guardrails::open(br#"{"rules": {"pii.payment-card": {"action": "mask"}}}"#).expect("open");
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"card 4111 1111 1111 1111"}]}}}"#;
     let input = Input {
         path: "/a2a",
@@ -226,10 +226,17 @@ fn request_card_is_masked_end_to_end() {
     };
     let v = g.screen(&input, &mut Scratch::default());
     match v.decision {
-        Decision::Reject(RejectReason::Blocked(id)) => assert_eq!(id.as_ref(), "pii.payment-card"),
-        other => panic!("expected block, got {other:?}"),
+        Decision::Rewrite(out) => {
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(!text.contains("4111 1111 1111 1111"), "{text}");
+            assert!(
+                text.contains("**** **** **** 1111") || text.contains("[CARD]"),
+                "{text}"
+            );
+        }
+        other => panic!("expected mask rewrite, got {other:?}"),
     }
-    assert!(v.counts.iter().any(|c| c.metric == Metric::Blocked));
+    assert!(v.counts.iter().any(|c| c.metric == Metric::Masked));
 }
 
 /// Message part arrays holding two distinct objects at the same index: one with text and no discriminator, one
