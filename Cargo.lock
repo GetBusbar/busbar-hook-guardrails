@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=bbff620a2291b74f81c73f37c5eb831798d2a508#bbff620a2291b74f81c73f37c5eb831798d2a508"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f9690be5b74a2cf3c497ce27426d7748e328dd97#f9690be5b74a2cf3c497ce27426d7748e328dd97"
 dependencies = [
  "loom",
  "zerocopy",
@@ -94,7 +94,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=bbff620a2291b74f81c73f37c5eb831798d2a508#bbff620a2291b74f81c73f37c5eb831798d2a508"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f9690be5b74a2cf3c497ce27426d7748e328dd97#f9690be5b74a2cf3c497ce27426d7748e328dd97"
 dependencies = [
  "busbar-ffi",
  "zerocopy",
