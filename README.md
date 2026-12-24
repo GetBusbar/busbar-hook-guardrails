@@ -7,8 +7,8 @@
 Busbar's packaged guardrails: deterministic checks for personal data, secrets, prompt injection, agent
 safety and content, run on the exact wire bytes a Busbar `send` or `output` hook sees across every plane
 (`transport <-> hook <-> plane <-> hook <-> transport`). A `kind: hook` plugin named `busbar-hook-guardrails`
-(config alias `guardrails`), **not linked into the default Busbar binary**: it is installed as a signed plugin
-tarball in `plugins.dir`.
+(config alias `guardrails`), **linked into the default Busbar binary** (`dist/default/Cargo.toml`) and also
+packaged as a signed plugin tarball for `plugins.dir`.
 
 No ML and no LLM judge: every guardrail is a pattern, a checksum, a parser or a list.
 
