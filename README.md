@@ -245,4 +245,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party material.
+Licensed under Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party material.
